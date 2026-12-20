@@ -121,9 +121,9 @@ def exercise_player(cache, baseline, mirror, old, address=None):
         os.environ.pop('LOL_STATISTICS_FEED', None)
         require(client.player_feed().rstrip('/') == address.rstrip('/'), 'Unexpected EXE feed URL')
 
-    def run(busy=False):
+    def run(busy=False, force=False):
         return client.run(cache=cache, baseline_dir=baseline, feed=None if address else str(mirror),
-                          force=True, busy=lambda: busy)
+                          force=force, busy=lambda: busy)
 
     require(run(True)['state'] == 'deferred-game', 'Update was not deferred in-game')
     state = run()
@@ -139,10 +139,14 @@ def exercise_player(cache, baseline, mirror, old, address=None):
             and data['playbookEquipment']['heroes']
             and sum(map(len, data['reviewedPlaybooks']['heroes'].values())) == len(routes),
             'Incomplete client update')
-    require(run()['state'] == 'current', 'Second check was not idempotent')
+    require(run()['checkedAt'] == state['checkedAt'], 'Unnecessary poll before the next check')
+    status = snapshot.read(cache / 'status.json')
+    status['nextCheck'] = 0
+    client.atomic(cache / 'status.json', status)
+    require(run()['state'] == 'current', 'Scheduled recheck was not idempotent')
     if not address:
         (mirror / 'latest.json').write_bytes(b'{')
-        require(run()['state'] == 'kept-previous' and (cache / 'active.json').read_bytes() == pin,
+        require(run(force=True)['state'] == 'kept-previous' and (cache / 'active.json').read_bytes() == pin,
                 'Broken publication damaged the installed data')
     print(f"Player activated {meta['patch']} #{meta['sourceSeq']} with {len(data['heroes'])} heroes, "
           f"{len(data['augments'])} augments and {len(routes)} guides. Recheck: current.")

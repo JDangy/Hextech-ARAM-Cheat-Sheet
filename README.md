@@ -2,7 +2,7 @@
 
 玩《英雄联盟》海克斯大乱斗，三张符文拿不定主意时，看卡面下方的历史胜率和推荐标记。按住 **Tab** 查下一件装备，按 **~** 看整套玩法。不开游戏也能查英雄和符文。
 
-**Windows 桌面版** · 免费使用 · 单个 EXE · 自带离线数据
+**Windows 桌面版** · 个人免费 · 单个 EXE · 自带离线数据
 
 **[下载 Windows 64 位版](https://github.com/yuejianli-z/Hextech-ARAM/releases/latest/download/HextechAssistant.exe)**　·　[版本记录和文件校验值](https://github.com/yuejianli-z/Hextech-ARAM/releases)　·　[反馈问题](https://github.com/yuejianli-z/Hextech-ARAM/issues)
 
@@ -70,6 +70,10 @@
 欢迎在仓库的 **Issues** 提交问题或补充玩法。提供一套玩法时，请附英雄、核心符文、备选、出装顺序、适用版本和来源。觉得好用，欢迎点右上角的 **Star**。下载和使用都不需要 Star。
 
 开发者可以查阅[从源码构建](BUILD.md)和[数据更新流程与测试](cloud/README.md)。重建时要使用同版本的正式 EXE 提供第三方运行环境和现成素材。
+
+## 可以免费用吗？
+
+可以。欢迎查看源码、个人学习和免费使用，也欢迎分享项目链接。请勿出售、捆绑收费或集成到收费产品中。详见[个人非商业使用许可](LICENSE)。
 
 ## 来源与致谢
 
