@@ -49,19 +49,26 @@ jobs:
           args=()
           if [[ "$CHECK_ONLY" == "true" ]]; then args+=(--check); fi
           python3 -B cloud/refresh.py --feed feed --output "$GITHUB_OUTPUT" "${args[@]}"
-      - name: Publish all eight content files and the manifest in one commit
-        if: steps.refresh.outputs.revision != '' && !inputs.check_only
+      - name: Publish the data and source credits together when changed
+        if: github.event_name == 'schedule' || inputs.check_only == false
         working-directory: feed
         env:
           REVISION: ${{ steps.refresh.outputs.revision }}
         run: |
           set -euo pipefail
-          [[ "$REVISION" =~ ^[a-f0-9]{64}$ ]]
+          message="Update data source credits and download instructions"
+          if [[ -n "$REVISION" ]]; then
+            [[ "$REVISION" =~ ^[a-f0-9]{64}$ ]]
+            git add -- latest.json "releases/$REVISION/"
+            test "$(git diff --cached --name-only | wc -l)" -eq 9
+            message="Publish verified player statistics ${REVISION:0:12}"
+          fi
+          cp ../cloud/data-source.md README.md
+          git add -- README.md
+          if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- latest.json "releases/$REVISION/"
-          test "$(git diff --cached --name-only | wc -l)" -eq 9
-          git commit -m "Publish verified player statistics ${REVISION:0:12}"
+          git commit -m "$message"
           git push origin HEAD:refs/heads/data
 
   player-rehearsal:
