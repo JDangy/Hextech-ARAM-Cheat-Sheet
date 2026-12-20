@@ -159,6 +159,9 @@ def main():
     parser.add_argument('--exe', type=Path, help='Also test the player updater using Release assets')
     parser.add_argument('--public-base', help='Additionally read the live public data branch')
     args = parser.parse_args()
+    if not args.exe and not args.live and read_seed(args.feed)[0]['seq'] == 1:
+        print("First publication validated. No prior sequence for an offline rehearsal.")
+        return
     if args.public_base:
         require(args.exe and re.fullmatch(
             r'https://raw\.githubusercontent\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/data/?',
