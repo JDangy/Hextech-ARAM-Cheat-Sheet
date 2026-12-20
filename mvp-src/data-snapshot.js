@@ -1,0 +1,117 @@
+// Both numerical tables are committed by one active.json. Never read a partial download.
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const baseline = path.join(__dirname, 'data');
+const probe = process.env.LOL_PROBE || path.join(process.env.LOCALAPPDATA || '', 'Temp', 'lol-probe');
+const cache = path.join(probe, 'data-updates-v2');
+const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const resourceDigest = name => crypto.createHash('sha256').update(fs.readFileSync(path.join(baseline, name))).digest('hex');
+
+function observedCardDigest(augments) {
+  const normal = read(path.join(baseline, 'augment-names.json')).filter(card => (card.mode || 'normal') === 'normal');
+  const known = new Map(normal.map(card => [String(card.id), card]));
+  const game = read(path.join(baseline, 'game-reference.json')).augments;
+  const tiers = {kSilver: 'silver', kGold: 'gold', kPrismatic: 'prismatic'};
+  const rows = Object.keys(augments).sort((a, b) => Number(a) - Number(b)).map(id => {
+    const card = known.get(id), rule = game[id], source = augments[id];
+    if (!card || !rule || typeof rule.internal !== 'string' || !rule.internal ||
+        card.internal !== rule.internal || !Object.values(tiers).includes(rule.tier) ||
+        (tiers[card.rarity] || card.rarity) !== rule.tier || source.rarity !== rule.tier ||
+        source.name !== card.name) throw Error('Observed card identity differs: ' + id);
+    return [id, rule.internal, rule.tier];
+  });
+  return crypto.createHash('sha256').update(JSON.stringify(rows), 'utf8').digest('hex');
+}
+
+function compatiblePatch(data, embedded) {
+  const meta = data.meta;
+  if (Number.isSafeInteger(meta.dataChecks) && meta.dataChecks >= 3) {
+    return typeof meta.patch === 'string' && /^\d+\.\d+$/.test(meta.patch) &&
+      Array.isArray(meta.builds) && meta.builds.length > 0 &&
+      meta.builds.every(build => typeof build === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(build) &&
+        build.split('.').slice(0, 2).join('.') === meta.patch) &&
+      (meta.dataChecks >= 4
+        ? meta.observedCardIdentitySha256 === observedCardDigest(data.augments)
+        : meta.catalogSha256 === resourceDigest('augment-names.json') &&
+          meta.gameReferenceSha256 === resourceDigest('game-reference.json'));
+  }
+  if (meta.patch === embedded.patch) return true;
+  if (typeof meta.patch !== 'string' || !/^\d+\.\d+$/.test(meta.patch)) return false;
+  const [major, minor] = meta.patch.split('.').map(Number);
+  const [baseMajor, baseMinor] = embedded.patch.split('.').map(Number);
+  const build = meta.compatibleGameBuild;
+  return (major > baseMajor || (major === baseMajor && minor > baseMinor)) &&
+    typeof build === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(build) &&
+    build.split('.').slice(0, 2).join('.') === meta.patch && Array.isArray(meta.builds) &&
+    meta.builds.includes(build) && meta.catalogSha256 === resourceDigest('augment-names.json');
+}
+
+function select() {
+  const embedded = read(path.join(baseline, 'winrate.json'));
+  for (const name of ['active.json', 'previous.json']) {
+    try {
+      const pointer = read(path.join(cache, name));
+      if (pointer.format !== 1 || !/^[a-f0-9]{64}$/.test(pointer.revision)) throw Error('Unsupported data pointer');
+      const folder = path.join(cache, 'versions', pointer.revision);
+      const values = {};
+      for (const file of ['winrate.json', 'hero-overview.json']) {
+        const bytes = fs.readFileSync(path.join(folder, file)), expected = pointer.files[file];
+        if (bytes.length !== expected.size || crypto.createHash('sha256').update(bytes).digest('hex') !== expected.sha256) throw Error('Bad data hash');
+        values[file] = JSON.parse(bytes.toString('utf8'));
+      }
+      const data = values['winrate.json'], meta = data.meta;
+      const overview = values['hero-overview.json'].meta;
+      if (!compatiblePatch(data, embedded.meta) ||
+          ['patch', 'snapshotAt', 'sourceSeq'].some(key => meta[key] !== pointer[key] || meta[key] !== overview[key]) ||
+          !(Date.parse(meta.snapshotAt) >= Date.parse(embedded.meta.snapshotAt)) ||
+          meta.sourceSeq < embedded.meta.sourceSeq) throw Error('Incompatible data snapshot');
+      // Match Python: for the same upstream publication, do not let an old
+      // validation/cache-normalization level replace the newer embedded copy.
+      // A higher sequence is a separate publication and remains eligible.
+      if (meta.sourceSeq === embedded.meta.sourceSeq && Date.parse(meta.snapshotAt) === Date.parse(embedded.meta.snapshotAt) &&
+          embedded.meta.knowledgeBaseRevision && meta.knowledgeBaseRevision === embedded.meta.knowledgeBaseRevision &&
+          embedded.meta.reviewedPlaybooksSha256 && !meta.reviewedPlaybooksSha256) {
+        throw Error('Cached snapshot lacks the embedded reviewed playbooks');
+      }
+      if (meta.patch === embedded.meta.patch && meta.sourceSeq === embedded.meta.sourceSeq &&
+          Date.parse(meta.snapshotAt) === Date.parse(embedded.meta.snapshotAt) &&
+          Number.isSafeInteger(embedded.meta.dataChecks) && embedded.meta.dataChecks > 0 &&
+          (!Number.isSafeInteger(meta.dataChecks) || meta.dataChecks < embedded.meta.dataChecks)) {
+        throw Error('Cached snapshot has older validation than the embedded baseline');
+      }
+      if (meta.sourceSeq === embedded.meta.sourceSeq && Date.parse(meta.snapshotAt) === Date.parse(embedded.meta.snapshotAt) &&
+          Number.isSafeInteger(embedded.meta.dataChecks) && embedded.meta.dataChecks >= 4 &&
+          embedded.meta.knowledgeBaseRevision && meta.knowledgeBaseRevision !== embedded.meta.knowledgeBaseRevision &&
+          meta.validatedAgainstEmbeddedRevision !== embedded.meta.knowledgeBaseRevision) {
+        throw Error('Different revision of the same batch needs validation against the embedded publication');
+      }
+      // A validated older client cache can represent the identical raw observations
+      // without retaining wins. Keep its pointer metadata and use the lossless rows.
+      const rawHash = embedded.meta.sourceFiles?.['hero_augments.json']?.sha256;
+      if (rawHash && meta.patch === embedded.meta.patch && meta.sourceSeq === embedded.meta.sourceSeq &&
+          rawHash === meta.sourceFiles?.['hero_augments.json']?.sha256) {
+        return {...data, ha:embedded.ha};
+      }
+      return data;
+    } catch (_) { /* A corrupt or incompatible cache never prevents offline startup. */ }
+  }
+  return embedded;
+}
+// Reviewed comparison packs are data only. The current snapshot is still selected above.
+function previousPeriod(patch) {
+  const absent = {history: null, revision: null};
+  if (!/^\d+\.\d+$/.test(patch)) return absent;
+  const local = path.join(cache, 'period-reviews', patch + '.json');
+  for (const file of [local, path.join(baseline, 'previous-period.json')]) {
+    let raw;
+    try { raw = fs.readFileSync(file); }
+    catch (error) { if (error.code === 'ENOENT') continue; return absent; }
+    const revision = crypto.createHash('sha256').update(raw).digest('hex');
+    if (file === local && (read(path.join(baseline, 'data-policy.json')).supersededPeriodPacks || []).includes(revision)) continue;
+    try { return {history: JSON.parse(raw.toString('utf8')), revision}; }
+    catch (_) { return {history: null, revision}; }
+  }
+  return absent;
+}
+module.exports = { select, previousPeriod };

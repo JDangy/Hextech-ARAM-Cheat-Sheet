@@ -1,0 +1,203 @@
+"""Offline Windows x64 build. Supply a trusted release for runtimes and artwork."""
+import argparse
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import uuid
+import zipfile
+
+from bundle_unpack import Resource
+
+ROOT = Path(__file__).resolve().parent
+BUILD = ROOT / 'build'
+MARKER = b'RuneBundle-Zstd-v1'
+APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM/main/assistant-latest.json'
+CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
+      'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
+      'StandaloneBundle', 'LeagueAutoStart', 'LeagueClientBinding', 'LeagueLinkSetup',
+      'StartupNotification', 'RunePicker', 'AssistantUpdate', 'RuneStar')
+
+
+def sha(path):
+    with path.open('rb') as src:
+        return hashlib.file_digest(src, 'sha256').hexdigest()
+
+
+def sources():
+    mapping = {'runtime/python/rune_unpack.py': ROOT / 'bundle_unpack.py'}
+    for folder, dest, kinds in (
+        ('src', 'mvp/vision', ('.py', '.manifest', '.ps1')),
+        ('mvp-src', 'mvp', ('.js', '.json')),
+        ('mvp-src/data', 'mvp/data', ('.js',)),
+    ):
+        for p in (ROOT / folder).iterdir():
+            if p.is_file() and p.suffix in kinds:
+                mapping[dest + '/' + p.name] = p
+    return mapping
+
+
+def check_paths(archive, replacements):
+    names = archive.namelist()
+    if len(set(x.casefold() for x in names)) != len(names):
+        raise ValueError('Duplicate files in the release archive')
+    manifest = json.loads(archive.read('manifest.json'))
+    records = {entry['path']: entry for entry in manifest['files']}
+    if (len(records) != len(manifest['files']) or set(names) != set(records) | {'manifest.json'}
+            or 'manifest.json' in records):
+        raise ValueError('Release archive differs from its file manifest')
+    for name in records:
+        if any(x in ('', '.', '..') for x in name.split('/')) or '\\' in name or ':' in name:
+            raise ValueError('Invalid file path in release')
+        if name.startswith('mvp/') and not name.startswith('mvp/vendor/'):
+            if name.endswith(('.py', '.ps1', '.js', '.manifest')) and name not in replacements:
+                raise ValueError('Missing source for ' + name)
+    missing = set(replacements) - set(records)
+    if missing:
+        raise ValueError('Use the matching release for these sources: ' + ', '.join(sorted(missing)))
+    return manifest
+
+
+def rebuild_payload(image, work):
+    # Only use the embedded archive. Never execute the input EXE.
+    end = image.rfind(MARKER)
+    if end < 22 or image[end - 22:end - 18] != b'PK\x05\x06':
+        raise ValueError('No supported runtime archive found')
+    directory_size, offset, comment = struct.unpack_from('<IIH', image, end - 10)
+    start = end - 22 - directory_size - offset
+    if start < 0 or comment != len(MARKER) or image[start:start + 4] != b'PK\x03\x04':
+        raise ValueError('Invalid resource archive')
+    files = sources()
+    payload = work / 'payload.zip'
+    with memoryview(image)[start:end + len(MARKER)] as blob, \
+            zipfile.ZipFile(Resource(blob)) as src, zipfile.ZipFile(payload, 'x') as dst:
+        manifest = check_paths(src, files)
+        dst.comment = MARKER
+        for entry in manifest['files']:
+            name = entry['path']
+            data = src.read(name)
+            if len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+                raise ValueError('Invalid release file ' + name)
+            if name in files:
+                data = files[name].read_bytes()
+                if name.endswith('.py'):
+                    compile(data, name, 'exec')
+                entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if name == 'resources/logo.ico':
+                (work / 'logo.ico').write_bytes(data)
+            bootstrap = name.startswith('runtime/python/') and not name.startswith('runtime/python/Lib/')
+            mode = zipfile.ZIP_DEFLATED if bootstrap else zipfile.ZIP_ZSTANDARD
+            dst.writestr(name, data, mode, compresslevel=9 if bootstrap else 8)
+        dst.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2),
+                     zipfile.ZIP_ZSTANDARD, compresslevel=8)
+    print(f'Packaged {len(files)} source files with {len(manifest["files"])} total resources.')
+    (work / 'payload.id').write_text(sha(payload), encoding='ascii')
+
+
+def compile_desktop(work, version):
+    zig = os.environ.get('LOL_ZIG') or shutil.which('zig')
+    compiler = [zig] if zig else [sys.executable, '-m', 'ziglang']
+    helper = work / 'LeagueLink.exe'
+    subprocess.run(compiler + ['cc', '-target', 'x86_64-windows-gnu', '-x', 'c++', '-std=c++17',
+        '-fno-exceptions', '-fno-rtti', '-Os', '-s', '-municode', '-Wl,/subsystem:windows',
+        str(ROOT / 'LeagueLink.cpp'), '-o', str(helper), '-ladvapi32', '-lkernel32'], check=True)
+    if not 0 < helper.stat().st_size < 1024**2:
+        raise ValueError('Unexpected size for LeagueLink.exe')
+    system = Path(os.environ['SystemRoot'])
+    framework = system / 'Microsoft.NET/Framework64/v4.0.30319'
+    metadata = system / 'System32/WinMetadata'
+    references = ['System.Web.Extensions.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
+                  'System.Runtime.Serialization.dll', 'System.Xaml.dll', 'System.IO.Compression.dll']
+    references.extend(str(framework / 'WPF' / (x + '.dll')) for x in
+                      ('WindowsBase', 'PresentationCore', 'PresentationFramework', 'WindowsFormsIntegration'))
+    references.append(str(framework / 'System.Runtime.dll'))
+    references.extend(str(metadata / ('Windows.' + x + '.winmd')) for x in ('UI', 'Data', 'Foundation'))
+    version_cs = work / 'ReleaseVersion.cs'
+    version_cs.write_text(
+        '[assembly: System.Reflection.AssemblyTitle("海克斯符文助手")]\n'
+        '[assembly: System.Reflection.AssemblyProduct("海克斯符文助手")]\n'
+        f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n'
+        f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0")]\n',
+        encoding='utf-8-sig')
+    target = work / 'HextechAssistant.exe'
+    endpoint = work / 'assistant-update-url.txt'
+    endpoint.write_text(APP_VERSION_URL, encoding='utf-8')
+    command = [str(framework / 'csc.exe'), '/nologo', '/nowarn:0649', '/target:winexe',
+               '/platform:x64', '/codepage:65001', '/optimize+',
+               '/win32manifest:' + str(ROOT / 'DesktopApp.manifest'),
+               '/win32icon:' + str(work / 'logo.ico'), '/out:' + str(target)]
+    for file, alias in ((endpoint, 'Rune.assistant.update'),
+                        (work / 'payload.zip', 'Rune.payload.zip'), (work / 'payload.id', 'Rune.payload.id'),
+                        (helper, 'Rune.league.link'), (ROOT / 'RuneSkin.xaml', 'Rune.skin.xaml'),
+                        (ROOT / 'RuneTray.xaml', 'Rune.tray.xaml')):
+        command.append(f'/resource:{file},{alias}')
+    command.extend('/reference:' + x for x in references)
+    command.extend(str(ROOT / (name + '.cs')) for name in CS)
+    subprocess.run(command + [str(version_cs)], check=True)
+    return target
+
+
+def verify(work, target):
+    # Exercise the loader twice, without starting the assistant or installing the helper.
+    pwsh = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    parent = work / 'cache'
+    raw = subprocess.check_output([str(pwsh), '-NoProfile', '-NonInteractive', '-File',
+                                   str(ROOT / 'tests/verify_bundle.ps1'), '-Exe', str(target),
+                                   '-Parent', str(parent)], timeout=180)
+    digest = (work / 'payload.id').read_text(encoding='ascii')
+    cache = parent / ('r6-' + digest[:20])
+    if json.loads(raw)['directory'] != cache.name or (cache / '.complete').read_text('utf8') != digest:
+        raise ValueError('Unexpected extracted runtime')
+    for name, src in sources().items():
+        if sha(cache / name) != sha(src):
+            raise ValueError('Unpacked source does not match ' + name)
+    print('Extracted source checks passed.', flush=True)
+    env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
+    env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
+               LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
+    subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
+                    str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
+    parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
+    parser.add_argument('--version', default='0.1.79')
+    parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
+    opts = parser.parse_args()
+    if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
+        parser.error('Use 64-bit Python 3.14 on Windows.')
+    if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
+        parser.error('Version must be numeric, e.g. 0.1.79')
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
+        parser.error('Expected SHA-256 is not valid')
+    BUILD.mkdir(exist_ok=True)
+    output = BUILD / 'HextechAssistant.exe'
+    if output.resolve() == opts.seed.resolve():
+        parser.error('Keep the input EXE outside the output path')
+    work = BUILD / ('tmp-' + uuid.uuid4().hex)
+    work.mkdir()
+    try:
+        with opts.seed.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if hashlib.sha256(image).hexdigest() != opts.sha256.lower():
+                parser.error('Input EXE checksum mismatch')
+            rebuild_payload(image, work)
+        target = compile_desktop(work, opts.version)
+        if opts.check:
+            verify(work, target)
+        os.replace(target, output)
+        print(f'{sha(output)}  {output}')
+    finally:
+        if work.resolve().parent == BUILD.resolve() and work.name.startswith('tmp-'):
+            shutil.rmtree(work)
+
+
+if __name__ == '__main__':
+    main()

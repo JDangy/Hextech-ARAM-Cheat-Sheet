@@ -1,0 +1,947 @@
+"""对局状态识别：只判定状态，不画任何东西。
+
+数据源：本机 2999 的实时对局接口 `https://127.0.0.1:2999/liveclientdata/allgamedata`
+（官方 Live Client Data API，只读，不注入、不抢焦点）。
+
+状态
+    offline   拿不到数据：没开游戏 / 还在加载 / 接口未就绪（**不冒充已检测**）
+    in_game   正常对局
+    death     已阵亡，带复活倒计时
+
+事件契约（写 `mvp/out/states.jsonl`，一行一个 JSON）
+    {"t": 123.4,              # 对局时间（秒），offline 时为 null
+     "wall": 1763200000.1,    # 本机时间戳
+     "state": "death",        # offline / in_game / death
+     "respawn": 12.0,         # 仅 death，秒；四舍五入到 0.1
+     "hero": "Draven",        # 英雄英文名，未知为 null
+     "level": 7,              # 英雄等级，未知为 null
+     "source": "lcu2999"}     # 数据来源
+
+只在**状态变化**时写事件，另外每 5 秒写一条心跳（state 相同，用于判断新鲜度）。
+阵亡需要连续 2 次采样确认（默认 0.4 秒），避免死亡结算瞬间的抖动。
+"""
+import json
+import os
+import errno
+import http.client
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from perf_runtime import Metrics
+from league_draft_log import DraftLog
+
+URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
+OFFLINE, IN_GAME, DEATH = 'offline', 'in_game', 'death'
+_HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    with open(os.path.join(_HERE, '..', 'data', 'champion-names.json'), encoding='utf-8') as _f:
+        CHAMPS = json.load(_f)          # 英文名 -> {zh, id}
+    ZH2ID = {v['zh']: v for v in CHAMPS.values()}
+except OSError:
+    CHAMPS = {}
+    ZH2ID = {}      # 中文名 -> {zh, id}，客户端本地化 championName 用
+
+# ---- LCU 阶段：只用来判断「加载中 / 等待对局数据」，不做任何游戏内操作 ----
+import base64
+import re
+import subprocess
+
+_pt_cache = {'pt': None, 'at': 0.0, 'phase': None, 'phase_at': 0.0, 'neg_at': 0.0}
+_NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW：客户端没开时不要每 20 秒弹一次黑框
+NEG_TTL = 20.0
+LCU_RUNNING_NEG_TTL = 2.0
+LCU_PROCESS_PROBE_INTERVAL = 1.0
+LCU_REFUSED_REDISCOVER_INTERVAL = 5.0
+# One local poll per 400 ms state tick during a queue/selection. A live game
+# still gets the normal 2 s phase cache and 1.2 s read timeout.
+_DRAFT_POLL = .35
+_PREGAME = ('Lobby', 'Matchmaking', 'ReadyCheck')
+_IDLE_GAME_TIMEOUT = .15
+LOADING, WAITING = 'loading', 'waiting'
+
+
+def _lcu_process_ids():
+    """Return client UX PIDs, or None if the process snapshot is unavailable."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD),
+                        ('pid', wintypes.DWORD), ('heap', ctypes.c_size_t),
+                        ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                        ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
+                        ('flags', wintypes.DWORD), ('exe', wintypes.WCHAR * 260)]
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.CreateToolhelp32Snapshot(2, 0)
+        if handle == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            entry = Entry()
+            entry.size = ctypes.sizeof(entry)
+            ok = kernel.Process32FirstW(handle, ctypes.byref(entry))
+            if not ok:
+                return None
+            found, clients = [], []
+            while ok:
+                if entry.exe.lower() == 'leagueclientux.exe':
+                    found.append(entry.pid)
+                elif entry.exe.lower() == 'leagueclient.exe':
+                    clients.append(entry.pid)
+                ok = kernel.Process32NextW(handle, ctypes.byref(entry))
+            if ctypes.get_last_error() not in (0, 18):  # ERROR_NO_MORE_FILES
+                return None
+            _pt_cache['league_client_pids'] = tuple(sorted(clients))
+            return tuple(sorted(found))
+        finally:
+            kernel.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _lcu_client_presence(now):
+    """Probe cheaply and invalidate a negative result when the client appears."""
+    if now - _pt_cache.get('process_probe_at', float('-inf')) < LCU_PROCESS_PROBE_INTERVAL:
+        return _pt_cache.get('process_probe_ids')
+    try:
+        ids = _lcu_process_ids()
+    except (OSError, RuntimeError):
+        ids = None
+    _pt_cache['process_probe_at'] = now
+    _pt_cache['process_probe_ids'] = ids
+    if ids is not None:
+        previous = _pt_cache.get('process_last_ids')
+        if ids and ids != previous:
+            _pt_cache['neg_at'] = 0.0
+        _pt_cache['process_last_ids'] = ids
+    return ids
+
+
+def lcu_port_token(force=False):
+    """从 LeagueClientUx.exe 命令行取 (port, token)。凭据只在本进程内存里，不打印不落盘。"""
+    now = time.time()
+    if not force and _pt_cache['pt'] and now - _pt_cache['at'] < 600:
+        return _pt_cache['pt']
+    clients = _lcu_client_presence(now)
+    retry_after = LCU_RUNNING_NEG_TTL if clients else NEG_TTL
+    if not force and now - _pt_cache['neg_at'] < retry_after:
+        return None                  # 客户端存在时较快重试，缺失或未知时维持低开销
+    try:
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
+             "| Select-Object -ExpandProperty CommandLine"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=_NO_WINDOW).stdout or ''
+    except Exception:
+        _pt_cache['neg_at'] = now
+        return _pt_cache['pt']
+    m = re.search(r'--app-port=(\d+)', out)
+    n = re.search(r'--remoting-auth-token=([\w-]+)', out)
+    if not (m and n):
+        _pt_cache['neg_at'] = now
+        return None
+    discovered = (m.group(1), n.group(1))
+    if discovered != _pt_cache['pt']:
+        _forget_draft()
+    _pt_cache['pt'] = discovered
+    _pt_cache['neg_at'] = 0.0
+    _pt_cache['at'] = time.time()
+    return _pt_cache['pt']
+
+
+_draft = {'data': None, 'at': 0.0, 'phase': None}
+_champ = {'id': None, 'name': None, 'at': 0.0}
+_DRAFT_CLEAR = _PREGAME + ('None', 'TerminatedInError', 'EndOfGame', 'PreEndOfGame', 'WaitingForStats')
+
+
+def _forget_draft(phase=None):
+    _draft.update(data=None, at=0.0, phase=phase)
+    _champ.update(id=None, name=None, at=0.0)
+
+
+def _endpoint_failure(port, error, now, stage):
+    """Handle an expired local endpoint without rediscovering on every tick.
+
+    Windows may report a silent old loopback port as a timeout. Require two
+    consecutive failures on the same request before discarding a cached port.
+    """
+    reason = getattr(error, 'reason', error)
+    timeout_key = stage + '_timeout_port'
+    repeated_timeout = isinstance(reason, TimeoutError) and _pt_cache.get(timeout_key) == port
+    _pt_cache[timeout_key] = port if isinstance(reason, TimeoutError) else None
+    refused = (isinstance(reason, ConnectionRefusedError) or
+               isinstance(reason, OSError) and
+               (reason.errno in (errno.ECONNREFUSED, 10061) or getattr(reason, 'winerror', None) == 10061))
+    unauthorized = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
+    if not (refused or unauthorized or repeated_timeout):
+        return
+    _forget_draft()
+    _pt_cache['phase'] = None
+    if (port != _pt_cache.get('refused_port') or
+            now - _pt_cache.get('refused_at', 0.0) >= LCU_REFUSED_REDISCOVER_INTERVAL):
+        # Preserve the negative-cache throttle when no client is running, but
+        # an earlier negative result must not suppress this first rediscovery.
+        _pt_cache.update(pt=None, at=0.0, neg_at=0.0, refused_port=port, refused_at=now)
+
+
+def _parse_draft(s,initial_choices=None):
+    """把 /lol-champ-select/v1/session 压成不含玩家名字的三段结构。"""
+    cell = s.get('localPlayerCellId')
+    has_local_cell = type(cell) is int and cell >= 0
+    team, me = [], None
+    for m in s.get('myTeam') or []:
+        cid = m.get('championId')
+        try:
+            cid = int(cid) if cid else None
+        except (TypeError, ValueError):
+            cid = None
+        item = {'cellId': m.get('cellId'), 'championId': cid if cid and cid > 0 else None,
+                'isSelf': has_local_cell and type(m.get('cellId')) is int and m['cellId'] == cell}
+        if item['isSelf']:
+            me = item
+        team.append(item)
+    bench = []
+    for b in s.get('benchChampions') or []:
+        try:
+            if b.get('championId'):
+                bench.append(int(b['championId']))
+        except (TypeError, ValueError):
+            pass
+    result={'selfChampionId': (me or {}).get('championId'), 'bench': bench, 'team': team}
+    if any(isinstance(enemy,dict) and enemy.get('championId') for enemy in s.get('theirTeam') or []):
+        result['opponentsVisible'] = True
+    if s.get('allowSubsetChampionPicks') is True:
+        own_actions=[a for group in s.get('actions',[]) for a in group
+                     if has_local_cell and a.get('actorCellId')==cell and a.get('type')=='pick']
+        pending=not any(a.get('completed') is True for a in own_actions)
+        result['initialSelectionPending']=pending
+        result['initialChoices']=validate_initial_choices(initial_choices) if pending else []
+        if pending:
+            result['selfChampionId']=None
+            for member in team:
+                if member['isSelf']:member['championId']=None
+    return result
+
+
+_client_log = DraftLog(_parse_draft)
+
+
+def validate_initial_choices(value):
+    if not isinstance(value,list) or not 2<=len(value)<=3:return []
+    if not all(type(v) is int and 0<v<2**31 for v in value):return []
+    return value if len(set(value))==len(value) else []
+
+
+def lcu_draft(min_gap=1.0, timeout=1.0):
+    """选人阶段的整份 draft：本人已选 + 替补席 + 队友(只留 cellId/championId)。
+
+    一次响应复用：同一个 min_gap 窗口内多次调用只发一次请求。
+    Lobby/None/结束阶段立刻清空，绝不复用上一局；GameStart 沿用同一局的缓存。
+    """
+    now = time.time()
+    ph = lcu_phase()
+    if ph in _DRAFT_CLEAR:
+        _forget_draft(ph)
+        return None
+    if ph == 'GameStart':
+        _draft['phase'] = ph
+        return _draft['data']
+    if ph != 'ChampSelect':
+        return _draft['data']
+    if _draft['data'] is not None and now - _draft['at'] < min_gap:
+        return _draft['data']
+    pt = lcu_port_token()
+    if not pt:
+        _forget_draft()
+        return None
+    port, token = pt
+    auth = base64.b64encode(('riot:' + token).encode()).decode()
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port}/lol-champ-select/v1/session',
+        headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as r:
+            raw = json.load(r)
+        parsed = _parse_draft(raw)
+        _pt_cache.pop('session_timeout_port', None)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _endpoint_failure(port, e, now, 'session')
+        # A missing or malformed session cannot confirm the previously
+        # observed player, even if gameflow is still in ChampSelect.
+        _forget_draft()
+        return None
+    if parsed.get('initialSelectionPending'):
+        # The initial ARAM Champion Cards are a distinct API, not bench heroes
+        # or the temporarily assigned champion behind the selection modal.
+        try:
+            req=urllib.request.Request(f'https://127.0.0.1:{port}/lol-lobby-team-builder/champ-select/v1/subset-champion-list',
+                    headers={'Authorization':'Basic '+auth})
+            with _OPENER.open(_local(req),timeout=timeout) as response:choices=json.load(response)
+            parsed=_parse_draft(raw,choices)
+            _pt_cache.pop('choices_timeout_port', None)
+        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+            _endpoint_failure(port, e, now, 'choices')
+            # Keep a truthful pending state instead of the background hero.
+    _draft['data'], _draft['at'], _draft['phase'] = parsed, now, ph
+    return _draft['data']
+
+
+def lcu_champion(min_gap=1.0, timeout=1.0):
+    """选人阶段拿「本人已确定的英雄」，避免加载时不知道玩什么。
+
+    只在 ChampSelect/GameStart 里读 /lol-champ-select/v1/session 的
+    localPlayerCellId + myTeam[].championId；Lobby/None 立即清空，
+    绝不在新一局复用上一局的英雄。
+    """
+    now = time.time()
+    if now - _champ['at'] < min_gap:
+        return _champ['id'], _champ['name']
+    _champ['at'] = now
+    ph = lcu_phase()
+    if ph in _DRAFT_CLEAR:
+        _forget_draft(ph)
+        return None, None
+    if ph not in ('ChampSelect', 'GameStart'):
+        return _champ['id'], _champ['name']
+    pt = lcu_port_token()
+    if not pt:
+        return _champ['id'], _champ['name']
+    port, token = pt
+    auth = base64.b64encode(('riot:' + token).encode()).decode()
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port}/lol-champ-select/v1/session',
+        headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as r:
+            s = json.load(r)
+        cid = _parse_draft(s)['selfChampionId']
+        _pt_cache.pop('session_timeout_port', None)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _endpoint_failure(port, e, now, 'session')
+        return _champ['id'], _champ['name']
+    if not cid:
+        _champ['id'] = _champ['name'] = None
+    if cid:
+        name = None
+        for en, meta in CHAMPS.items():
+            if meta.get('id') == cid:
+                name = meta.get('zh')
+                break
+        _champ['id'], _champ['name'] = cid, name
+    return _champ['id'], _champ['name']
+
+
+def lcu_phase(min_gap=2.0, timeout=1.0):
+    """当前 gameflow 阶段 (ChampSelect/GameStart/InProgress/...)，取不到返回 None。"""
+    now = time.time()
+    if now - _pt_cache['phase_at'] < min_gap:
+        return _pt_cache['phase']
+    _pt_cache['phase_at'] = now
+    pt = lcu_port_token()
+    if not pt:
+        _pt_cache['phase'] = None
+        return None
+    port, token = pt
+    auth = base64.b64encode(f'riot:{token}'.encode()).decode()
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port}/lol-gameflow/v1/gameflow-phase',
+        headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as r:
+            _pt_cache['phase'] = json.load(r)
+        _pt_cache.pop('phase_timeout_port', None)
+        if _pt_cache['phase'] in _DRAFT_CLEAR:
+            _forget_draft(_pt_cache['phase'])
+    except Exception as e:
+        _pt_cache['phase'] = None
+        _endpoint_failure(port, e, now, 'phase')
+    return _pt_cache['phase']
+
+
+def gameflow_roster(session, draft):
+    """Use gameflow's disclosed champion IDs only after matching the confirmed draft side."""
+    if not isinstance(session, dict) or session.get('phase') not in ('GameStart','InProgress') or not draft:
+        return None
+    own = draft.get('selfChampionId')
+    expected = {player['championId'] for player in draft.get('team', []) if player.get('championId')}
+    if not own or own not in expected:
+        return None
+    data = session.get('gameData') or {}
+    teams = [[player.get('championId') for player in (data.get(key) or ())[:5]]
+             for key in ('teamOne','teamTwo')]
+    if any(len(team) != 5 or any(type(cid) is not int or cid <= 0 for cid in team) for team in teams):
+        return None
+    candidates = [i for i, team in enumerate(teams) if expected.issubset(team)]
+    if len(candidates) == 1:
+        index, = candidates
+        return {'allies':teams[index], 'enemies':teams[1-index]}
+    return None
+
+
+def lcu_loading_roster(draft, timeout=.6):
+    if not draft or not draft.get('selfChampionId'):
+        return None
+    credentials = lcu_port_token()
+    if not credentials:
+        return None
+    port, token = credentials
+    auth = base64.b64encode(f'riot:{token}'.encode()).decode()
+    req = urllib.request.Request(f'https://127.0.0.1:{port}/lol-gameflow/v1/session',
+                                 headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as response:
+            return gameflow_roster(json.load(response), draft)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+CONFIRM = 2          # 阵亡确认次数
+HEARTBEAT = 5.0      # 心跳间隔（秒）
+CHAMP_SELECT = 'champ_select'   # 选人阶段：只报本人，不报队友
+
+
+# 本机 127.0.0.1 必须直连：系统/环境里的 http(s)_proxy 会把 localhost 也带走，
+# 走代理时 2999 与 LCU 都会假失败（表现为「一直 offline」）。
+_LOCAL_HOSTS = {'127.0.0.1', 'localhost'}
+# 只给本机 Riot 自签证书用：不校验证书，但 URL 由 _local() 卡死在本机回环。
+_CTX = ssl.create_default_context()
+_CTX.check_hostname = False
+_CTX.verify_mode = ssl.CERT_NONE
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """本机 API 不该有 302；一旦有，绝不跟过去——否则 Authorization 会被带到别的主机。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None          # 让 urllib 抛 HTTPError，而不是换站重发
+
+
+_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),                      # 不吃 http(s)_proxy
+    urllib.request.HTTPSHandler(context=_CTX),            # 本机证书放行
+    _NoRedirect(),                                        # 302 一律不跟
+)
+
+
+def _local(u):
+    """只放行 https + 本机回环 + 不带 userinfo 的 URL；Request 原样返回，保留 Authorization 头。"""
+    url = getattr(u, 'full_url', None) or u
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != 'https':
+        raise ValueError('refusing non-https url: ' + parts.scheme)
+    if parts.username or parts.password:
+        raise ValueError('refusing url with userinfo')
+    host = parts.hostname or ''
+    if host not in _LOCAL_HOSTS:
+        raise ValueError('refusing non-local url: ' + host)
+    return u
+
+
+def fetch(url=URL, timeout=1.2):
+    """读一次实时数据。拿不到返回 None（不抛异常，调用方只关心有没有）。"""
+    try:
+        with _OPENER.open(_local(url), timeout=timeout) as r:
+            return json.load(r)
+    except Exception:
+        return None
+
+
+def _identity(p):
+    """一个玩家可用于比对的全部身份串（不含账号密码，只有公开的召唤师信息）。"""
+    ids = set()
+    for k in ('riotId', 'summonerName'):
+        v = p.get(k)
+        if v:
+            ids.add(v)
+    # 「名字#TAG」拼一份，防止某些版本只给分段字段；
+    # 只用裸的 riotIdGameName 会把同名不同标签的陌生人认成自己，所以不单独放进去。
+    gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
+    if gn and tl:
+        ids.add(f'{gn}#{tl}')
+    return ids
+
+
+def _champion_key(me):
+    """把玩家身上的英雄字段解析成 (英文键, 中文名, id)。
+
+    客户端本地化时 championName 是「斯莫德」这种中文，rawChampionName 才是
+    `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
+    """
+    raw = (me or {}).get('rawChampionName') or ''
+    en = raw.split('_')[-1] if raw else ''
+    if en in CHAMPS:
+        return en, CHAMPS[en]['zh'], CHAMPS[en]['id']
+    def alias(value):
+        return re.sub(r'[^a-z0-9]', '', value.casefold())
+    if en:
+        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(en)]
+        if len(matches)==1:
+            key,meta=matches[0]
+            return key,meta['zh'],meta['id']
+    cn = (me or {}).get('championName') or ''
+    if cn in CHAMPS:                       # 英文客户端
+        return cn, CHAMPS[cn]['zh'], CHAMPS[cn]['id']
+    if cn:
+        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(cn)]
+        if len(matches)==1:
+            key,meta=matches[0]
+            return key,meta['zh'],meta['id']
+    if cn in ZH2ID:                        # 中文客户端、且没给 rawChampionName
+        return None, ZH2ID[cn]['zh'], ZH2ID[cn]['id']
+    return (en or cn or None), None, None
+
+
+
+def _inventory_ids(me):
+    """Only the positively matched player. Missing or malformed is not an empty bag."""
+    rows = me.get('items')
+    if not isinstance(rows, list):
+        return None
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        ident, count = row.get('itemID'), row.get('count', 1)
+        if type(ident) is not int or ident <= 0 or type(count) is not int or not 1 <= count <= 99:
+            return None
+        result.extend([ident] * count)
+    return result
+
+
+def _held_coverage(active, me):
+    """海克斯清单的可得性说明（只报事实，不猜）。
+
+    2999 的 activePlayer.fullRunes 实测是空对象 {}，allPlayers[].runes 为 null，
+    events 里也没有海克斯相关事件，因此**没有任何字段能给出「本局已选 4 张」**。
+    即使 fullRunes 将来有内容，那也是常规符文（基石/系别/碎片），不是海克斯强化，
+    不能当已选强化用。所以 complete 恒为 False，直到有别的可信来源。
+    """
+    fr = (active or {}).get('fullRunes')
+    fr_empty = not (isinstance(fr, dict) and any(fr.values()))
+    pr = (me or {}).get('runes')
+    return {'complete': False, 'known': [], 'source': 'lcu2999',
+            'evidence': 'activePlayer.fullRunes=%s; allPlayers[].runes=%s; 2999 无 augment 字段'
+                        % ('{}' if fr_empty else 'non-empty(常规符文, 非海克斯)', 'null' if pr is None else 'set')}
+
+
+def _loading_roster(players, me, *, own_first=False):
+    own_team = me.get('team')
+    if own_team not in ('ORDER', 'CHAOS'):
+        return None
+    teams = {'allies': [], 'enemies': []}
+    for player in players:
+        team = player.get('team')
+        if team in ('ORDER', 'CHAOS'):
+            side = 'allies' if team == own_team else 'enemies'
+            if len(teams[side]) < 5:
+                teams[side].append(_champion_key(player)[2])
+    # Live Client groups the physical loading rows by ORDER (top) and CHAOS
+    # (bottom). Keep that order separate from the sidebars' local-player sides.
+    # LCU's gameflow roster exposes membership before the cards have a column order.
+    columns = {side: row for side, row in teams.items() if len(row) == 5}
+    if own_first and 'allies' in columns:
+        allies = columns['allies']
+        loading_first = _champion_key(me)[2]
+        # Give the local hero a stable position in the event's input row,
+        # even when the API moves that entry into gameplay order. In KIWI
+        # this is only a canonical order: the loading HUD reads the native
+        # gold name to place the local card at its physical column.
+        if loading_first and allies.count(loading_first) == 1:
+            columns['allies'] = teams['allies'] = [
+                loading_first, *(hero for hero in allies if hero != loading_first)
+            ]
+            teams['localCardRow'] = 0 if own_team == 'ORDER' else 1
+        else:
+            del columns['allies']
+    if columns:
+        sides = ('allies', 'enemies') if own_team == 'ORDER' else ('enemies', 'allies')
+        teams['cardRows'] = [columns.get(side, [None] * 5) for side in sides]
+    return teams
+
+
+def _fill_one_loading_slot(row, prior_teams):
+    if len(row) != 5 or row.count(None) != 1:
+        return row
+    present = set(row) - {None}
+    if len(present) != 4:
+        return row
+    # A full roster from this match can identify the sole missing member.
+    # Its list order conveys no information about loading-screen columns.
+    missing = set()
+    for team in prior_teams:
+        members = set(team)
+        if len(members) == 5 and None not in members and present < members:
+            missing.update(members - present)
+    if len(missing) != 1:
+        return row
+    hero, = missing
+    return [hero if cid is None else cid for cid in row]
+
+
+def _merge_loading_rows(prior, current, conflicts):
+    rows = []
+    for line, (old_row, new_row) in enumerate(zip(prior, current, strict=True)):
+        row = []
+        for column, (old, new) in enumerate(zip(old_row, new_row, strict=True)):
+            if old is not None and new is not None and old != new:
+                conflicts.add((line, column))
+            row.append(new if new is not None else old)
+        # A hero appearing elsewhere while their old slot is unreadable is
+        # also a conflict. Avoid painting their reading twice.
+        for column, hero in enumerate(row):
+            if hero is not None and row.count(hero) > 1:
+                conflicts.add((line, column))
+        rows.append([hero if (line, column) not in conflicts else None
+                     for column, hero in enumerate(row)])
+    return rows
+
+
+def sample_of(raw):
+    """从 allgamedata 里抽最小样本。
+
+    身份：只用 activePlayer 的 riotId / (riotIdGameName#riotIdTagLine) / summonerName
+    去 allPlayers 里严格比对；**匹配不到就是 unknown，绝不拿 allPlayers[0] 冒充本人**。
+    英雄：activePlayer 不带 championName，所以取本人那条的 rawChampionName 解析。
+    """
+    if not raw:
+        return None
+    active = raw.get('activePlayer') or {}
+    players = raw.get('allPlayers') or []
+    mine = _identity(active)
+    me = None
+    if mine:
+        for p in players:
+            if _identity(p) & mine:
+                me = p
+                break
+    # 匹配不到就是 unknown（不退回第一个玩家）
+    me = me or {}
+
+    game = raw.get('gameData') or {}
+    champ_en, champ_zh, champ_id = _champion_key(me)
+    level = me.get('level') or active.get('level')
+    is_dead = me.get('isDead')
+    if is_dead is None:
+        is_dead = active.get('isDead')
+    respawn = me.get('respawnTimer')
+    if respawn is None:
+        respawn = active.get('respawnTimer')
+    sample = {
+        't': game.get('gameTime'),
+        'gameMode': game.get('gameMode'),
+        'hero': champ_zh,                 # 中文名；解析不到为 None（unknown）
+        'heroId': champ_id,
+        'heroEn': champ_en,
+        'level': level,
+        'isDead': bool(is_dead),
+        'respawn': respawn,
+        'inventoryIds': _inventory_ids(me),
+        'heldCoverage': _held_coverage(active, me),
+    }
+    if isinstance(sample['t'], (int, float)) and 0 <= sample['t'] < 1:
+        roster = _loading_roster(players, me, own_first=sample['gameMode'] == 'KIWI')
+        if roster:
+            sample['loadingRoster'] = roster
+    return sample
+
+
+class StateMachine:
+    """纯状态机：喂样本，出事件。不发请求、不写文件，方便测试。"""
+
+    def __init__(self):
+        self.state = OFFLINE
+        self._dead_hits = 0
+        self.phase = None          # loading / waiting（LCU 阶段给的旁证），None 表示没有
+        self.known_hero = (None, None)   # (championId, 中文名)，选人阶段由 LCU 确认
+        self.draft = None                # 本局已确认的 draft（只限同一局；离开即清）
+        self.loading_roster = None
+        self._loading_column_conflicts = set()
+
+    def feed(self, s):
+        """s = sample_of(...) 的结果或 None。返回事件列表 [(kind, payload)]。"""
+        events = []
+        if s is None and self.phase in (LOADING, WAITING):
+            if self.phase == WAITING and self.state in (IN_GAME, DEATH):
+                return events
+            # 2999 还没就绪, 但客户端阶段说对局正在进行: 只标「加载中/等待数据」, 不冒充已识别
+            cid, cname = self.known_hero or (None, None)
+            payload = {'state': self.phase, 't': None, 'hero': cname, 'heroId': cid}
+            if self.draft:
+                payload['draft'] = self.draft
+            if self.loading_roster:
+                payload['loadingRoster'] = self.loading_roster
+            if self.state != self.phase:
+                self.state = self.phase
+                events.append(('state', payload))
+            else:
+                events.append(('tick', payload))
+            return events
+
+        if s is None:
+            self._dead_hits = 0
+            if self.state != OFFLINE:
+                self.state = OFFLINE
+                events.append(('state', {'state': OFFLINE, 't': None}))
+            return events
+
+        # The live API can answer while the loading screen still owns the game:
+        # observed gameTime stayed at 0.0278 for ten seconds. Readable != started.
+        clock=s.get('t')
+        if (not s.get('isDead') and isinstance(clock,(int,float)) and 0<=clock<1
+                and self.state in (OFFLINE,CHAMP_SELECT,LOADING,WAITING)):
+            payload={'state':WAITING,'t':clock,'hero':s.get('hero'),'heroId':s.get('heroId'),
+                     'level':s.get('level'),'gameMode':s.get('gameMode')}
+            if self.draft:payload['draft']=self.draft
+            roster = s.get('loadingRoster')
+            previous = self.loading_roster or {}
+            previous_rows = previous.get('cardRows')
+            current_rows = (roster or {}).get('cardRows')
+            if current_rows:
+                sides = ('allies', 'enemies')
+                prior_teams = tuple(previous.get(side, ()) for side in sides)
+                roster = dict(roster, **{side: _fill_one_loading_slot(roster[side], (members,))
+                                         for side, members in zip(sides, prior_teams, strict=True)})
+                if previous_rows:
+                    current_rows = _merge_loading_rows(previous_rows, current_rows,
+                                                       self._loading_column_conflicts)
+                else:
+                    self._loading_column_conflicts.clear()
+                    current_rows = [_fill_one_loading_slot(row, prior_teams) for row in current_rows]
+                roster['cardRows'] = current_rows
+                self.loading_roster = roster
+            elif roster and not previous_rows:
+                self.loading_roster = roster
+            if self.loading_roster:
+                payload['loadingRoster'] = self.loading_roster
+            kind='tick' if self.state==WAITING else 'state'
+            self.state=WAITING
+            return [(kind,payload)]
+
+        if s['isDead']:
+            self._dead_hits += 1
+        else:
+            self._dead_hits = 0
+
+        want = DEATH if self._dead_hits >= CONFIRM else IN_GAME
+        payload = {'state': want, 't': s.get('t'), 'hero': s.get('hero'), 'heroId': s.get('heroId'),
+                   'level': s.get('level'), 'gameMode': s.get('gameMode')}
+        if self.draft:
+            payload['draft'] = self.draft
+        if 'inventoryIds' in s:
+            payload['inventoryIds'] = s['inventoryIds']
+        if s.get('heldCoverage') is not None:
+            payload['heldCoverage'] = s.get('heldCoverage')
+        if want == DEATH:
+            r = s.get('respawn')
+            payload['respawn'] = round(float(r), 1) if isinstance(r, (int, float)) else None
+        if want != self.state:
+            self.state = want
+            events.append(('state', payload))
+        else:
+            events.append(('tick', payload))
+        return events
+
+
+def champ_select_payload(now=None):
+    """选人阶段的事件：本人英雄（LCU 的 localPlayerCellId -> myTeam[].championId）。
+
+    换英雄立刻变；取不到就是 None（unknown 占位），绝不拿队友顶替。不在选人阶段返回 None。
+    """
+    # The ordinary two-second gameflow cache can miss most of a short pick.
+    # The state worker is independent of foreground focus.
+    previous = _pt_cache.get('phase')
+    fast = previous in _PREGAME or previous in (None, 'None', 'ChampSelect')
+    phase = lcu_phase(min_gap=_DRAFT_POLL if fast else 2.0)
+    source = 'lcu-champ-select'
+    _pt_cache['log_phase'] = None
+    if phase == 'ChampSelect':
+        d = lcu_draft(min_gap=_DRAFT_POLL)
+    elif phase is None:
+        ux = _lcu_client_presence(time.time())
+        _client_log.poll(_pt_cache.get('league_client_pids'), ux)
+        _pt_cache['log_phase'] = _client_log.phase
+        if _client_log.phase != 'ChampSelect' or not _client_log.draft:
+            return None
+        d = _client_log.draft
+        source = 'client-log-champ-select'
+    else:
+        _client_log.reset()
+        return None
+    cid = (d or {}).get('selfChampionId')
+    cname = None
+    for _en, _meta in CHAMPS.items():
+        if cid is not None and _meta.get('id') == cid:
+            cname = _meta.get('zh')
+            break
+    ps = {'state': CHAMP_SELECT, 't': None, 'wall': round(now if now is not None else time.time(), 3),
+          'hero': cname, 'heroId': cid, 'level': None, 'respawn': None,
+          'source': source}
+    if d is not None:
+        ps['draft'] = d
+    _champ.update(id=cid, name=cname, at=ps['wall'])
+    return ps
+
+
+class ChampSelectTracker:
+    """只在「换了英雄」或「刚进选人」时放行一次，避免同一英雄刷屏。
+
+    离开选人阶段会清空，下次进来重新发。
+    """
+
+    def __init__(self):
+        self.key = None
+        self.draft = None
+        self.source = None
+
+    def poll(self, now=None):
+        p = champ_select_payload(now)
+        if p is None:
+            self.key = None
+            self.draft = None
+            return None
+        self.draft = p.get('draft')
+        self.source = p['source']
+        d = p.get('draft') or {}
+        key = (p['heroId'], p['hero'],
+               d.get('initialSelectionPending'),d.get('opponentsVisible'),tuple(d.get('initialChoices') or ()),
+               tuple(d.get('bench') or ()),
+               tuple((t.get('cellId'), t.get('championId'), t.get('isSelf')) for t in (d.get('team') or ())),
+               self.source)
+        if key == self.key:
+            return None
+        self.key = key
+        return p
+
+
+def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
+    metrics=Metrics('state')
+    out_path = out_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                        'out', 'states.jsonl')
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    sm = StateMachine()
+    cst = ChampSelectTracker()
+    ticks = 0
+    last_write = 0.0
+    last_state = None
+    last_mode = None
+    last_roster = None
+    last_inventory = None
+    next_roster_poll = 0.0
+    print(f'状态识别已启动 -> {out_path}', flush=True)
+
+    def emit(payload, confirmed_lobby=False):
+        nonlocal last_write, last_state, last_mode, last_roster, last_inventory
+        if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
+            payload = dict(payload, draftUnavailable=True)
+        if confirmed_lobby:
+            payload = dict(payload, lobbyConfirmed=True)
+        with open(out_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        last_write, last_state = payload.get('wall') or time.time(), payload.get('state')
+        last_mode = payload.get('gameMode')
+        last_roster = payload.get('loadingRoster')
+        last_inventory = payload.get('inventoryIds')
+
+    while True:
+        metrics.flush()
+        if max_ticks is not None and ticks >= max_ticks:
+            return
+        ticks += 1
+        now = time.time()
+
+        # 选人优先：换英雄要立刻发，不能等 state 变化
+        with metrics.span('lcu_poll'):
+            cs = cst.poll(now)
+        if cs:
+            # Publish the completion time, including slow endpoint discovery.
+            cs['wall'] = round(time.time(), 3)
+            emit(cs)
+            sm.state = cs['state']
+            sm.known_hero = (cs.get('heroId'), cs.get('hero'))
+            sm.draft = cs.get('draft')
+            sm.loading_roster, next_roster_poll = None, 0.0
+            print(f"选人 -> {cs.get('hero') or 'unknown'} (heroId={cs.get('heroId')})", flush=True)
+            time.sleep(interval)
+            continue
+        if cst.key is not None:
+            if now-last_write >= heartbeat:
+                hb = {'state': CHAMP_SELECT, 't': None, 'wall': round(now, 3),
+                      'heroId': cst.key[0], 'hero': cst.key[1],
+                      'level': None, 'source': cst.source}
+                if cst.draft:
+                    hb['draft'] = cst.draft
+                emit(hb)
+            # 还在选人、英雄没换：不落盘，也绝不能往下走去 fetch 发一条 offline
+            time.sleep(interval)
+            continue
+
+        # cst.poll already queried gameflow. A positive lobby/queue reading
+        # while idle rules out an active match, so do not block that worker
+        # on port 2999. Unknown phases still probe for mid-game startup.
+        ph = _pt_cache.get('phase')
+        idle = sm.state in (OFFLINE, CHAMP_SELECT)
+        if idle and ph in _PREGAME:
+            metrics.count('pregame_skipped_game_api')
+            s = None
+        else:
+            with metrics.span('game_api'):
+                quick = idle and ph in (None, 'None')
+                s = sample_of(fetch(timeout=_IDLE_GAME_TIMEOUT) if quick else fetch())
+        confirmed_lobby = False
+        if s is None:
+            lobby_phase = ph or _pt_cache.get('log_phase')
+            confirmed_lobby = lobby_phase in _PREGAME or lobby_phase in ('EndOfGame', 'PreEndOfGame', 'WaitingForStats')
+            sm.phase = LOADING if ph == 'GameStart' else (WAITING if ph == 'InProgress' else None)
+            sm.known_hero = lcu_champion() if sm.phase else (None, None)
+            sm.draft = lcu_draft() if sm.phase else None
+            if not sm.phase:
+                sm.loading_roster, next_roster_poll = None, 0.0
+            elif now >= next_roster_poll and sm.loading_roster is None:
+                sm.loading_roster = lcu_loading_roster(sm.draft)
+                next_roster_poll = now + 2
+        else:
+            sm.phase = None
+            if not isinstance(s.get('t'), (int,float)) or s['t'] >= 1:
+                sm.loading_roster, next_roster_poll = None, 0.0
+        evs = sm.feed(s)
+        wrote = False
+        for kind, payload in evs:
+            fresh = (now - last_write) >= heartbeat
+            if (kind == 'state' or fresh or payload.get('state') != last_state or payload.get('gameMode') != last_mode
+                    or payload.get('inventoryIds') != last_inventory
+                    or payload.get('loadingRoster') != last_roster):
+                payload = dict(payload, wall=round(now, 3), source='lcu2999')
+                emit(payload, confirmed_lobby)
+                wrote = True
+                if kind == 'state':
+                    print(f"状态 -> {payload['state']}" + (f" (复活 {payload.get('respawn')}s)"
+                                                          if payload.get('respawn') else ''), flush=True)
+        # 没有事件时也按心跳写一行, 让下游能判断「活着但没对局」
+        if not wrote and (now - last_write) >= heartbeat:
+            payload = {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': 'lcu2999'}
+            emit(payload, confirmed_lobby)
+        time.sleep(interval)
+
+
+def main(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
+    return run(out_path, interval, heartbeat, max_ticks)
+
+
+if __name__ == '__main__':
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', default=None)
+    ap.add_argument('--interval', type=float, default=0.4)
+    ap.add_argument('--max-ticks', type=int, default=None, help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    main(a.out, a.interval, max_ticks=a.max_ticks)
+

@@ -1,0 +1,181 @@
+using System;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+internal sealed partial class LeagueSkin {
+    internal Button NavLibrary, NavSettings, ButtonForData;
+    internal Action<Action<ShortcutSettings>> ChangePreference;
+    RuneLibrary library;
+    MediaPlayer audition;
+    string[] sections={"draft","choice-light","game-badge"};
+    string[] sectionViews={"DraftGroup","ChoiceGroup","GameGroup"};
+    Button[] sectionLinks;
+    FrameworkElement Element(string name) { return (FrameworkElement)View.FindName(name); }
+    CheckBox Check(string name) { return (CheckBox)Element(name); }
+    Slider Volume { get { return (Slider)Element("RecommendationVolume"); } }
+    void SelectTag(Button b,bool yes) { b.Tag=yes?"selected":""; }
+    void VisibleIf(string name,bool yes) { Element(name).Visibility=yes?Visibility.Visible:Visibility.Collapsed; }
+    internal void SetHero(string hero) {
+        Text("ConfirmedHero").Text=String.IsNullOrWhiteSpace(hero)?"":"当前英雄   "+hero;
+        VisibleIf("ConfirmedHero",!String.IsNullOrWhiteSpace(hero));
+    }
+    void InitialisePages() {
+        NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
+        sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
+        NavSettings.Click+=delegate{ ShowPage("draft"); };
+        sectionLinks[0].Click+=delegate{ ShowPage("draft"); };
+        NavChoiceLight.Click+=delegate{ ShowPage("choice-light"); };
+        NavGameBadge.Click+=delegate{ ShowPage("game-badge"); };
+        NavLibrary.Click+=delegate{ ShowPage("library"); };
+        ButtonForData.Click+=delegate{ ShowPage("data"); };
+        Button("NavDiagnostics").Click+=delegate{ Navigate(NavAutoLaunch); };
+        Button("StatusFix").Click+=delegate{ Navigate(OcrAction.IsEnabled?NavOcr:NavAutoLaunch); };
+        Button("BackToChoice").Click+=delegate{ Navigate(NavChoiceLight); };
+        PreviewToggle("ShowDraft","TeamExample","RoutesExample","LoadingExample");
+        PreviewToggle("ShowChoice","CardExample");
+        PreviewToggle("ShowGame","GameExample");
+        BindSwitch("DraftRank",(s,v)=>s.draftRankEnabled=v);
+        BindSwitch("DraftTeam",(s,v)=>s.team=v);
+        BindSwitch("DraftRoutes",(s,v)=>s.routes=v);
+        BindSwitch("LoadingStats",(s,v)=>s.loading=v);
+        BindSwitch("TabStrip",(s,v)=>s.tab=v);
+        BindSwitch("ShopPanel",(s,v)=>s.shop=v);
+        Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
+        Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
+        Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
+        Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
+        Button("FxStatic").Click+=delegate{ Change(s=>s.effect="static"); };
+        Button("FxOff").Click+=delegate{ Change(s=>s.effect="off"); };
+        Volume.ValueChanged+=delegate{ Change(s=>s.volume=(int)Math.Round(Volume.Value)); };
+        Button("PlaySound").Click+=delegate{
+            try {
+                if(audition==null) {
+                    audition=new MediaPlayer();
+                    audition.MediaFailed+=delegate{ Text("SettingFeedback").Text="试听失败，请检查播放设备"; };
+                }
+                audition.Open(new Uri(Path.Combine(Program.Bundle,@"resources\desktop\choice-fx\audio\acquire.wav")));
+                audition.Volume=Volume.Value/100;
+                audition.Play();
+            } catch(Exception) {Text("SettingFeedback").Text="暂时无法试听";}
+        };
+    }
+    void PreviewToggle(string name,params string[] previews) {
+        var button=Button(name);
+        button.Click+=delegate{
+            bool show=Element(previews[0]).Visibility!=Visibility.Visible;
+            foreach(string preview in previews)VisibleIf(preview,show);
+            button.Content=show?"收起预览":"预览";
+        };
+    }
+    internal void RefreshBook(){ if(CurrentPage=="library" && library!=null)library.Open(false); }
+    void Change(Action<ShortcutSettings> apply) { if(ChangePreference!=null)ChangePreference(apply); }
+    void BindSwitch(string name,Action<ShortcutSettings,bool> setter) {
+        var box=Check(name);
+        box.Click+=delegate{ Change(s=>setter(s,box.IsChecked==true)); };
+    }
+    void Navigate(Button b) { b.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); }
+    internal void ShowPage(string page) {
+        int group=Array.IndexOf(sections,page);
+        bool layout=page=="card-layouts", prefs=group>=0 || layout, home=page=="status", book=page=="library";
+        bool diag=!home && !prefs && !book;
+        CurrentPage=page;
+        if(audition!=null)audition.Stop();
+        SelectTag(NavStatus,home);SelectTag(NavSettings,prefs);SelectTag(NavLibrary,book);SelectTag(Button("NavDiagnostics"),diag);
+        Element("MainContent").VerticalAlignment=prefs?VerticalAlignment.Top:VerticalAlignment.Center;
+        VisibleIf("PageBar",diag || prefs);
+        VisibleIf("SettingsBar",prefs); VisibleIf("DiagnosticsBar",diag);
+        VisibleIf("LibraryView",book);
+        VisibleIf("DataView",page=="data");
+        VisibleIf("ContentScroll",!layout && !book);
+        VisibleIf("CardLayoutsView",layout);
+        VisibleIf("StatusView",home);
+        VisibleIf("ChoiceLightView",group>=0);
+        VisibleIf("AutoLaunchView",page=="autolaunch");
+        VisibleIf("PerformanceView",page=="performance");
+        VisibleIf("OcrView",page=="ocr");
+        SelectTag(NavPerformance,page=="performance");
+        SelectTag(NavOcr,page=="ocr"); SelectTag(NavAutoLaunch,page=="autolaunch"); SelectTag(ButtonForData,page=="data");
+        Primary.View.IsDefault=home && Primary.Visible;
+        OcrAction.IsDefault=page=="ocr"&&OcrAction.IsEnabled;
+        CardLayouts.Save.IsDefault=layout;
+        Text("SettingFeedback").Text=prefs && !layout?"更改自动保存":"";
+        for(int i=0;i<sections.Length;i++){
+            VisibleIf(sectionViews[i],group==i);
+            SelectTag(sectionLinks[i],layout?i==1:group==i);
+        }
+        ordinaryContent.ScrollToTop();
+        if(book){
+            if(library==null)library=new RuneLibrary((Grid)Element("LibraryView"));
+            library.Open();
+        }
+    }
+    void PopulatePreferences(ShortcutSettings s,bool error) {
+        Check("DraftRank").IsChecked=s.draftRankEnabled;
+        Check("DraftTeam").IsChecked=s.team; Check("DraftRoutes").IsChecked=s.routes;
+        Check("LoadingStats").IsChecked=s.loading; Check("TabStrip").IsChecked=s.tab; Check("ShopPanel").IsChecked=s.shop;
+        SelectTag(Button("FxFull"),s.effect=="full");SelectTag(Button("FxOff"),s.effect=="off");SelectTag(Button("FxStatic"),s.effect=="static");
+        Volume.Value=s.volume;
+        Volume.IsEnabled=Button("PlaySound").IsEnabled=s.recommendationSound;
+        if(audition!=null){audition.Volume=s.volume/100.0; if(!s.recommendationSound)audition.Stop();}
+        var label=Text("SettingFeedback");
+        label.View.Foreground=Brush(error?"#E4AE9B":"#A09B8C");
+        label.Text=error?"未能保存，请重试":"更改自动保存";
+        choiceLightStatus.Text=s.effect=="off"?"关闭推荐光效，保留胜率与套路信息。":
+            "命中核心或持有胜率单独最高时，"+(s.effect=="full"?"播放入场光效，随后显示星光。":"只显示静态提示。");
+        try {
+            RefreshDraftExample(s);RefreshLayoutExample();RefreshGameExample(s);
+        } catch(Exception e) {Program.Log("settings preview: "+e.Message);}
+    }
+    StackPanel Example(string name,string title) {
+        var p=(StackPanel)Element(name);p.Children.Clear();
+        var heading=RuneUI.Text(title,12,"#C8AA6E",false); heading.Margin=new Thickness(0,0,0,9);
+        p.Children.Add(heading);return p;
+    }
+    Image Asset(string file,double size) {
+        return new Image{Width=size,Height=size,Source=RuneUI.Picture(Path.Combine(Program.Bundle,"dist","assets",file),96),Stretch=Stretch.UniformToFill};
+    }
+    void RefreshDraftExample(ShortcutSettings s) {
+        var row=(StackPanel)Element("TopRankExample");row.Children.Clear();
+        foreach(var pair in new[]{new[]{"11","21","#9CDDAA"},new[]{"119","45","#9CDDAA"},new[]{"81","149","#FA9494"}}) {
+            var grid=new Grid{Margin=new Thickness(0,0,10,0)};
+            grid.Children.Add(Asset("hero/"+pair[0]+".png",40));
+            grid.Children.Add(new Border{BorderThickness=new Thickness(s.draftRankFrame?s.draftRankFrameWidth:0),BorderBrush=Brush(pair[2])});
+            if(s.draftRankEnabled)grid.Children.Add(new TextBlock{Text=pair[1],FontSize=13,FontWeight=FontWeights.Bold,Foreground=Brush(pair[2]),Background=Brush("#D9010A13"),VerticalAlignment=VerticalAlignment.Bottom,HorizontalAlignment=HorizontalAlignment.Left,Padding=new Thickness(2,0,2,0)});
+            row.Children.Add(grid);
+        }
+        DraftPreview("TeamExample",s.team,"无极剑圣     53.5%    第 21 位","#9CDDAA");
+        DraftPreview("RoutesExample",s.routes,"高胜率组合    ·    4 枚核心符文","#F0E6D2");
+        DraftPreview("LoadingExample",s.loading,"53.5%    第 21 位","#9CDDAA");
+    }
+    void DraftPreview(string name,bool enabled,string sample,string ink) {
+        var hint=(TextBlock)Element(name);
+        hint.Text=enabled?sample:"已隐藏";
+        hint.Foreground=Brush(enabled?ink:"#A09B8C");
+    }
+    string lastStyle;
+    internal void RefreshLayoutExample() {
+        var name=CardLayouts.SavedName;
+        NavCardLayouts.Content=(name.Length==0?"查看版式":name)+"  ›";
+        if(lastStyle==name)return;
+        var container=Example("CardExample","卡底预览   ·   "+name);
+        var source=CardLayouts.SampleArt();
+        if(source!=null)container.Children.Add(new Image{Height=242,Source=source,Stretch=Stretch.Uniform});
+        lastStyle=name;
+    }
+    void RefreshGameExample(ShortcutSettings s) {
+        var p=Example("GameExample","局内预览");
+        p.Children.Add(RuneUI.Text("●  运行中        24   /   23          05:57",15,"#0AC8B9",true));
+        if(s.tab)p.Children.Add(RuneUI.Text("Tab     高胜率组合   ·   备选装备",13,"#F0E6D2",true,10));
+        if(s.shop) {
+            var r=RuneUI.Line();r.Margin=new Thickness(0,9,0,0);
+            r.Children.Add(RuneUI.Text("商店   ",13,"#A09B8C",false));
+            foreach(var id in new[]{3072,3031,3036,6676,3094,3508}) {
+                var icon=Asset("item/"+id+".png",31);icon.Margin=new Thickness(3,0,2,0);r.Children.Add(icon);
+            }
+            p.Children.Add(r);
+        }
+    }
+}
