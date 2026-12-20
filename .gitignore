@@ -1,0 +1,27 @@
+# Generated files and machine-local state
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+*.log
+*.dmp
+*.exe
+*.zip
+.vs/
+.vscode/
+.idea/
+node_modules/
+build/
+out/
+dist/
+deliverables/
+verification/
+runtime/
+*.local.json
+settings.json
+Thumbs.db
+.DS_Store
