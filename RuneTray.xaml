@@ -3,7 +3,7 @@
  Width="244" Height="152" Padding="0" Background="Transparent" BorderThickness="0"
  HasDropShadow="False" OverridesDefaultStyle="True" FontSize="13" Foreground="#F0E6D2"
  TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Auto"
- UseLayoutRounding="True" SnapsToDevicePixels="True" AutomationProperties.Name="海克斯符文助手托盘菜单">
+ UseLayoutRounding="True" SnapsToDevicePixels="True" AutomationProperties.Name="海斗小抄托盘菜单">
  <ContextMenu.Resources>
   <Style TargetType="TextBlock">
    <Setter Property="LineHeight" Value="18"/>

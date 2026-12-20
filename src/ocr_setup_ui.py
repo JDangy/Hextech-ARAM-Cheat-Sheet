@@ -125,7 +125,7 @@ def _task_dialog(instruction, content, buttons, *, progress=None, observe=None):
     if progress:
         config.flags |= 0x0400
     config.commonButtons = 0x0008  # Localized Cancel button, Escape and close.
-    config.title = '海克斯大乱斗助手'
+    config.title = '海斗小抄'
     config.instruction, config.content = instruction, content
     config.buttons = array
     config.buttonCount = len(buttons)
@@ -204,5 +204,5 @@ def show_setup(initial, *, check=probe_ocr, install=install_windows_ocr, dialog=
     except (OSError, RuntimeError, ValueError):
         ctypes.windll.user32.MessageBoxW(None,
             '暂时无法完成中文识别检查。请稍后重新打开助手，或在 Windows 语言设置中检查简体中文组件。',
-            '海克斯大乱斗助手', 0x10)
+            '海斗小抄', 0x10)
         return False

@@ -1,61 +1,88 @@
 using System;
+using System.Drawing;
 using System.IO;
-using System.Security;
-using Microsoft.Win32;
-using Windows.Data.Xml.Dom;
-using Windows.UI.Notifications;
+using System.Windows.Forms;
 
-internal static class StartupNotification {
-    internal const string AppId = "LOLHextechAssistant.Desktop";
-    internal const string AppName = "海克斯符文助手";
-    const string Protocol = "lolhextechassistant";
+// The notification belongs to this desktop, never to the game window.
+internal sealed class StartupNotification : Form {
+    internal const string AppName = "海斗小抄";
+    internal const string ClosingText = "检测到联盟客户端关闭，海斗小抄也要关闭";
+    internal const int DisplayMs = 3200;
+    static StartupNotification current;
+    readonly Timer timer = new Timer { Interval = DisplayMs };
+    readonly string heading, message;
+    readonly Image icon;
+    readonly float scale;
+    readonly Font titleFont, bodyFont;
 
-    internal static bool TryShow(string title, string body, string logoPath) {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            var p = base.CreateParams;
+            p.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            return p;
+        }
+    }
+    internal StartupNotification(bool ending, bool automatic, string logo, Rectangle area, float dpi) {
+        heading = ending ? AppName : (automatic ? "海斗小抄已随联盟启动" : "海斗小抄已启动");
+        message = ending ? ClosingText : "进入选人后，自动显示英雄胜率和符文推荐。";
+        Text = heading;
+        AccessibleDescription = message;
+        StartPosition = FormStartPosition.Manual;
+        FormBorderStyle = FormBorderStyle.None;
+        AutoScaleMode = AutoScaleMode.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        DoubleBuffered = true;
+        BackColor = Color.FromArgb(2, 12, 21);
+        scale = Math.Max(1f, dpi / 96f);
+        titleFont = new Font("Microsoft YaHei UI", Px(16), FontStyle.Bold, GraphicsUnit.Pixel);
+        bodyFont = new Font("Microsoft YaHei UI", Px(14), FontStyle.Regular, GraphicsUnit.Pixel);
+        if (File.Exists(logo)) {
+            using (var img = Image.FromFile(logo)) icon = new Bitmap(img);
+        }
+        int w = Math.Min(Px(414), area.Width - Px(24)), h = Px(96);
+        Bounds = new Rectangle(area.Right - w - Px(12), area.Bottom - h - Px(12), w, h);
+        timer.Tick += delegate { Close(); };
+        Shown += delegate { timer.Start(); };
+        MouseUp += delegate { Close(); };
+    }
+    int Px(int size) { return (int)Math.Round(size * scale); }
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        using (var pen = new Pen(Color.FromArgb(171, 143, 86), Px(1)))
+            g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        int x = Px(82);
+        if (icon != null) {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.DrawImage(icon, Px(16), Px(22), Px(52), Px(52));
+        }
+        var style = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+        TextRenderer.DrawText(g, heading, titleFont, new Rectangle(x, Px(17), Width-x-Px(10), Px(26)),
+            Color.FromArgb(240,230,210), style | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        TextRenderer.DrawText(g, message, bodyFont, new Rectangle(x, Px(49), Width-x-Px(10), Px(43)),
+            Color.FromArgb(205, 194, 169), style | TextFormatFlags.WordBreak);
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) {
+            if (current == this) current = null;
+            timer.Dispose();
+            if (icon != null) icon.Dispose();
+            titleFont.Dispose();
+            bodyFont.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+    internal static void Notify(Form host, bool ending, bool automatic) {
         try {
-            string logo = Path.GetFullPath(logoPath);
-            if (!File.Exists(logo)) throw new FileNotFoundException("缺少通知图标", logo);
-            Register(logo);
-            return Show(title, body, logo);
-        } catch (Exception error) {
-            Program.Log("startup notification: " + error);
-            return false;
-        }
-    }
-
-    static void Register(string logo) {
-        string exe = typeof(StartupNotification).Assembly.Location;
-        using (RegistryKey identity = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + AppId)) {
-            identity.SetValue("DisplayName", AppName);
-            identity.SetValue("IconUri", logo);
-            identity.SetValue("IconBackgroundColor", "transparent");
-        }
-        // A protocol click uses the normal single-instance launch path to open the
-        // assistant. Only the fixed executable is run; the URI is never an argument.
-        using (RegistryKey scheme = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + Protocol)) {
-            scheme.SetValue(null, "URL:" + AppName);
-            scheme.SetValue("URL Protocol", "");
-            using (RegistryKey command = scheme.CreateSubKey(@"shell\open\command"))
-                command.SetValue(null, "\"" + exe + "\"");
-        }
-    }
-
-    static bool Show(string title, string body, string logo) {
-        ToastNotifier notifier = ToastNotificationManager.CreateToastNotifier(AppId);
-        // Windows creates the per-sender notification settings on the first Show.
-        // A new AUMID can return ERROR_NOT_FOUND when Setting is queried before
-        // that first submission. Show itself enforces the user's notification policy.
-        var xml = new XmlDocument();
-        xml.LoadXml("<toast activationType=\"protocol\" launch=\"" + Protocol + "://open\">" +
-            "<visual><binding template=\"ToastGeneric\">" +
-            "<text>" + SecurityElement.Escape(title) + "</text>" +
-            "<text>" + SecurityElement.Escape(body) + "</text>" +
-            "<image placement=\"appLogoOverride\" src=\"" + SecurityElement.Escape(new Uri(logo).AbsoluteUri) +
-            "\"/></binding></visual></toast>");
-        var toast = new ToastNotification(xml) {
-            Tag = "startup",
-            ExpirationTime = DateTimeOffset.Now.AddMinutes(10)
-        };
-        notifier.Show(toast);
-        return true;
+            if (current != null) current.Close();
+            var area = Screen.FromHandle(host.Handle).WorkingArea;
+            using (var g = host.CreateGraphics()) {
+                current = new StartupNotification(ending, automatic,
+                    Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"), area, g.DpiX);
+            }
+            current.Show();
+        } catch (Exception ex) { Program.Log("notification: " + ex.Message); }
     }
 }

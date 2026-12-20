@@ -47,23 +47,83 @@ internal static partial class LeagueAutoStart {
         }
         using (var stream=EmbeddedLink()) InstallFile(stream,Helper);
     }
-    static void AddShortcut() {
-        // This is an ordinary Start menu entry, not a second login trigger.
-        string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "海克斯符文助手.lnk");
+    const string ShortcutName = "海斗小抄";
+    const string DesktopCreated = "DesktopShortcutCreated";
+    const string LegacyDescription = "海克斯符文助手 · 随游戏启动设置";
+
+    static bool OwnedShortcut(dynamic link,string description,string installed) {
+        // A matching filename alone does not establish ownership. Leave customized
+        // links, foreign targets and links to a newer installation untouched.
+        string target=(string)link.TargetPath;
+        if ((string)link.Description!=description || String.IsNullOrEmpty(target)
+            || !String.IsNullOrEmpty((string)link.Arguments) || !String.IsNullOrEmpty((string)link.Hotkey)
+            || (int)link.WindowStyle!=1) return false;
+        string icon=(string)link.IconLocation;
+        if (!String.IsNullOrEmpty(icon) && icon!=",0") return false;
+        string dir=Path.GetDirectoryName(target), current=Path.GetDirectoryName(installed);
+        Version prior,version;
+        return SamePath(Path.GetFileName(target),MainFile)
+            && SamePath(dir,(string)link.WorkingDirectory)
+            && SamePath(Path.GetDirectoryName(dir),Path.GetDirectoryName(current))
+            && Version.TryParse(Path.GetFileName(dir),out prior)
+            && Version.TryParse(Path.GetFileName(current),out version) && prior<=version;
+    }
+    static void UpdateShortcut(string folder,string installed,bool desktop,bool create) {
+        if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return;
+        string path=Path.Combine(folder,ShortcutName+".lnk");
+        bool exists=File.Exists(path);
+        if (Directory.Exists(path) || (!exists && !create)) return;
         dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
-        dynamic shortcut=shell.CreateShortcut(path);
-        if (File.Exists(path) && (string)shortcut.Description!="海克斯符文助手 · 随游戏启动设置") return;
-        shortcut.TargetPath=Installed;
-        shortcut.WorkingDirectory=AppDir;
-        shortcut.Description="海克斯符文助手 · 随游戏启动设置";
-        shortcut.Save();
+        if (!exists && !desktop) {
+            string legacy=Path.Combine(folder,"海克斯符文助手.lnk");
+            if (File.Exists(legacy) && (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)==0
+                && OwnedShortcut(shell.CreateShortcut(legacy),LegacyDescription,installed)) {
+                File.Move(legacy,path);
+                exists=true;
+            }
+        }
+        if (exists && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return;
+        string temp=exists ? null : Path.Combine(folder,Guid.NewGuid().ToString("N")+".lnk");
+        try {
+            dynamic link=shell.CreateShortcut(temp??path);
+            if (exists) {
+                if (!OwnedShortcut(link,ShortcutName,installed)
+                    && (desktop || !OwnedShortcut(link,LegacyDescription,installed))) return;
+                if (SamePath((string)link.TargetPath,installed) && (string)link.Description==ShortcutName) return;
+            }
+            link.TargetPath=installed;
+            link.WorkingDirectory=Path.GetDirectoryName(installed);
+            link.Description=ShortcutName;
+            link.Save();
+            // A file created by another program in the meantime wins the name.
+            if (temp!=null) File.Move(temp,path);
+        } finally { if (temp!=null && File.Exists(temp)) File.Delete(temp); }
+    }
+    static void UpdateShortcuts(bool manual) {
+        // Both entries launch the installed copy directly, independently of the login task.
+        try { UpdateShortcut(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Installed,false,true); }
+        catch (Exception ex) { Trace.WriteLine(ex.Message); }
+        try {
+            string folder=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            using (var key=Registry.CurrentUser.CreateSubKey(PreferenceKey)) {
+                // If the player removed the desktop icon, do not recreate it on updates.
+                bool create=manual && key.GetValue(DesktopCreated)==null;
+                UpdateShortcut(folder,Installed,true,create);
+                if (create && !String.IsNullOrWhiteSpace(folder) && File.Exists(Path.Combine(folder,ShortcutName+".lnk")))
+                    key.SetValue(DesktopCreated,1,RegistryValueKind.DWord);
+            }
+        } catch (Exception ex) { Trace.WriteLine(ex.Message); }
     }
     internal static bool OpenInstalled() {
-        if (!Packaged || SamePath(Executable,Installed)) return false;
+        if (!Packaged) return false;
         using (var guard=new Mutex(false,SettingsMutex)) {
             if (!Enter(guard,10000)) throw new IOException("另一份助手正在更新。");
             try {
                 if (NewerInstalled()) return false;
+                if (SamePath(Executable,Installed)) {
+                    UpdateShortcuts(true);
+                    return false;
+                }
                 InstallFiles();
             } finally { guard.ReleaseMutex(); }
         }
@@ -108,7 +168,7 @@ internal static partial class LeagueAutoStart {
     static void RegisterLogin(dynamic service,dynamic folder,bool replace) {
         dynamic d=service.NewTask(0);
         d.RegistrationInfo.Source=LinkSource;
-        d.RegistrationInfo.Description="海克斯符文助手 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
+        d.RegistrationInfo.Description="海斗小抄 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
         d.Principal.UserId=UserSid;
         d.Principal.LogonType=3;
         d.Principal.RunLevel=0;
@@ -235,10 +295,7 @@ internal static partial class LeagueAutoStart {
                 throw;
             }
         }
-        if (change) {
-            try { AddShortcut(); }
-            catch (Exception ex) { Trace.WriteLine(ex.Message); }
-        }
+        if (change) UpdateShortcuts(false);
         return new LinkState(image==null ? "联动运行中，等待识别联盟" : "联动运行中");
     }
 }

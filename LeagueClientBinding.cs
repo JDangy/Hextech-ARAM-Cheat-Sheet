@@ -135,7 +135,7 @@ internal static partial class LeagueAutoStart {
     static void RegisterClientTask(dynamic service, dynamic folder, bool replace, string image, Action registered) {
         dynamic task = service.NewTask(0);
         task.RegistrationInfo.Source = TaskSource;
-        task.RegistrationInfo.Description = "海克斯符文助手 · 仅随英雄联盟主程序启动。在助手的「随游戏启动」中关闭。";
+        task.RegistrationInfo.Description = "海斗小抄 · 仅随英雄联盟主程序启动。在助手的「随游戏启动」中关闭。";
         task.Principal.UserId = UserSid;
         task.Principal.LogonType = 3; // current interactive user, no password
         task.Principal.RunLevel = 0;

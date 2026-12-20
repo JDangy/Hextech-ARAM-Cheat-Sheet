@@ -30,7 +30,10 @@ def badge_logo(size):
     if not icon.is_file():
         icon = Path(__file__).resolve().parents[1]/'standalone-build/payload/resources/logo.ico'
     with Image.open(icon) as source:
-        return source.convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
+        # The desktop icon is transparent. The in-game tile keeps its dark backing.
+        tile = Image.new('RGBA', source.size, '#020912')
+        tile.alpha_composite(source.convert('RGBA'))
+        return tile.resize((size, size), Image.Resampling.LANCZOS)
 
 
 @lru_cache(maxsize=32)

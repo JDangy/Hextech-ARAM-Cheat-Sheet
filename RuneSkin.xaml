@@ -107,7 +107,7 @@
    <Grid x:Name="Caption" Background="Transparent" Margin="16,0,4,0">
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
      <Image x:Name="CaptionLogo" Width="24" Height="24" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
-     <TextBlock x:Name="CaptionTitle" Text="海克斯符文助手" FontSize="18" LineHeight="26" FontWeight="Bold" VerticalAlignment="Center" Margin="9,0,0,0"/>
+     <TextBlock x:Name="CaptionTitle" Text="海斗小抄" FontSize="18" LineHeight="26" FontWeight="Bold" VerticalAlignment="Center" Margin="9,0,0,0"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
      <Button x:Name="Minimize" Style="{StaticResource Chrome}" ToolTip="最小化至托盘" AutomationProperties.Name="最小化至托盘"><Path Data="M 2,6 L 12,6" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
@@ -438,9 +438,9 @@ SOFTWARE.
          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <StackPanel Margin="0,0,18,0">
           <TextBlock Text="关闭联盟后退出助手" Style="{StaticResource SettingsValue}"/>
-          <TextBlock Text="客户端进程结束时，随它启动的助手也会退出。手动打开的助手不受影响。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
+          <TextBlock Text="联盟客户端和游戏都关闭后，海斗小抄会提示并退出。手动打开时也生效。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
          </StackPanel>
-         <CheckBox x:Name="AutoExitToggle" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" IsEnabled="False" AutomationProperties.Name="关闭联盟后退出助手" AutomationProperties.HelpText="自动启动的助手随客户端退出，手动启动时从托盘退出"/>
+         <CheckBox x:Name="AutoExitToggle" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" IsEnabled="False" AutomationProperties.Name="关闭联盟后退出助手" AutomationProperties.HelpText="手动或自动启动时均可随客户端退出"/>
         </Grid>
        </Border>
        <Border Margin="0,18,0,0" Padding="0,16,0,0" BorderThickness="0,1,0,0" BorderBrush="#303A3F">

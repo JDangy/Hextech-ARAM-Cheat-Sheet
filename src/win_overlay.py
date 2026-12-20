@@ -96,9 +96,9 @@ _dwm_cloaked = ctypes.windll.dwmapi.DwmGetWindowAttribute
 _sig(_dwm_cloaked, wt.LONG, wt.HWND, wt.DWORD, wt.LPVOID, wt.DWORD)
 _sig(u32.FindWindowExW,wt.HWND,wt.HWND,wt.HWND,wt.LPCWSTR,wt.LPCWSTR)
 
-PANEL_TITLE='海克斯助手 · 对局浮层'
-GLOW_TITLE='海克斯助手 · 推荐亮边'
-TAIL_TITLE='海克斯助手 · 推荐余光'
+PANEL_TITLE='海斗小抄 · 对局浮层'
+GLOW_TITLE='海斗小抄 · 推荐亮边'
+TAIL_TITLE='海斗小抄 · 推荐余光'
 
 
 def cursor_local(panel):

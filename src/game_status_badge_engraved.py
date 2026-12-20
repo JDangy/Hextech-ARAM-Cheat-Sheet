@@ -6,7 +6,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 
-BRAND = '海克斯符文助手'
+BRAND = '海斗小抄'
 INK = '#EDDFBF'
 GROUP_GAP = 11
 SIGNALS = {

@@ -100,7 +100,7 @@ internal static class Program {
                         string log = Path.Combine(Output, "desktop.log");
                         string details = File.Exists(log) ? "\r\n\r\n启动日志\r\n" + log : "";
                         if (!automatic)
-                            MessageBox.Show(error.Message + details, "海克斯符文助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show(error.Message + details, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return 2;
                     }
                 }
@@ -228,7 +228,9 @@ internal sealed class AssistantWindow : Form {
     readonly LeagueSkin skin;
     readonly LeagueTrayMenu trayMenu;
     bool paused;
-    bool leagueAutoLaunch, launchNoticePending, autoLaunchBusy, autoLaunchEnabled, autoExitEnabled, linkRepair;
+    bool leagueAutoLaunch, autoLaunchBusy, autoLaunchEnabled, autoExitEnabled, linkRepair;
+    bool clientSeen, clientExitRequested;
+    int absentSamples;
     bool loadingChoiceSettings;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
@@ -263,7 +265,7 @@ internal sealed class AssistantWindow : Form {
 
     internal AssistantWindow(bool visualPreview) {
         preview = visualPreview;
-        Text = "海克斯符文助手";
+        Text = "海斗小抄";
         BackColor = Paper;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -332,13 +334,13 @@ internal sealed class AssistantWindow : Form {
         };
         SetUpCardLayouts();
         tips = new ToolTip();
-        tray = new NotifyIcon { Icon = Icon, Text = "海克斯符文助手 · 正在准备", Visible = !preview };
+        tray = new NotifyIcon { Icon = Icon, Text = "海斗小抄 · 正在准备", Visible = !preview };
         trayMenu=new LeagueTrayMenu(delegate { RestoreWindow(); },TogglePause,
             delegate { exitRequested=true;Close(); });
         // This bridge never paints: it forwards native tray mouse/keyboard
         // menu activation after the canceled WinForms opening has unwound.
         var trayBridge=new ContextMenuStrip();
-        trayBridge.Items.Add(new ToolStripMenuItem("海克斯符文助手"));
+        trayBridge.Items.Add(new ToolStripMenuItem("海斗小抄"));
         trayBridge.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
             e.Cancel=true;
             var anchor=TrayPopupAnchor.Capture(tray);
@@ -348,6 +350,7 @@ internal sealed class AssistantWindow : Form {
         tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
         pulse = new System.Windows.Forms.Timer { Interval = 600 };
         pulse.Tick += delegate {
+            if (!closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
             if (Program.ShowRequest != null && Program.ShowRequest.WaitOne(0)) RestoreWindow();
             if (!closing && Visible && WindowState == FormWindowState.Normal && DateTime.UtcNow >= nextFrameCheck) RefreshFrame();
             if (!closing && running) RefreshHealth();
@@ -370,26 +373,32 @@ internal sealed class AssistantWindow : Form {
         Shown += async delegate {
             if (preview) return;
             if (leagueAutoLaunch) await UpdateAutoLaunch(null);
-            else await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null, null, true));
+            else {
+                StartupNotification.Notify(this, false, false);
+                await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null, null, true));
+            }
         };
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
     }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
-        launchNoticePending = true;
+        clientSeen = true;
         ShowInTaskbar = false;
         if (!IsHandleCreated) CreateHandle();
-        BeginInvoke((MethodInvoker)(async delegate { await CheckAndStart(false); }));
+        BeginInvoke((MethodInvoker)(async delegate {
+            if (closing || IsDisposed) return;
+            StartupNotification.Notify(this, false, true);
+            await CheckAndStart(false);
+        }));
     }
     internal void OnClientExited() {
         try {
-            if (!LeagueAutoStart.IsExitWithLeagueEnabled()) return;
             BeginInvoke((MethodInvoker)delegate {
                 if (closing || IsDisposed || !leagueAutoLaunch) return;
-                Program.Log("desktop exit: bound LeagueClient exited");
-                exitRequested = true;
-                Close();
+                // Give a restarting client or a still-running game time to take over.
+                nextPresenceCheck = 0;
+                RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
             });
         } catch (Exception error) {
             Program.Log("league auto-exit check: " + error.Message);
@@ -434,7 +443,7 @@ internal sealed class AssistantWindow : Form {
             if (!closing && !IsDisposed) {
                 skin.AutoLaunchToggle.IsEnabled = true;
                 skin.AutoLaunchDetect.IsEnabled = true;
-                skin.AutoExitToggle.IsEnabled = autoLaunchEnabled;
+                skin.AutoExitToggle.IsEnabled = true;
             }
         }
     }
@@ -590,17 +599,8 @@ internal sealed class AssistantWindow : Form {
             matchConfirmed=false;
             skin.SetHero(null);
         }
-        tray.Text = "海克斯符文助手 · " + title.Text;
+        tray.Text = "海斗小抄 · " + title.Text;
         trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
-        if (launchNoticePending && !closing && value != "checking" && value != "starting" &&
-            value != "recovering" && value != "stopping" && value != "installing") {
-            launchNoticePending = false;
-            bool ready = value == "ready";
-            StartupNotification.TryShow(
-                ready ? "已随英雄联盟启动" : title.Text,
-                ready ? "进入选人后，自动显示英雄胜率和符文推荐。" : description.Text,
-                Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"));
-        }
     }
     async void PrimaryAction() {
         if (closing) return;
@@ -619,7 +619,7 @@ internal sealed class AssistantWindow : Form {
         long owner = Handle.ToInt64();
         try {
             if (!File.Exists(Program.Python) || !File.Exists(Path.Combine(Program.Bundle, @"mvp\vision\desktop_backend.py")))
-                throw new IOException("请先完整解压压缩包，再打开海克斯符文助手。");
+                throw new IOException("请先完整解压压缩包，再打开海斗小抄。");
             Directory.CreateDirectory(Program.Output);
             result = await Task.Run(delegate {
                 if (closing) return new CheckResult { state = "cancelled" };
@@ -739,6 +739,13 @@ internal sealed class AssistantWindow : Form {
         } finally { foreach (var process in processes) process.Dispose(); }
         return 0;
     }
+    internal static bool ConfirmClientExit(ref bool seen, ref int misses, bool client, bool game) {
+        if (client || game) { seen = true; misses = 0; return false; }
+        if (!seen || ++misses < 2) return false;
+        seen = false;
+        misses = 0;
+        return true;
+    }
     void RefreshProcessPresence(double now) {
         if (now < nextPresenceCheck) return;
         nextPresenceCheck = now + 2;
@@ -751,6 +758,13 @@ internal sealed class AssistantWindow : Form {
             clientPresent=client;
             gamePid=pid;
             gamePresent=pid!=0;
+            if (!preview && !closing && !exitRequested &&
+                ConfirmClientExit(ref clientSeen, ref absentSamples, clientPresent, gamePresent)) {
+                if (!LeagueAutoStart.IsExitWithLeagueEnabled()) return;
+                Program.Log("desktop exit: League client and game closed");
+                clientExitRequested = exitRequested = true;
+                Close();
+            }
         } catch (System.ComponentModel.Win32Exception) { }
     }
     // Read the saved preference, never guess from the lobby window's dimensions.
@@ -852,7 +866,7 @@ internal sealed class AssistantWindow : Form {
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
         skin.SetHero(showHero ? HeroLabel(state.hero) : null);
-        tray.Text="海克斯符文助手 · "+title.Text;
+        tray.Text="海斗小抄 · "+title.Text;
         trayMenu.SetState(title.Text,paused,!busy,true);
     }
     static int WaitForDataUpdate(Process process) {
@@ -1000,7 +1014,7 @@ internal sealed class AssistantWindow : Form {
     }
     void HideToTray() {
         if (closing || preview) return;
-        Hide(); ShowInTaskbar = false; tray.Text = "海克斯符文助手 · " + title.Text;
+        Hide(); ShowInTaskbar = false; tray.Text = "海斗小抄 · " + title.Text;
     }
     internal void RestoreWindow() {
         if (closing) return;
@@ -1096,7 +1110,12 @@ internal sealed class AssistantWindow : Form {
         e.Cancel = true;
         if (closing) return;
         closing = true; running = false; pulse.Stop(); SetScreen("stopping");
-        await Task.Run(delegate { StopOwnedHelpers(); });
+        if (clientExitRequested) {
+            Hide();
+            StartupNotification.Notify(this, true, leagueAutoLaunch);
+        }
+        await Task.WhenAll(Task.Run(delegate { StopOwnedHelpers(); }),
+            Task.Delay(clientExitRequested ? StartupNotification.DisplayMs : 0));
         allowClose = true; tray.Visible = false; Close();
     }
     void UpdatePerfSubscription() {
