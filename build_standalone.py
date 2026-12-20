@@ -18,7 +18,7 @@ from bundle_unpack import Resource
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / 'build'
 MARKER = b'RuneBundle-Zstd-v1'
-APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM/main/assistant-latest.json'
+APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
 CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
       'StandaloneBundle', 'LeagueAutoStart', 'LeagueClientBinding', 'LeagueLinkSetup',
@@ -122,6 +122,8 @@ def compile_desktop(work, version):
     version_cs.write_text(
         '[assembly: System.Reflection.AssemblyTitle("海斗小抄")]\n'
         '[assembly: System.Reflection.AssemblyProduct("海斗小抄")]\n'
+        '[assembly: System.Reflection.AssemblyDescription("Hextech ARAM Cheat Sheet")]\n'
+        '[assembly: System.Reflection.AssemblyCompany("B 站 @百香里_")]\n'
         f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n'
         f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0")]\n',
         encoding='utf-8-sig')
@@ -169,13 +171,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.80')
+    parser.add_argument('--version', default='0.1.86')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
     if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
-        parser.error('Version must be numeric, e.g. 0.1.80')
+        parser.error('Version must be numeric, e.g. 0.1.86')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
     BUILD.mkdir(exist_ok=True)

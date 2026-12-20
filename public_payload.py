@@ -30,6 +30,11 @@ def public_library(doc):
     if doc["schema"] != "hextech-playbooks/v1":
         raise ValueError("Unknown playbook schema")
     output = _pick(doc, "schema delivery statisticsScope")
+    if 'supersededGuideSourceSha256' in doc:
+        old = doc['supersededGuideSourceSha256']
+        if not isinstance(old, str) or len(old) != 64 or any(c not in '0123456789abcdef' for c in old):
+            raise ValueError('Invalid superseded guide attachment fingerprint')
+        output['supersededGuideSourceSha256'] = old
     output["counts"] = _pick(doc.get("counts", {}), "heroesIndexed heroesWithRoutes available stressFixtures statisticsRoutes")
     heroes = output["heroes"] = {}
     for key, hero in doc["heroes"].items():

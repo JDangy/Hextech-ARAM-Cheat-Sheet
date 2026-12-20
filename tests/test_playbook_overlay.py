@@ -855,7 +855,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
             {'id':identifier,'name':name,'choiceContext':{'kind':kind}} for name,identifier,kind in offered
         ]}}
         matches = matching_routes(119,offer)
-        self.assertEqual(matches,((1,('王冠之重','大腕'),()),(3,('大腕',),()),(2,(),('大腕',))))
+        self.assertEqual(matches,((0,('王冠之重','大腕'),()),(2,('大腕',),()),(1,(),('大腕',))))
         self.assertEqual(matching_routes(119,offer,[[],[],[]]),())
         frames=viewport_frames(1920,1080)
         self.assertTrue(hud.show(owner,'pick',state,False,None,frames,offer=offer))
@@ -867,6 +867,46 @@ class PlaybookHUDIntegration(unittest.TestCase):
         hud.show(owner,'tab',state,False,None)
         self.assertEqual(hud.route,3)
         self.assertFalse(hud.panel.spots)
+
+    @patch('playbook_overlay.Panel', RecordingPanel)
+    def test_jeweled_augments_are_independent_in_matching_ticks_and_starlight(self):
+        from choice_layout import viewport_frames
+        from game_playbook import match_offer
+        from pick_banner import render_pick_banner
+        from playbook_overlay import PlaybookHUD
+        import game_playbook
+
+        owner = SimpleNamespace(target_hwnd=1, target_rect=(0, 0, 1920, 1080), mon={}, log_path=None)
+        state = {'heroId':119, 'gameMode':'KIWI', 'state':'in_game'}
+        hud = PlaybookHUD(self.fail)
+        hud.sync_state(owner, state)
+        idx = next(i for i, r in enumerate(hud.progress.routes) if r['id']=='draven-home-office')
+        hud.progress.select(idx, 'follow')
+        hud._sync_choice()
+        frames = viewport_frames(1920,1080,3)
+        jewels = {1048:'珠光护手', 3123:'珠光手镯'}
+        for held, offered in (({1048},3123), ({3123},1048), ({1048,3123},3123), ({1048,3123},1048)):
+            with self.subTest(held=held, offered=offered):
+                slots = [['其他卡一'], [jewels[offered]], ['其他卡二']]
+                rows = [dict(id=offered, name=jewels[offered], choiceContext={'kind':'augment'})]
+                offer = dict(heroId=119, slots=slots, winrate={'rows':rows}, guideHeld=sorted(held))
+                _, matches = match_offer(119, offer, slots, routes=hud.progress.routes)
+                expected = [] if offered in held else [offered]
+                self.assertEqual([m.rune_id for m in matches if m], expected)
+                hud.progress._update(frozenset(held))
+                stars = []
+
+                def capture(*args, **kwargs):
+                    image, spots = render_pick_banner(*args, **kwargs)
+                    stars.extend(rid for rid, *_ in spots.starred)
+                    return image, spots
+
+                with patch('playbook_overlay.render_pick_banner', side_effect=capture), \
+                        patch('game_playbook._tick', wraps=game_playbook._tick) as tick:
+                    self.assertTrue(hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=slots))
+                self.assertEqual(hud.progress.held, held)
+                self.assertEqual(tick.call_count, len(held))
+                self.assertEqual(stars, expected)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_card_match_tracks_slots_and_ignores_a_reroll_before_click_delivery(self):
@@ -881,11 +921,11 @@ class PlaybookHUDIntegration(unittest.TestCase):
                 zip(names,(3132,3018,1134,3048),('augment','augment','augment','theme_ability'))]
         offer = {'heroId':119,'slots':names,'winrate':{'rows':rows}}
         _, slots = match_offer(119,offer,names)
-        self.assertEqual(slots[1].routes,((1,True),(3,True),(2,False)))
+        self.assertEqual(slots[1].routes,((0,True),(2,True),(1,False)))
         # 亮出你的剑 is a statistical core but remains a backup for the guide.
-        self.assertIn((0,True),slots[2].routes)
-        self.assertIn((1,False),slots[2].routes)
-        self.assertTrue(all(not core for j,core in slots[2].routes if j!=0))
+        self.assertIn((3,True),slots[2].routes)
+        self.assertIn((0,False),slots[2].routes)
+        self.assertTrue(all(not core for j,core in slots[2].routes if j!=3))
         self.assertIsNone(slots[3])
         frames = viewport_frames(1920,1080,4)
         hud = PlaybookHUD(self.fail)
@@ -893,6 +933,9 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertTrue(hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=names))
             self.assertFalse(any(key.startswith('card-match-') for key in hud.panel.spots))
             self.assertEqual(set(hud.panel.spots),{'prev','next'})
+            hud.panel.actions.append('prev')
+            hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=names)
+            self.assertEqual(hud.progress.route(hud.route)['kind'], 'stats')
             hud.panel.actions.append('next')
             hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=names)
             self.assertEqual(hud.progress.route(hud.route)['title'],'居家办公流德莱文')
@@ -904,7 +947,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
             changed=[names[0],['尚未识别'],names[2],names[3]]
             hud.panel.actions.append('card-match-1-3018')
             hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=changed)
-            self.assertEqual((hud.route,hud.followed),(1,1))
+            self.assertEqual((hud.route,hud.followed),(0,0))
             self.assertNotEqual(hud.panel.image.tobytes(),before)
             self.assertEqual((hud.panel.pos,hud.progress.held),((left,top),frozenset()))
             hud.show(owner,'pick',state,False,None,frames,offer=offer,observed=[[]]*4)
@@ -941,8 +984,12 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertTrue(hud.show(owner,scene,{'heroId':119},False,None,visit=visit))
 
         show(1)
+        self.assertIn('dismiss-play',hud.panel.spots)
+        hud.panel.actions.append('route-3')
+        show(1)
+        self.assertEqual(hud.progress.route(hud.route)['kind'], 'stats')
         self.assertNotIn('dismiss-play',hud.panel.spots)
-        hud.panel.actions.append('route-1')
+        hud.panel.actions.append('route-0')
         show(1)
         self.assertTrue({'dismiss-runes','dismiss-items','dismiss-play'} <= hud.panel.spots.keys())
         hud.panel.actions.append('dismiss-items')
@@ -1116,10 +1163,11 @@ class SonaPlaybookRegression(unittest.TestCase):
         hud = PlaybookHUD(self.fail)
         hud.sync_state(owner, state)
         self.assertTrue(hud.progress.routes)
-        self.assertEqual(hud.progress.route(0)['title'], '高胜率组合')
-        hud.progress.select(1, 'follow')
+        self.assertEqual(hud.progress.routes[-1]['title'], '高胜率组合')
+        self.assertEqual(hud.progress.route(0)['id'], 'dsh-37-1')
+        hud.progress.select(0, 'follow')
         hud._sync_choice()
-        route = hud.progress.route(1)
+        route = hud.progress.route(0)
         self.assertIn('奶盾', route['title'])
         self.assertEqual({r['id'] for r in route['runes']}, {1095, 1388})
         self.assertIn(1030, [r['id'] for r in route['backup']])
@@ -1130,8 +1178,8 @@ class SonaPlaybookRegression(unittest.TestCase):
         rows = [{'id': rid, 'name': name, 'choiceContext': {'kind': 'augment'}} for rid, name in hand]
         offer = {'heroId': 37, 'choiceComplete': True, 'slots': slots, 'winrate': {'rows': rows}}
         matches, cards = match_offer(37, offer, slots)
-        self.assertEqual(matches, ((1, (), ('尤里卡',)),))
-        self.assertEqual(cards, (None, CardMatch(1030, ((1, False),)), None))
+        self.assertEqual(matches, ((0, (), ('尤里卡',)),))
+        self.assertEqual(cards, (None, CardMatch(1030, ((0, False),)), None))
         for sample, observed in [(dict(offer, guideHeld=[1030]), slots),
                                  (offer, [slots[0], [], slots[2]])]:
             self.assertEqual(match_offer(37, sample, observed), ((), (None, None, None)))
@@ -1140,7 +1188,7 @@ class SonaPlaybookRegression(unittest.TestCase):
             self.assertTrue(hud.show(owner, scene, state, False, None, **options))
             self.assertTrue(hud.panel.visible)
             self.assertIsNotNone(hud.panel.image.getchannel('A').getbbox(), scene)
-            self.assertEqual(hud.route, 1)
+            self.assertEqual(hud.route, 0)
 
         show('pick', offer=offer, observed=slots)
         from pick_banner import offer_paint

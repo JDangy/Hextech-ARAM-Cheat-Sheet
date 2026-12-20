@@ -1,6 +1,6 @@
 # 从源码构建 Windows 桌面版
 
-普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM/releases) 下载 `HextechAssistant.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
+普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) 下载 `HextechAssistant.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
 
 ## 构建范围
 
@@ -28,7 +28,7 @@ $digest = ($line -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed .\seed\HextechAssistant.exe --sha256 $digest --check
 ```
 
-结果写入 `build/HextechAssistant.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。可使用 `--version 0.1.80` 显式指定本地测试版本。
+结果写入 `build/HextechAssistant.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。可使用 `--version 0.1.86` 显式指定本地测试版本。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查冷启动和缓存复用，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。常规编译可以省略此选项。
 

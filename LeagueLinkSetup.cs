@@ -233,12 +233,14 @@ internal static partial class LeagueAutoStart {
     static LinkState ChangeLink(bool? request,string image) {
         if (NewerInstalled()) return new LinkState("请从开始菜单打开新版助手",false);
         if (request==null && ReadLaunchChoice()==LaunchChoice.Disabled) return new LinkState("已关闭",false);
+        if (request==false) {
+            SaveLaunchChoice(LaunchChoice.Disabled);
+            StopHelper();
+        }
         dynamic service=Scheduler(), folder=service.GetFolder("\\");
         dynamic old=LoginTask(folder);
         string previous=LinkPath();
         if (request==false) {
-            SaveLaunchChoice(LaunchChoice.Disabled);
-            StopHelper();
             if (old!=null) folder.DeleteTask(LinkName,0);
             RetireOldLink(folder);
             return new LinkState("已关闭",false);

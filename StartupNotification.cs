@@ -6,7 +6,7 @@ using System.Windows.Forms;
 // The notification belongs to this desktop, never to the game window.
 internal sealed class StartupNotification : Form {
     internal const string AppName = "海斗小抄";
-    internal const string ClosingText = "检测到联盟客户端关闭，海斗小抄也要关闭";
+    internal const string ClosingText = "检测到联盟客户端关闭，海斗小抄即将自动关闭";
     internal const int DisplayMs = 3200;
     static StartupNotification current;
     readonly Timer timer = new Timer { Interval = DisplayMs };

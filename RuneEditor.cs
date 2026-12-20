@@ -69,7 +69,7 @@ internal sealed partial class RuneLibrary {
     List<RuneBuild> Builds(int heroId){
         return mine.Where(p=>p.heroId==heroId)
             .OrderByDescending(p=>p.isDefault).Select(p=>p.Build())
-            .Concat(data.Routes.Where(r=>r.HeroId==heroId)).ToList();
+            .Concat(data.Routes.Where(r=>r.HeroId==heroId).OrderBy(r=>r.IsStats)).ToList();
     }
     bool IsMine(RuneBuild r){return r.Id.StartsWith("user-",StringComparison.Ordinal);}
     string Origin(RuneBuild r){

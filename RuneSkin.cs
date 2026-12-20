@@ -30,7 +30,7 @@ internal sealed class SkinButton {
 
 // Native WPF client-settings surface based on the user-selected reference.
 internal sealed partial class LeagueSkin {
-    internal const string ProjectUrl = "https://github.com/yuejianli-z/Hextech-ARAM";
+    internal const string ProjectUrl = "https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet";
     internal readonly FrameworkElement View;
     internal Grid ScaledSurface() {
         var canvas = new Grid();
@@ -47,7 +47,7 @@ internal sealed partial class LeagueSkin {
     }
     internal readonly SkinText Title, Description;
     internal readonly SkinButton Primary, Settings;
-    internal readonly Button Close, Minimize, HideWindow;
+    internal readonly Button Close, Minimize;
     internal readonly Grid Caption;
     internal readonly System.Drawing.Icon AppIcon;
     readonly TextBlock ocrValue, ocrState;
@@ -90,7 +90,12 @@ internal sealed partial class LeagueSkin {
         var result = Text("AppUpdateResult");
         var dismiss = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         dismiss.Tick += delegate { dismiss.Stop(); result.Text = ""; };
-        InitializeStars();
+        Button("StarGitHub").Click += delegate {
+            if (OpenRepository()) return;
+            result.Text = "无法打开浏览器，请检查默认浏览器设置。";
+            dismiss.Stop();
+            dismiss.Start();
+        };
         check.Click += async delegate {
             if (!check.IsEnabled) return;
             dismiss.Stop();
@@ -103,7 +108,7 @@ internal sealed partial class LeagueSkin {
         };
         Title = Text("Title"); Description = Text("Description");
         Primary = new SkinButton(Button("Primary")); Settings = new SkinButton(Button("Settings"));
-        Close = Button("Close"); Minimize = Button("Minimize"); HideWindow = Button("HideWindow");
+        Close = Button("Close"); Minimize = Button("Minimize");
         Caption = (Grid)View.FindName("Caption");
         AppIcon = System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         if (AppIcon != null) {
@@ -245,10 +250,12 @@ internal sealed partial class LeagueSkin {
         RecommendationSound.IsChecked=settings.recommendationSound;
         PopulatePreferences(settings,error);
     }
-    internal void DataStatus(string version,string value,string detail) {
+    internal void DataStatus(string version,string value,string detail,string cutoff=null) {
         var label=(TextBlock)View.FindName("DataVersion");
         var data=(TextBlock)View.FindName("DataValue");
-        label.Text=String.IsNullOrWhiteSpace(version)?"数据版本待确认":version+" 数据";
+        label.Text=String.IsNullOrWhiteSpace(version) ? "数据版本待确认"
+            : version + (String.IsNullOrEmpty(cutoff) || cutoff=="待确认"
+                ? "（时间待确认）" : "（时间截止到 " + cutoff + "）");
         label.ToolTip=String.IsNullOrEmpty(detail)?"在「启动与诊断」中查看数据更新":detail;
         Text("DataPatch").Text=String.IsNullOrWhiteSpace(version)?"数据版本待确认":version;
         data.Text=String.IsNullOrWhiteSpace(value)?"待确认":value;

@@ -68,10 +68,10 @@ class InGameRouteSync(unittest.TestCase):
         self.poll()
         self.show('shop', 2)
         self.show('shop', 2, 'shop-routes')
-        self.show('shop', 3, 'route-3')
-        self.selected(3)
+        self.show('shop', 0, 'route-0')
+        self.selected(0)
         self.assertTrue(self.poll(entry=True))
-        self.show('book', 3)
+        self.show('book', 0)
         self.show('book', 2, 'route-2')
         self.assertFalse(self.poll(0x1B))
         self.show('pick', 2)
@@ -96,16 +96,17 @@ class InGameRouteSync(unittest.TestCase):
         self.show('pick', 2, 'next')
         self.selected(2, 'lock')
         self.show('book', 2)
-        self.show('book', 3, 'route-3')
-        self.selected(3, 'lock')
+        self.show('book', 1, 'route-1')
+        self.selected(1, 'lock')
         self.state['confirmedAugmentIds'] = [3132]  # exclusive to the home-office build
-        self.show('book', 3)
-        self.show('shop', 3)
-        self.show('shop', 3, 'shop-routes')
-        self.show('shop', 1, 'policy-auto')
-        self.selected(1, 'auto')
+        self.show('book', 1)
         self.show('shop', 1)
-        self.show('tab', 1)
+        self.show('shop', 1, 'shop-routes')
+        self.show('shop', 0, 'policy-auto')
+        self.selected(0, 'auto')
+        self.assertEqual(self.hud.progress.route(0)['id'], 'draven-home-office')
+        self.show('shop', 0)
+        self.show('tab', 0)
         self.state['confirmedAugmentIds'] = []
         self.show('book', 0)
         self.selected(None, 'auto')
@@ -236,7 +237,8 @@ class InGameRouteSync(unittest.TestCase):
     def test_personal_default_on_next_match_and_live_edit_by_id(self):
         save = self.personal_profile()
         self.show('book', 1)  # Saving a new default must not interrupt the current match.
-        self.assertEqual(self.hud.progress.route(1)['kind'], 'stats')
+        self.assertEqual(self.hud.progress.route(1)['id'], 'draven-home-office')
+        self.assertEqual(self.hud.progress.routes[-1]['kind'], 'stats')
         self.hud.identity = None
         self.show('book', 0)
         self.selected(0)
@@ -268,21 +270,21 @@ class InGameRouteSync(unittest.TestCase):
         target = (101,(0,0,1226,692),'client')
         with patch.object(windows, 'Panel', return_value=Mock()) as panel:
             dock.refresh_draft_right(target, dock.draft_event['draft'])
-            panel.return_value.take_actions.return_value = ['draft-route-1']
+            panel.return_value.take_actions.return_value = ['draft-route-0']
             with patch.object(dock, 'refresh_draft'):
                 dock.consume_actions(panel.return_value)
             self.assertEqual(dock.draft_choice.route, 'draven-home-office')
             self.personal_profile()
             dock.refresh_draft_right(target, dock.draft_event['draft'])
-            self.assertEqual(dock.draft_route, 2)
+            self.assertEqual(dock.draft_route, 1)
         choice = dock.draft_choice
         loading = choice.advance({'heroId':119, 'state':'waiting'}, choice.at+1, 12)
         entering = loading.advance(dict(self.state, t=1.2), choice.at+2, 12)
         self.hud.identity = None
         self.hud.sync_state(self.owner, self.state, draft_choice=entering)
-        self.show('book', 2)
-        self.selected(2)
-        self.assertEqual(self.hud.progress.route(2)['id'], choice.route)
+        self.show('book', 1)
+        self.selected(1)
+        self.assertEqual(self.hud.progress.route(1)['id'], choice.route)
         self.hud.identity = None
         self.show('book', 0)
         self.selected(0)

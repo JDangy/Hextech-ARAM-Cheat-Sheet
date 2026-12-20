@@ -228,7 +228,8 @@ internal sealed class AssistantWindow : Form {
     readonly LeagueSkin skin;
     readonly LeagueTrayMenu trayMenu;
     bool paused;
-    bool leagueAutoLaunch, autoLaunchBusy, autoLaunchEnabled, autoExitEnabled, linkRepair;
+    bool leagueAutoLaunch, autoLaunchBusy, linkRepair;
+    bool autoLaunchEnabled = true, autoExitEnabled = true;
     bool clientSeen, clientExitRequested;
     int absentSamples;
     bool loadingChoiceSettings;
@@ -294,13 +295,11 @@ internal sealed class AssistantWindow : Form {
             catch (Exception error) { Program.Log("settings: " + error.Message); SetScreen("error"); }
         };
         skin.Minimize.Click += delegate { HideToTray(); };
-        skin.HideWindow.Click += delegate { HideToTray(); };
         skin.Close.Click += delegate { HideToTray(); };
         skin.NavStatus.Click += delegate { nextConfigLookup = nextWindowModeCheck = DateTime.MinValue; };
         Activated += delegate {
             nextWindowModeCheck = DateTime.MinValue;
             if (String.IsNullOrEmpty(gameConfig)) nextConfigLookup = DateTime.MinValue;
-            skin.OnStarReturn();
         };
         skin.Caption.MouseLeftButtonDown += delegate {
             Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
@@ -404,19 +403,28 @@ internal sealed class AssistantWindow : Form {
             Program.Log("league auto-exit check: " + error.Message);
         }
     }
+    void ReadLinkPreferences() {
+        // Keep the last known choices when Windows cannot report the task state.
+        try { autoLaunchEnabled = LeagueAutoStart.WantsClient(); }
+        catch (Exception error) { Program.Log("launch preference: " + error.Message); }
+        try { autoExitEnabled = LeagueAutoStart.IsExitWithLeagueEnabled(); }
+        catch (Exception error) { Program.Log("exit preference: " + error.Message); }
+    }
     async Task UpdateAutoLaunch(bool? request, bool? exitRequest = null, bool showIssue = false) {
         if (preview || closing || autoLaunchBusy) return;
         autoLaunchBusy = true;
         skin.AutoLaunchToggle.IsEnabled = false;
         skin.AutoLaunchDetect.IsEnabled = false;
         skin.AutoExitToggle.IsEnabled = false;
+        ReadLinkPreferences();
+        skin.AutoExitStatus(exitRequest ?? autoExitEnabled);
         skin.AutoLaunchStatus(request ?? autoLaunchEnabled, "正在定位 LeagueClient.exe…", false, "正在核验");
         string image = null;
         try {
             var status = await Task.Run(delegate {
+                if (exitRequest.HasValue) LeagueAutoStart.SetExitWithLeague(exitRequest.Value);
                 image = LeagueAutoStart.ClientImage();
                 var link = LeagueAutoStart.SyncLink(request, image);
-                if (exitRequest.HasValue) LeagueAutoStart.SetExitWithLeague(exitRequest.Value);
                 return Tuple.Create(link, LeagueAutoStart.IsExitWithLeagueEnabled());
             });
             autoLaunchEnabled = status.Item1.Enabled;
@@ -432,7 +440,8 @@ internal sealed class AssistantWindow : Form {
         } catch (Exception error) {
             Program.Log("league autostart: " + error.Message);
             if (!closing && !IsDisposed) {
-                autoLaunchEnabled = LeagueAutoStart.WantsClient();
+                ReadLinkPreferences();
+                linkRepair = autoLaunchEnabled;
                 if (showIssue) { skin.ShowPage("autolaunch"); }
                 skin.AutoLaunchStatus(autoLaunchEnabled, image, true,
                     error is InvalidOperationException ? error.Message : "绑定未核实，请重新检测");
@@ -908,11 +917,11 @@ internal sealed class AssistantWindow : Form {
             if(!received && !closing && !IsDisposed) RefreshDataView(null,error);
         } finally {updatingData=false;}
     }
-    static string DataTime(string raw) {
+    static string DataTime(string raw, string format = "yyyy-MM-dd HH:mm") {
         DateTimeOffset stamp;
         var invariant=System.Globalization.CultureInfo.InvariantCulture;
         return DateTimeOffset.TryParse(raw,invariant,System.Globalization.DateTimeStyles.None,out stamp)
-            ? stamp.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm",invariant) : "待确认";
+            ? stamp.ToOffset(TimeSpan.FromHours(8)).ToString(format,invariant) : "待确认";
     }
     void RefreshDataLabel(DataUpdateStatus status) {
         RefreshDataView(status,null);
@@ -973,12 +982,13 @@ internal sealed class AssistantWindow : Form {
             string checkedTime=status==null||String.IsNullOrWhiteSpace(status.checkedAt)?"暂无记录":DataTime(status.checkedAt);
             if(checkError!=null)checkedTime=DataTime(DateTimeOffset.UtcNow.ToString("o"));
             string snapshot=DataTime(meta.snapshotAt);
-            skin.DataStatus(version,caption,"数据截止 "+snapshot+"（北京时间）");
+            skin.DataStatus(version,caption,"数据截止 "+snapshot+"（北京时间）", DataTime(meta.snapshotAt, "yyMMdd"));
             skin.DataOverview(batch,snapshot,checkedTime,result,schedule,String.Join(" ",warnings));
 
             if(meta.window!=null)
                 skin.DataDetail("样本区间",DataTime(meta.window.start)+" 至 "+DataTime(meta.window.end_exclusive)+"（不含截止时刻）");
-            skin.DataDetail("胜率统计","按英雄持有单个符文时的胜率排序，整套玩法没有单独统计胜率。");
+            skin.DataDetail("持有胜率","统计该英雄在结算时持有这枚符文的对局。高胜率组合按单枚符文排序，整套玩法没有单独统计胜率。");
+            skin.DataDetail("选卡提示","卡名确认后，标出命中的套路核心。至少两张有可比数据时，还会标出显示胜率唯一最高的卡。并列时只提示核心。");
             if(meta.balanceScope=="version-cumulative-mixed-builds")
                 skin.DataDetail("统计范围","合并了同一版本多次更新后的对局。");
             var rules=status==null?null:status.headlinerRules;

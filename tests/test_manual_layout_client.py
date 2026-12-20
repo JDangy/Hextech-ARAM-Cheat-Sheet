@@ -106,7 +106,7 @@ class ManualLayout(unittest.TestCase):
         with patch.object(manual,'_Section',Capture),patch.object(manual.ui,'draw_credit',wraps=manual.ui.draw_credit) as log:
             manual.render_manual(Progress([one,full]),1,manual.WIDTH,manual.HEIGHT)
         self.assertEqual([call.args[2] for call in log.call_args_list],
-                         ['@_百香里','@测试来源'])
+                         ['@百香里_','@测试来源'])
         texts=[cell['text'] for cell in labels]
         self.assertIn('0.0%',texts)
         self.assertIn('样本少',texts)

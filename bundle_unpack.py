@@ -38,6 +38,7 @@ def extract(archive, root):
     expected = {item['path']: item for item in json.loads(archive.read('manifest.json'))['files']}
     if len(archive.infolist()) != len(expected) + 1:
         raise ValueError('manifest entry count')
+    created = set()
     for info in archive.infolist():
         name = info.filename
         if ':' in name or '\\' in name or any(p in ('', '.', '..') for p in name.split('/')):
@@ -47,12 +48,16 @@ def extract(archive, root):
         if item and item['bytes'] != info.file_size:
             raise ValueError('invalid resource size')
         digest = hashlib.sha256()
-        if path.is_file() and name.startswith('runtime/python/') and info.compress_type == zipfile.ZIP_DEFLATED:
+        if name.startswith('runtime/python/') and info.compress_type == zipfile.ZIP_DEFLATED and path.is_file():
             # These files are already in use by this interpreter.
             with path.open('rb') as source:
                 digest = hashlib.file_digest(source, 'sha256')
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # Thousands of entries share a handful of directories in this clean staging tree.
+            parent = path.parent
+            if parent not in created:
+                parent.mkdir(parents=True, exist_ok=True)
+                created.add(parent)
             with archive.open(info) as source, path.open('xb') as dest:
                 while block := source.read(512 * 1024):
                     digest.update(block)

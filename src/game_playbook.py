@@ -50,8 +50,6 @@ def match_offer(hero_id, offer, observed=(), *, routes=None):
         return (), ()
     ids = offer_rune_ids(hero_id, offer, observed)
     held=set(offer.get('guideHeld') or ())
-    if 1048 in held:
-        held.add(3123)
     matches = []
     by_id = {identifier: [] for identifier in ids if identifier is not None and identifier not in held}
     if routes is None:
@@ -565,9 +563,8 @@ def _tick(card,x,y,size):
 
 def _rune_token(card,rune,x,y,budget,held,hits):
     rid = rune['id']
-    skip = rid==3123 and 1048 in held and rid not in held
-    hit = rid in hits and rid not in held and not skip
-    ink = (255,221,126) if hit else ui.CYAN if rid in held else ui.QUIET if skip else ui.IVORY
+    hit = rid in hits and rid not in held
+    ink = (255,221,126) if hit else ui.CYAN if rid in held else ui.IVORY
     if hit:
         card.rect((x-3,y-2,x+budget-4,y+22),fill=(63,50,26),radius=3,outline=(152,118,63))
     _rune_icon(card,rune,x,y,20)
@@ -585,8 +582,6 @@ def _pick_strip(routes,index,width,scale,height_limit,expanded,detail_page,hidde
     groups = _distinct_runes(route)
     hits = {m.rune_id for m in slots if m and any(i==index for i,_ in m.routes)}
     hits -= held
-    if 1048 in held:
-        hits.discard(3123)
     rows = [] if 'runes' in hidden else [
         (key,items) for key,items in zip(('核心','备选'),groups) if items]
     cap = height_limit or round(174*scale)

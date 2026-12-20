@@ -46,11 +46,19 @@ def held_rate(row, meta):
     return rate, games, bool(low or type(threshold) is not int or threshold <= 0 or games < threshold)
 
 
+PROJECT_CREDIT = '@百香里_'
+
+
+def _credit_alias(label):
+    # Some older cached exports placed the underscore before this exact handle.
+    return PROJECT_CREDIT if label in ('_百香里', '@' + '_百香里', '＠_百香里') else label
+
+
 def credit_label(route):
     """Use only the credit on this route or its reviewed ID-specific display label."""
     source = route.get('source') or {}
     if route.get('kind') == 'stats' or source.get('stressOnly') is True:
-        return '@_百香里'
+        return PROJECT_CREDIT
     sources = route.get('sources') or ()
     credit = source.get('credit')
     if sources and isinstance(sources[0], dict):
@@ -64,7 +72,7 @@ def credit_label(route):
         label = route.get('_displayCredit')
         if not isinstance(label,str) or not label.isprintable():
             return ''
-        return label.strip().removeprefix('出装参考 ').removeprefix('参考 ')
+        return _credit_alias(label.strip().removeprefix('出装参考 ').removeprefix('参考 '))
     if kind not in ('video', 'site', 'local') or scope not in ('reference', 'equipment'):
         return ''
     if kind == 'video' and (not isinstance(bvid, str) or not re.fullmatch(r'BV[A-Za-z0-9]{10}', bvid)):
@@ -74,7 +82,7 @@ def credit_label(route):
     name = name.strip().lstrip('@＠').strip()
     if not name or (kind == 'video' and len(name) > 32):
         return ''
-    return '@'+name if kind == 'video' else name
+    return _credit_alias('@'+name) if kind == 'video' else name
 
 
 def abbreviated(route):

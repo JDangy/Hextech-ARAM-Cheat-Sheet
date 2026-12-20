@@ -358,7 +358,7 @@ class DraftAttachedTests(unittest.TestCase):
 
         from game_playbook import _champion_routes
         routes = _champion_routes(119)
-        self.assertEqual([r['title'] for r in routes], ['高胜率组合', '居家办公流德莱文', '弹跳蜜蜂流', '大腕爆杀流'])
+        self.assertEqual([r['title'] for r in routes], ['居家办公流德莱文', '弹跳蜜蜂流', '大腕爆杀流', '高胜率组合'])
         keys = [f'draft-route-{i}' for i in range(len(routes))]
         original, _ = render_right(119,0,1)
         for selected in range(len(routes)):

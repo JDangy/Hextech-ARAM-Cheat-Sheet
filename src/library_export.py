@@ -181,7 +181,8 @@ def export(desktop=False):
     for hero in heroes:
         cid = hero['Id']
         source, credits = client_playbooks.published_source(cid, stats)
-        current = client_playbooks.visible_routes(cid, source, credits, stats)
+        # The five-slot limit is for the HUD only. JSON, Excel and WPF share all guides.
+        current = client_playbooks.visible_routes(cid, source, credits, stats, limit=None)
         # Retain previously published guides with missing cores as historical
         # references only. They cannot be copied to a live loadout.
         present = {r['id'] for r in current}
@@ -189,6 +190,8 @@ def export(desktop=False):
             if (row['id'] not in present and not row.get('partial') and row.get('kind') != 'stats'
                     and row.get('runes') and not any(str(r['id']) in totals for r in row['runes'])):
                 current.append(dict(row, _displayCredit=credits.get(row['id'], '')))
+        # Historical references may have been appended after the statistical route.
+        current.sort(key=lambda row: row.get('kind') == 'stats')
         for row in current:
             missing = []
             for rune in row['runes'] + (row.get('backup') or []):

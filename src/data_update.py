@@ -27,7 +27,7 @@ SOURCE = 'https://github.com/czgreat/aramhex-data'
 BASE = 'https://raw.githubusercontent.com/czgreat/aramhex-data/main/'
 NAMES = ('meta.json', 'heroes.json', 'augments.json', 'hero_augments.json')
 MAX_FILE = 16 * 1024 * 1024
-PLAYER_FEED = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM/data/'
+PLAYER_FEED = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/data/'
 INTERVAL = 3600
 RETRY = 15 * 60
 # Older caches of the same batch did not include checked equipment projections.

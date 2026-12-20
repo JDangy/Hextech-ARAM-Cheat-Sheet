@@ -213,10 +213,27 @@ def _split(value, size, room, bold=False):
     return lines + [line.strip()]
 
 
+@lru_cache(maxsize=8)
+def _portrait_mask(side):
+    mask = Image.new('L', (side * 4, side * 4))
+    ImageDraw.Draw(mask).ellipse((0, 0, mask.width - 1, mask.height - 1), fill=255)
+    return mask.resize((side, side), Image.Resampling.BOX)
+
+
+def _portrait(art, side):
+    # Champion tiles have a baked-in square vignette. Inset the 120 px source
+    # before resampling so the dark strips never meet the inner circular rim.
+    inset = art.width // 12
+    face = art.crop((inset, inset, art.width - inset, art.height - inset))
+    face = face.resize((side, side), Image.Resampling.LANCZOS)
+    face.putalpha(ImageChops.multiply(_portrait_mask(side), face.getchannel('A')))
+    return face
+
+
 def _icon(image, draw, kind, ident, x, y, size, color, owned=False, socket=False):
     if ident is None:
         return False
-    art = ui.icon(kind,ident,_p(size))
+    art = ui.icon(kind,ident,_p(size) * (2 if kind == 'hero' else 1))
     if art is None:
         # A missing asset must not erase the entire scoreboard banner.
         return False
@@ -230,7 +247,9 @@ def _icon(image, draw, kind, ident, x, y, size, color, owned=False, socket=False
             _line(draw,[(x-r,y),(x-r,y+r-5),(x-r+5,y+r),(x+r-5,y+r),(x+r,y+r-5),(x+r,y)],color)
         else:
             draw.arc((l,t,right,b),0,180,fill=color,width=3)
-    if not square:
+    if kind == 'hero':
+        art = _portrait(art, _p(size))
+    elif not square:
         art=art.copy()
         mask=Image.new('L',art.size)
         ImageDraw.Draw(mask).ellipse((0,0,art.width-1,art.height-1),fill=255)

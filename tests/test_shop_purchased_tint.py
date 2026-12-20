@@ -38,7 +38,7 @@ class ShopPurchasedTint(unittest.TestCase):
 
     def test_native_width_and_single_header_with_or_without_author(self):
         self.progress.routes[0]['items'][0]['name']='多米尼克领主的致意'
-        for label in ('@_百香里','','@海斗小助手'):
+        for label in ('@百香里_','','@海斗小助手'):
             self.progress.routes[0].update(_displayCredit=label,title='新版梅尔（W挡先手·E叠层·R收割）')
             with patch.object(dock.ui,'draw_credit',wraps=dock.ui.draw_credit) as credits, \
                  patch.object(dock._Section,'centered',autospec=True,side_effect=dock._Section.centered) as labels:

@@ -1,4 +1,5 @@
 """Read-only projection of shipped and local playbooks for all game surfaces."""
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,23 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_ROUTES = 5
 CORE, BACKUP, EQUIPMENT = 4, 8, 6
 PERSONAL_FILE = PROBE / 'personal-playbooks.json'
+
+# National 16.24, #28. The package explicitly retires this attachment. The
+# cloud rebinds it to each statistics batch, changing the first hash, but the
+# reviewed source library (second hash) stays the same. Never infer age from
+# guide count, patch, revision or the presence of particular authors.
+_REBOUND_LIBRARIES = {
+    '862c4d6637461b39a29aef09e6312fc3f7c054d63d8c3dc91fb6c80427966990':
+    '7676810f5ac0bd7c1bf0ec91beab2e9f1373e9bc73050ec33aace01164fa2fad',
+}
+
+# The 0.1.83 trial feed was produced both from the reviewed input and its
+# public copy. Retire only those revisions, not future guides with 216 rows.
+_TRIAL_GUIDE_SOURCES = frozenset((
+    '689461519748c8b996a06327c8d63355a32ea23b1a471c095385c6165cbc38f5',
+    'd65fbef800aba1f8180fa105cba4325fef0d4856f0de4cd982a3261a10bcc2cb',
+))
+_TRIAL_ATTACHMENT = '90de0edf4359076224b58d54edd5c03a4f6c8bbed39b29c7601123c4d105e1b2'
 
 
 def _read(path):
@@ -45,7 +63,19 @@ def _library():
 
 @lru_cache(maxsize=1)
 def _snapshot(revision, path):
-    return _read(path)
+    snapshot = _read(path)
+    reviewed = snapshot.get('reviewedPlaybooks')
+    if reviewed and 'librarySha256' not in reviewed:
+        # Older clients retained provenance only in the sibling manifest.
+        # Verify its binding once per cached snapshot, never once per hero.
+        manifest = _read(Path(path).with_name('source-manifest.json'))
+        encoded = json.dumps(manifest, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+        if manifest and hashlib.sha256(encoded.encode('utf-8')).hexdigest() == snapshot['meta'].get('manifestSha256'):
+            kb = manifest.get('knowledge_base') or {}
+            info = kb.get('reviewed_playbooks') or {}
+            if kb.get('revision') == reviewed.get('revision') and info.get('sha256') == reviewed.get('sourceSha256'):
+                snapshot['_legacyGuideLibrarySha256'] = info.get('library_sha256')
+    return snapshot
 
 
 def route_snapshot():
@@ -205,14 +235,23 @@ def _with_personal(cid, published, plans, revision, path):
                         items=[dict(id=i, name=equipment[i]) for i in plan.items],
                         itemAlternatives=[dict(id=i, name=equipment[i]) for i in plan.alternatives],
                         how=plan.how, summary=plan.how, preview='', steps=[], avoid=''))
-        if len(own) == MAX_ROUTES - 1:
+        if len(own) == MAX_ROUTES:
             break
     if not own:
         return published
-    # Reserve the usual first entry, normally the statistical recommendation.
-    # An explicit default alone may move ahead of it. Never truncate the source file.
+    # Preserve the first published guide unless the player set an explicit default.
+    # Personal plans can fill the remaining guide slots, never the fallback slot.
     first = [own.pop(0)] if own[0]['isDefault'] else []
-    return (first + published[:1] + own + published[1:])[:MAX_ROUTES]
+    guides = [row for row in published if row.get('kind') != 'stats']
+    fallback = next((row for row in published if row.get('kind') == 'stats'), None)
+    return _with_fallback(first + guides[:1] + own + guides[1:], fallback, MAX_ROUTES)
+
+
+def _with_fallback(guides, fallback, limit):
+    """Cap the HUD independently of the full library, reserving its last slot."""
+    if not fallback or limit == 0:
+        return guides[:limit]
+    return (guides if limit is None else guides[:limit - 1]) + [fallback]
 
 
 def _stats_route(cid, template, snapshot):
@@ -259,6 +298,13 @@ def _stats_route(cid, template, snapshot):
                 summary='', preview='', how='', avoid='', steps=[])
 
 
+def _route_priority(row):
+    # Preserve editorial order for ties. Explicit personal selections are applied later.
+    if row.get('kind') == 'stats':
+        return 2
+    return 0 if row.get('heroId') == 119 and row.get('id') == 'draven-home-office' else 1
+
+
 def packaged_library(library, snapshot):
     """Keep editing fixtures out of distribution, including their nested copy.
 
@@ -275,13 +321,14 @@ def packaged_library(library, snapshot):
                 row = _stats_route(int(cid), row, snapshot) or dict(
                     kind='stats', id=row['id'], heroId=int(cid), hero=row.get('hero', ''))
             routes.append(row)
+        routes.sort(key=_route_priority)
         heroes[cid] = dict(hero, routes=routes)
     counts = dict(library.get('counts', {}), stressFixtures=0, statisticsRoutes=total)
     return dict(library, heroes=heroes, counts=counts)
 
 
-def visible_routes(cid, rows, credits, snapshot):
-    """Choose one stable order before any page renders or resolves a click."""
+def visible_routes(cid, rows, credits, snapshot, *, limit=MAX_ROUTES):
+    """Share validation and ordering. Only the desktop library can page past the HUD."""
     stats = None
     authors = []
     seen = set()
@@ -318,7 +365,16 @@ def visible_routes(cid, rows, credits, snapshot):
                 view[key] = row.get(key) or ''
             authors.append(view)
         seen.add(rid)
-    return (([stats] if stats else []) + authors)[:MAX_ROUTES]
+    if cid == 119:
+        authors.sort(key=_route_priority)
+    return _with_fallback(authors, stats, limit)
+
+
+@lru_cache(maxsize=1)
+def _superseded_attachment(book):
+    """An offline guide revision can replace a specific, already cached attachment."""
+    value = _read(book).get('supersededGuideSourceSha256')
+    return value if isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) else None
 
 
 def published_source(cid, snapshot):
@@ -326,7 +382,17 @@ def published_source(cid, snapshot):
     index, credits = _library()
     rows = index.get(str(cid), (None, []))[1]
     reviewed = snapshot.get('reviewedPlaybooks')
+    # Never prefer a stale attachment just because the user already has an
+    # update cache. Keep its statistics, and allow every newer guide source.
     if reviewed is None:
+        return rows, credits
+    retired = _superseded_attachment(ROOT / 'data/hero-playbooks.json')
+    library = reviewed.get('librarySha256') or snapshot.get('_legacyGuideLibrarySha256')
+    if retired and (reviewed.get('sourceSha256') == retired
+                    or (library and library == _REBOUND_LIBRARIES.get(retired))):
+        return rows, credits
+    if retired in _REBOUND_LIBRARIES and (library in _TRIAL_GUIDE_SOURCES
+                                          or reviewed.get('sourceSha256') == _TRIAL_ATTACHMENT):
         return rows, credits
     # Recompute statistical suggestions from this snapshot. The publication
     # contains reviewed guides only and cannot supply its own win rates.

@@ -46,6 +46,50 @@ def ids(items):
 
 
 class Library(unittest.TestCase):
+    def test_draven_home_office_first_even_when_feed_is_reordered(self):
+        rows = [guide(key, heroId=119) for key in ('other', 'second', 'draven-home-office')]
+        library = {'heroes': {'119': {'routes': rows}}}
+        ordered = client.packaged_library(library, stats())['heroes']['119']['routes']
+        self.assertEqual(ids(ordered), ['draven-home-office', 'other', 'second'])
+        self.assertEqual(ids(client.visible_routes(119, rows, {}, stats(), limit=1)),
+                         ['draven-home-office'])
+
+    def test_only_known_replaced_attachment_yields_to_bundled_guides(self):
+        fixture = stats()
+        local = [template(), guide('packaged')]
+        remote = {'sourceSha256': 'a'*64, 'heroes': {'9': [guide('cached')]}}
+        fixture['reviewedPlaybooks'] = remote
+        with patch.object(client, '_library', return_value=({'9':(9,local)}, {})), \
+             patch.object(client, '_superseded_attachment', return_value='a'*64):
+            self.assertEqual(ids(client.published_source(9, fixture)[0]), ['demo','packaged'])
+            remote['sourceSha256'] = 'b'*64
+            self.assertEqual(ids(client.published_source(9, fixture)[0]), ['demo','cached'])
+
+    def test_desktop_overflow_keeps_hud_order_without_reintroducing_rejected_rows(self):
+        rows = [template(), guide('invalid', partial=True)] + [guide(str(i)) for i in range(8)]
+        rows += [guide('3'), guide('wrong-hero', heroId=10)]
+        hud = client.visible_routes(9, rows, {}, stats())
+        full = client.visible_routes(9, rows, {}, stats(), limit=None)
+        self.assertEqual(ids(full), [str(i) for i in range(8)] + ['demo'])
+        self.assertEqual(ids(hud), ['0', '1', '2', '3', 'demo'])
+        self.assertEqual(full[:4] + full[-1:], hud)
+        self.assertEqual(hud[-1]['kind'], 'stats')
+
+    def test_capacity_reserves_one_slot_only_if_statistics_are_available(self):
+        authors = [guide(str(i)) for i in range(7)]
+        for position in (0, 3, len(authors)):
+            with self.subTest(template_position=position):
+                rows = authors[:position] + [template()] + authors[position:]
+                self.assertEqual(ids(client.visible_routes(9, rows, {}, stats({}))),
+                                 ['0', '1', '2', '3', '4'])
+                self.assertEqual(ids(client.visible_routes(9, rows, {}, stats())),
+                                 ['0', '1', '2', '3', 'demo'])
+                self.assertEqual(ids(client.visible_routes(9, rows, {}, stats(), limit=None)),
+                                 ids(authors) + ['demo'])
+        self.assertEqual(ids(client.visible_routes(9, authors, {}, stats())), ids(authors[:5]))
+        self.assertEqual(ids(client.visible_routes(9, [template()], {}, stats())), ['demo'])
+        self.assertEqual(ids(client.visible_routes(9, [template()], {}, stats({}))), [])
+
     def test_delivery_removes_nested_fixture_content_and_keeps_runtime_identity(self):
         source = dict(heroes={'9':dict(routes=[template(),guide()])})
         saved = deepcopy(source)
@@ -55,12 +99,13 @@ class Library(unittest.TestCase):
             self.assertNotIn('stressOnly',str(package))
             self.assertEqual(package['counts']['statisticsRoutes'],1)
             rows = package['heroes']['9']['routes']
-            self.assertEqual(ids(rows), ['demo','a'])
-            self.assertEqual(rows[1],source['heroes']['9']['routes'][1])
+            self.assertEqual(ids(rows), ['a','demo'])
+            self.assertEqual(rows[0],source['heroes']['9']['routes'][1])
+            self.assertEqual(rows[-1]['kind'], 'stats')
             routes = client.visible_routes(9,rows,{},stats())
-            self.assertEqual(ids(routes),['demo','a'])
-            self.assertEqual(credit_label(routes[0]),'@_百香里')
-            self.assertEqual(ids(routes[0]['runes']),[11])
+            self.assertEqual(ids(routes),['a','demo'])
+            self.assertEqual(credit_label(routes[-1]),'@百香里_')
+            self.assertEqual(ids(routes[-1]['runes']),[11])
         self.assertEqual(source,saved)
 
     def test_rate_zero_sparse_invalid_and_threshold(self):
@@ -129,10 +174,21 @@ class Library(unittest.TestCase):
                 guide('b'), guide('b'), template(), guide('a'), template('demo2'),
                 guide('c'), guide('d'), guide('e')]
         visible = client.visible_routes(9, rows, {'a': '参考 甲站'}, stats())
-        self.assertEqual(ids(visible), ['demo', 'b', 'a', 'c', 'd'])
-        self.assertEqual(credit_label(visible[2]), '甲站')
-        self.assertEqual(credit_label(visible[1]), '')
-        self.assertEqual(credit_label(visible[0]), '@_百香里')
+        self.assertEqual(ids(visible), ['b', 'a', 'c', 'd', 'demo'])
+        self.assertEqual(credit_label(visible[1]), '甲站')
+        self.assertEqual(credit_label(visible[0]), '')
+        self.assertEqual(credit_label(visible[-1]), '@百香里_')
+
+    def test_legacy_project_credit_preserves_other_video_and_site_authors(self):
+        old = '_百香里'
+        self.assertEqual(credit_label(guide(kind='stats')), '@百香里_')
+        self.assertEqual(credit_label(guide(_displayCredit='出装参考 @'+old)), '@百香里_')
+        video = dict(kind='video', scope='reference', bvid='BV1234567890', name=old)
+        self.assertEqual(credit_label(guide(sources=[video])), '@百香里_')
+        source = dict(credit=dict(kind='reference', bvid=video['bvid'], nickname='＠'+old))
+        self.assertEqual(credit_label(guide(source=source)), '@百香里_')
+        self.assertEqual(credit_label(guide(sources=[dict(video,name=old+'的朋友')])), '@'+old+'的朋友')
+        self.assertEqual(credit_label(guide(sources=[dict(video,kind='site')])), old)
 
     def test_video_equipment_site_and_invalid_credits(self):
         video = dict(kind='video', scope='reference', bvid='BV1234567890', name='＠甲')
@@ -192,12 +248,21 @@ class PersonalLibrary(unittest.TestCase):
         saved = deepcopy(self.index)
         rows = [dict(self.route, id=f'user-{i}', isDefault=i==5) for i in range(6)]
         current = self.save(*rows)
-        self.assertEqual(ids(current), ['user-5', 'demo', 'user-0', 'user-1', 'user-2'])
+        self.assertEqual(ids(current), ['user-5', 'a', 'user-0', 'user-1', 'demo'])
         self.assertEqual(len(json.loads(self.file.read_text('utf-8-sig'))['routes']), 6)
         self.assertEqual(ids(client.champion_routes(8)), ['other'])
         self.assertIs(current, client.champion_routes('Sample'))
         self.assertEqual(self.index, saved)
-        self.assertEqual(ids(self.save()), ['demo', 'a', 'b', 'c', 'd'])
+        self.assertEqual(ids(self.save()), ['a', 'b', 'c', 'd', 'demo'])
+
+    def test_personal_without_author_precedes_stats_or_uses_all_five_slots(self):
+        self.index['9'][1][:] = [template()]
+        self.assertEqual(ids(self.save(self.route)), ['user-a', 'demo'])
+        rows = [dict(self.route, id=f'user-{i}', isDefault=i==5) for i in range(6)]
+        self.assertEqual(ids(self.save(*rows)), ['user-5', 'user-0', 'user-1', 'user-2', 'demo'])
+        self.snapshot['ha'] = {}
+        self.resolver.return_value = ('', 'no-stats', {'winrate.json': self.file.parent}, {})
+        self.assertEqual(ids(self.save(*rows)), ['user-5', 'user-0', 'user-1', 'user-2', 'user-3'])
 
     def test_only_catalogued_ids_never_promote_user_claims_to_evidence(self):
         full = dict(self.route, title='一二三四五六七八九' * 2, how='练' * 120,
@@ -206,7 +271,7 @@ class PersonalLibrary(unittest.TestCase):
                     _displayCredit='作者', source={'stressOnly': True}, winrate=1,
                     confirmedAugmentIds=[11], completionAll=[[{'runeId':11}]], held=[11])
         current = self.save(full)
-        self.assertEqual(ids(current), ['demo', 'user-a', 'a', 'b', 'c'])
+        self.assertEqual(ids(current), ['a', 'user-a', 'b', 'c', 'demo'])
         plan = current[1]
         self.assertEqual((plan['hero'], plan['kind'], credit_label(plan)), ('示例', 'personal', '我的套路'))
         self.assertEqual(plan['runes'][0], dict(id=11, name='样例11', tier='gold'))
@@ -225,8 +290,8 @@ class PersonalLibrary(unittest.TestCase):
             changes.append({key: list(range(12 if key in ('runes','backup') else 81,
                                             (12 if key in ('runes','backup') else 81)+limit+1))})
         current = self.save(*[dict(self.route, **change) for change in changes])
-        self.assertEqual(ids(current), ['demo','a','b','c','d'])
-        self.assertEqual(ids(self.save(self.route, self.route)), ['demo','user-a','a','b','c'])
+        self.assertEqual(ids(current), ['a','b','c','d','demo'])
+        self.assertEqual(ids(self.save(self.route, self.route)), ['a','user-a','b','c','demo'])
 
     def test_profile_updates_revalidate_on_revision_and_io_failure(self):
         self.save(self.route)
@@ -241,11 +306,11 @@ class PersonalLibrary(unittest.TestCase):
         for invalid in ('{', '[]', '{"version":2,"routes":[]}', '{"version":1,"routes":{}}'):
             self.file.write_text(invalid)
             client.personal_revision(9, force=True)
-            self.assertEqual(ids(client.champion_routes(9)), ['demo','a','b','c','d'])
+            self.assertEqual(ids(client.champion_routes(9)), ['a','b','c','d','demo'])
         self.save(self.route)
         self.file.unlink()
         client.personal_revision(9, force=True)
-        self.assertEqual(ids(client.champion_routes(9)), ['demo','a','b','c','d'])
+        self.assertEqual(ids(client.champion_routes(9)), ['a','b','c','d','demo'])
 
     def test_history_only_when_no_current_core(self):
         rows = [guide('historical', core=99), guide('active', core=11)]

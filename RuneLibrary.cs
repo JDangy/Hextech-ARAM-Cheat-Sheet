@@ -459,8 +459,9 @@ internal sealed partial class RuneLibrary {
         var routes=Builds(hero.Id);
         var first=routes.FirstOrDefault(r=>r.Id==routeId)
             ??routes.FirstOrDefault(r=>mine.Any(p=>p.id==r.Id&&p.enabled&&p.isDefault&&!Stale(p)))
-            ??routes.FirstOrDefault(r=>r.IsStats&&!r.Archived)
-            ??routes.FirstOrDefault(r=>!r.Archived&&!IsMine(r))??routes.FirstOrDefault();
+            ??routes.FirstOrDefault(r=>!r.Archived&&!r.IsStats&&!IsMine(r))
+            ??routes.FirstOrDefault(r=>mine.Any(p=>p.id==r.Id&&p.enabled&&!Stale(p)))
+            ??routes.FirstOrDefault(r=>r.IsStats&&!r.Archived)??routes.FirstOrDefault();
         if(first!=null)ShowBuild(first);
         else {content.Children.Add(Note("当前版本没有可用的套路。"));content.Children.Add(addRoute);}
     }

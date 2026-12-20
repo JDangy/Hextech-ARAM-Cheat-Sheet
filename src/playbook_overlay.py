@@ -296,11 +296,11 @@ class PlaybookHUD:
             self.progress=Progress(_champion_routes(hero), insights=self._insights)
             routes = self.progress.routes
             if previous is not None:
-                # A refreshed stats list can appear or disappear at position 0.
+                # A refresh can move a guide or add/remove the trailing fallback.
                 # Keep an explicit choice by stable ID, never by old screen slot.
                 self.progress.restore(previous)
                 # Setting a new default in the desktop applies to the next visit.
-                # Keep the current statistical suggestion in a running game too.
+                # Keep the current guide in a running game too.
                 if (previous.main is None and previous.routes and routes
                         and routes[0].get('isDefault') and previous.routes[0]['id'] != routes[0]['id']):
                     keep = next((i for i, row in enumerate(routes)
@@ -589,8 +589,7 @@ class PlaybookHUD:
             offer_ids = offer_rune_ids(hero, offer, observed)
             matches, slot_matches = match_offer(hero,offer,observed, routes=progress.routes)
         if slot_matches:
-            slot_matches=tuple(m if m and m.rune_id not in progress.held
-                               and not (m.rune_id==3123 and 1048 in progress.held) else None for m in slot_matches)
+            slot_matches=tuple(m if m and m.rune_id not in progress.held else None for m in slot_matches)
             present={i for m in slot_matches if m for i,_ in m.routes}
             matches=[row for row in matches if row[0] in present]
         match_actions = {'next-match': [index for index,_,_ in matches]}

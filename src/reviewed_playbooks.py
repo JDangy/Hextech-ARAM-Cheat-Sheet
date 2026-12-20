@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from client_playbooks import CORE, BACKUP, EQUIPMENT, MAX_ROUTES, available_items
+from client_playbooks import CORE, BACKUP, EQUIPMENT, available_items
 from data_integrity import load_source
 from route_progress import credit_label
 
@@ -61,14 +61,34 @@ def _slots(values, limit, catalog, rune=False):
     return result
 
 
-def _route(row, snapshot, equipment):
+def check_identity(cid, key, seen):
+    """Validate one owner-bound entry. Multi-hero reviews have one row per owner."""
+    require(type(cid) is int and cid > 0 and isinstance(key, str), 'route identity')
+    review = re.fullmatch(fr'(N-R[0-9]{{3}})(?:-{cid})?', key)
+    if review:
+        original = review.group(1)
+        require(original != 'N-R000', 'route identity')
+    else:
+        require(re.fullmatch(fr'dsh-{cid}-[1-9][0-9]{{0,5}}', key)
+                or (cid == 119 and key == 'draven-home-office'), 'route identity')
+        original = key
+    # Single-owner IDs are globally unique. Only expanded IDs may share a review.
+    owners = seen.setdefault(original, set())
+    if key == original:
+        require(not owners, 'duplicate route identity')
+        owners.add(None)
+    else:
+        require(None not in owners and cid not in owners, 'duplicate route identity')
+        owners.add(cid)
+
+
+def _route(row, snapshot, equipment, seen=None):
     fields = {'id','title','heroId','runes','backup','items','itemAlternatives','summary','preview',
               'how','avoid','steps','credit','publicEquipment'}
     require(isinstance(row, dict) and set(row) == fields, 'unexpected route fields')
     cid, key = row['heroId'], row['id']
-    require(type(cid) is int and str(cid) in snapshot['heroes'] and isinstance(key, str)
-            and (re.fullmatch(fr'dsh-{cid}-[1-9][0-9]{{0,5}}', key)
-                 or (cid == 119 and key == 'draven-home-office')), 'route identity')
+    check_identity(cid, key, {} if seen is None else seen)
+    require(str(cid) in snapshot['heroes'], 'route identity')
     source = {}
     require(type(row['publicEquipment']) is bool, 'item provenance')
     if row['publicEquipment']:
@@ -76,6 +96,7 @@ def _route(row, snapshot, equipment):
     credit = row['credit']
     if credit is not None:
         require(isinstance(credit, dict) and set(credit) == {'nickname', 'bvid', 'kind'}
+                and isinstance(credit['nickname'], str)
                 and re.fullmatch(r'[\u3400-\u9fffA-Za-z0-9_·-]{1,32}', credit['nickname'])
                 and credit_label({'source': {'credit': credit}}) == '@' + credit['nickname'], 'attribution')
         source['credit'] = credit
@@ -112,21 +133,18 @@ def project(latest, raw, snapshot, baseline):
                              seq=latest['seq'], snapshotAt=latest['snapshot_at'],
                              reportSha256=publication['report_sha256'], indexSha256=info['index_sha256'],
                              librarySha256=info['library_sha256']), 'batch mismatch')
-    require(isinstance(rows, list) and len(rows) == info['count']
-            and len(rows) <= (MAX_ROUTES - 1) * len(snapshot['heroes']), 'route count')
+    # MAX_BYTES bounds the whole attachment. Only the HUD limits visible guides.
+    require(isinstance(rows, list) and len(rows) == info['count'], 'route count')
     library = load_source((baseline/'hero-playbooks.json').read_bytes())
     require(library.get('schema') == 'hextech-playbooks/v1', 'incompatible library')
     heroes = library['heroes']
     items = available_items(snapshot, (r for h in heroes.values() for r in h['routes']),
                             baseline.parent.parent/'dist/assets/item')
-    output, seen = {}, set()
+    output, seen = {}, {}
     for row in rows:
-        route = _route(row, snapshot, items)
+        route = _route(row, snapshot, items, seen)
         key = str(route['heroId'])
-        require(key in heroes and heroes[key]['name'] == route['hero']
-                and route['id'] not in seen, 'unknown owner or duplicate')
-        seen.add(route['id'])
-        group = output.setdefault(key, [])
-        require(len(group) < MAX_ROUTES - 1, 'too many guides for this champion')
-        group.append(route)
-    return dict(heroes=output, revision=publication['revision'], sourceSha256=info['sha256'])
+        require(key in heroes and heroes[key]['name'] == route['hero'], 'unknown owner')
+        output.setdefault(key, []).append(route)
+    return dict(heroes=output, revision=publication['revision'], sourceSha256=info['sha256'],
+                librarySha256=info['library_sha256'])

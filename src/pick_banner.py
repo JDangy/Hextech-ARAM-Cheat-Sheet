@@ -145,9 +145,8 @@ class _Banner:
     def rune(self, rune, x, y, size, hits, held):
         rid = rune['id']
         owned = rid in held
-        skip = rid == 3123 and 1048 in held and not owned
-        hit = rid in hits and not owned and not skip
-        ink = '#7adcc7' if owned else '#ffdf87' if hit else ui.QUIET if skip else ui.IVORY
+        hit = rid in hits and not owned
+        ink = '#7adcc7' if owned else '#ffdf87' if hit else ui.IVORY
         tier = rune.get('tier') or self.paint
         rim = ink if owned else ui.RARITY.get(tier, self.metal)
         if hit and self.show_lights:
