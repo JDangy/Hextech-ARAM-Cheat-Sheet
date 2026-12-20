@@ -1,0 +1,99 @@
+name: Refresh player statistics
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      check_only:
+        type: boolean
+        description: Check without publishing
+        default: true
+      release_tag:
+        type: string
+        description: Optional Release tag to rehearse a real update using HextechAssistant.exe
+        default: ''
+
+concurrency:
+  group: refresh-player-statistics
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out the separate player data branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/data
+          path: feed
+      - name: Test integrity guards offline
+        run: python3 -B cloud/exercise.py --feed feed
+      - name: Check the public upstream and stage any compatible new batch
+        id: refresh
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$CHECK_ONLY" == "true" ]]; then args+=(--check); fi
+          python3 -B cloud/refresh.py --feed feed --output "$GITHUB_OUTPUT" "${args[@]}"
+      - name: Publish all eight content files and the manifest in one commit
+        if: steps.refresh.outputs.revision != '' && !inputs.check_only
+        working-directory: feed
+        env:
+          REVISION: ${{ steps.refresh.outputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[a-f0-9]{64}$ ]]
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- latest.json "releases/$REVISION/"
+          test "$(git diff --cached --name-only | wc -l)" -eq 9
+          git commit -m "Publish verified player statistics ${REVISION:0:12}"
+          git push origin HEAD:refs/heads/data
+
+  player-rehearsal:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: refresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: refs/heads/data
+          path: feed
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Get the tagged client
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,90}$ ]]
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'HextechAssistant.exe' --dir "$RUNNER_TEMP"
+      - name: Test live upstream, isolated player activation and anonymous public download
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: --no-deps Pillow==12.2.0
+          python -B cloud/exercise.py --live --feed feed --exe "$RUNNER_TEMP/HextechAssistant.exe" \
+            --public-base "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/data/"
