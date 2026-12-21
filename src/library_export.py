@@ -133,6 +133,9 @@ def export(desktop=False):
     overview = read(paths['hero-overview.json'])['rows']
     titles = read(data / 'champion-titles.json')
     champions = read(data / 'game-reference.json')['heroes']
+    resources = stats.get('resources', {})
+    for cid, row in resources.get('heroes', {}).items():
+        champions[cid] = dict(champions.get(cid, {}), **row)
     game = read(data / 'card-contents.json')
     index = data / 'library-text.json'
     text = read(index) if index.is_file() else {}
@@ -140,7 +143,11 @@ def export(desktop=False):
     search = text.get('search', {}) if desktop and text.get('patch') == meta['patch'] else {}
     cards = game['cards'] if game['patch'] == meta['patch'] else {}
     heroes, runes, routes, pairs = [], [], [], []
-    totals = {key: [0, 0] for key in stats['augments']}
+    catalog = dict(stats['augments'])
+    for key, card in resources.get('augments', {}).items():
+        if card['enabled'] and card.get('internal'):
+            catalog[key] = dict(name=card['name'], rarity=card['tier'])
+    totals = {key: [0, 0] for key in catalog}
     for key, hero in overview.items():
         heroes.append(dict(Id=int(key), Name=hero['name'], Title=titles.get(key, ''),
                            Alias=champions.get(key, {}).get('alias', ''), Rank=hero['rank'],
@@ -163,8 +170,9 @@ def export(desktop=False):
             totals[rid][0] += games
             totals[rid][1] += row[3] if len(row) > 3 else round(games * wr)
     heroes.sort(key=lambda h: h['Rank'])
-    for key, rune in stats['augments'].items():
+    for key, rune in catalog.items():
         alias, summary = description(key, rune, texts, cards)
+        summary = resources.get('augments', {}).get(key, {}).get('description') or summary
         games, wins = totals[key]
         runes.append(dict(Id=int(key), Name=rune['name'], Alias=alias, Description=summary,
                           Tier=TIERS[rune['rarity']], Games=games, Wr=wins / games if games else 0))
@@ -174,7 +182,7 @@ def export(desktop=False):
                 runes[-1].update(Tags=entry['tags'], Keywords=entry['keywords'])
     runes.sort(key=lambda r: (-r['Wr'], -r['Games'], r['Id']))
     for rank, rune in enumerate(runes, 1):
-        rune['Rank'] = rank
+        rune['Rank'] = rank if rune['Games'] else 0
 
     historical = {}
     items = client_playbooks.equipment_catalog(revision, paths['winrate.json'])
@@ -206,6 +214,10 @@ def export(desktop=False):
                   Sequence=meta['sourceSeq'], Threshold=meta['lowSampleThreshold'], Heroes=heroes,
                   Runes=runes, Historical=list(historical.values()), Items=equipment, Routes=routes, Pairs=pairs)
     if desktop:
+        if resources:
+            result['AssetRevision'] = revision
+            result['AssetIds'] = {kind: [int(key) for key in entries]
+                                  for kind, entries in resources['icons'].items()}
         result['ValidMatches'] = meta.get('validMatches', 0)
     return result
 

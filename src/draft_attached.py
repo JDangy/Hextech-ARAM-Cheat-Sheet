@@ -84,12 +84,17 @@ def _art_strip(canvas, identifier, top, height, *, current=False, header=False):
         canvas.image.alpha_composite(art, (canvas.s(4), canvas.s(top)))
 
 
-@lru_cache(maxsize=32)
 def _portrait(identifier, size):
+    path = ui.data.icon_path('hero', identifier, ui.asset_root()/'hero'/f'{identifier}.png')
+    return _portrait_at(identifier, size, path)
+
+
+@lru_cache(maxsize=32)
+def _portrait_at(identifier, size, path):
     if type(identifier) is not int or identifier <= 0:
         return None
     try:
-        with Image.open(ui.asset_root()/'hero'/f'{identifier}.png') as source:
+        with Image.open(path) as source:
             return ImageOps.fit(source.convert('RGBA'), (size, size), method=Image.Resampling.LANCZOS)
     except (OSError, ValueError):
         return None

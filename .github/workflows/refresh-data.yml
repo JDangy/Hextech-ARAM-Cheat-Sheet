@@ -38,9 +38,16 @@ jobs:
         with:
           ref: refs/heads/data
           path: feed
-      - name: Test integrity guards offline
-        run: python3 -B cloud/exercise.py --feed feed
-      - name: Check the public upstream and stage any compatible new batch
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Install the PNG decoder
+        run: python3 -m pip install --only-binary=:all: --no-deps Pillow==12.2.0
+      - name: Test both feed protocols offline
+        run: |
+          python3 -B cloud/exercise.py --feed feed
+          python3 -B cloud/test_publish.py --feed feed
+      - name: Check statistics, game definitions and artwork
         id: refresh
         env:
           CHECK_ONLY: ${{ inputs.check_only }}
@@ -54,6 +61,7 @@ jobs:
         working-directory: feed
         env:
           REVISION: ${{ steps.refresh.outputs.revision }}
+          REVISION_V2: ${{ steps.refresh.outputs.revision_v2 }}
         run: |
           set -euo pipefail
           message="Update data source credits and download instructions"
@@ -62,6 +70,13 @@ jobs:
             git add -- latest.json "releases/$REVISION/"
             test "$(git diff --cached --name-only | wc -l)" -eq 9
             message="Publish verified player statistics ${REVISION:0:12}"
+          fi
+          if [[ -n "$REVISION_V2" ]]; then
+            [[ "$REVISION_V2" =~ ^[a-f0-9]{64}$ ]]
+            test -f "releases/$REVISION_V2/resources.json"
+            cmp latest-v2.json "releases/$REVISION_V2/manifest.json"
+            git add -- latest-v2.json "releases/$REVISION_V2/"
+            message="Publish verified player data and game catalog ${REVISION_V2:0:12}"
           fi
           cp ../cloud/data-source.md README.md
           git add -- README.md

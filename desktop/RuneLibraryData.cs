@@ -25,7 +25,7 @@ internal sealed class RuneEntry {
     public int Rank { get; set; }
     public int Games { get; set; }
     public double Wr { get; set; }
-    public string IconPath { get; private set; }
+    public string IconPath { get; internal set; }
     public string SplashPath { get; private set; }
 
     public RuneEntry() {
@@ -133,6 +133,8 @@ internal sealed class RuneLibraryData {
 
     sealed class Projection {
         public string Revision { get; set; }
+        public string AssetRevision { get; set; }
+        public Dictionary<string,int[]> AssetIds { get; set; }
         public string Patch { get; set; }
         public string Snapshot { get; set; }
         public int Sequence { get; set; }
@@ -157,7 +159,19 @@ internal sealed class RuneLibraryData {
 
     static long PairKey(int hero, int rune) { return ((long)hero << 32) | (uint)rune; }
 
-    RuneLibraryData(string bundle, Projection data) {
+    static void UseDownloadedIcons(string root, string kind, Dictionary<int,RuneEntry> index,
+                                   Dictionary<string,int[]> icons) {
+        int[] ids;
+        if (icons == null || !icons.TryGetValue(kind, out ids)) return;
+        foreach (int id in ids) {
+            RuneEntry entry;
+            if (!index.TryGetValue(id, out entry) || id < 1) continue;
+            string path = Path.Combine(root, kind, id + ".png");
+            if (File.Exists(path)) entry.IconPath = path;
+        }
+    }
+
+    RuneLibraryData(string bundle, Projection data, string cache = null) {
         string assets = Path.Combine(bundle, @"dist\assets");
         Revision = data.Revision;
         Patch = data.Patch;
@@ -169,6 +183,13 @@ internal sealed class RuneLibraryData {
         Runes = Index(assets, "aug", data.Runes);
         Items = Index(assets, "item", data.Items);
         historical = Index(assets, "aug", data.Historical);
+        if (cache != null && data.AssetRevision != null &&
+                System.Text.RegularExpressions.Regex.IsMatch(data.AssetRevision, @"\A[a-f0-9]{64}\z")) {
+            string root = Path.Combine(cache, "versions", data.AssetRevision, "assets");
+            UseDownloadedIcons(root, "champ", Heroes, data.AssetIds);
+            UseDownloadedIcons(root, "aug", Runes, data.AssetIds);
+            UseDownloadedIcons(root, "item", Items, data.AssetIds);
+        }
         Routes = data.Routes;
         // library_export.desktop_index writes three Int32s, a Double and a byte.
         byte[] buffer = Convert.FromBase64String(data.PairBuffer);
@@ -246,7 +267,7 @@ internal sealed class RuneLibraryData {
             }
             if (child.ExitCode != 0)
                 throw new InvalidDataException("本地数据库读取失败", new InvalidDataException(error.Result));
-            return new RuneLibraryData(bundle, parser.Deserialize<Projection>(output.Result));
+            return new RuneLibraryData(bundle, parser.Deserialize<Projection>(output.Result), cache);
         }
     }
 }

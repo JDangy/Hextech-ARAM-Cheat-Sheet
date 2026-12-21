@@ -9,6 +9,9 @@ VALID_MATCH = ('对局时长240至14400秒、截止前正常结束（GameComplet
 
 
 def load_source(raw):
+    def reject_constant(value):
+        raise ValueError('Non-finite value in publisher data: ' + value)
+
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -16,7 +19,7 @@ def load_source(raw):
                 raise ValueError('Duplicate key in publisher data: ' + key)
             result[key] = value
         return result
-    return json.loads(raw, object_pairs_hook=unique)
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
 
 
 def check_totals(latest, meta, heroes, augments):

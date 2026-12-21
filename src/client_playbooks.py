@@ -204,6 +204,15 @@ def available_items(snapshot, source, icons):
                 if (type(ident) is int and ident not in items and isinstance(name, str) and name
                         and (icons / f'{ident}.png').is_file()):
                     items[ident] = name
+    # Only add items that occur in published builds. A missing image does not hide the name.
+    updated = snapshot.get('resources', {}).get('items', {})
+    if updated:
+        for row in rows:
+            for field in ('items', 'itemAlternatives'):
+                for slot in row.get(field) or ():
+                    ident = slot.get('id') if isinstance(slot, dict) else None
+                    if type(ident) is int and str(ident) in updated:
+                        items[ident] = updated[str(ident)]['name']
     return items
 
 
@@ -352,6 +361,18 @@ def visible_routes(cid, rows, credits, snapshot, *, limit=MAX_ROUTES):
                     (('runes', CORE), ('backup', BACKUP), ('items', EQUIPMENT),
                      ('itemAlternatives', EQUIPMENT))):
                 continue
+            definitions = snapshot.get('resources', {}).get('augments', {})
+            if definitions:
+                def active(r):
+                    entry = definitions.get(str(r.get('id'))) if isinstance(r, dict) else None
+                    return entry is None or (entry['enabled'] and bool(entry.get('internal')))
+                if not all(active(r) for r in row['runes']):
+                    continue
+                def current(r):
+                    entry = definitions.get(str(r['id']))
+                    return dict(r, name=entry['name'], tier=entry['tier']) if entry else r
+                row = dict(row, runes=[current(r) for r in row['runes']],
+                           backup=[current(r) for r in (row.get('backup') or []) if active(r)])
             catalog = snapshot.get('augments')
             if catalog and not any(isinstance(rune, dict) and str(rune.get('id')) in catalog
                                    for rune in row['runes']):
@@ -381,6 +402,9 @@ def published_source(cid, snapshot):
     """One public source for the player library and the HUD, excluding personal plans."""
     index, credits = _library()
     rows = index.get(str(cid), (None, []))[1]
+    champion = snapshot.get('resources', {}).get('heroes', {}).get(str(cid))
+    if not rows and champion:
+        rows = [dict(id='stats-' + str(cid), heroId=cid, hero=champion['name'], kind='stats')]
     reviewed = snapshot.get('reviewedPlaybooks')
     # Never prefer a stale attachment just because the user already has an
     # update cache. Keep its statistics, and allow every newer guide source.
@@ -415,6 +439,19 @@ def _for_hero(cid, revision, path, plans=()):
 def champion_routes(hero):
     match = _library()[0].get(str(hero).strip().lower())
     if not match:
-        return ()
+        query = str(hero).strip().lower()
+        if not query:
+            return ()
+        try:
+            heroes = data_snapshot.resources().get('heroes', {})
+        except FileNotFoundError:
+            return ()
+        ids = [int(k) for k, row in heroes.items()
+               if query in (k, row['name'].lower(), row.get('alias', '').lower())]
+        if len(ids) != 1:
+            return ()
+        cid = ids[0]
+    else:
+        cid = match[0]
     _, revision, paths, _ = data_snapshot.resolve()
-    return _for_hero(match[0], revision, paths['winrate.json'], personal_revision(match[0]))
+    return _for_hero(cid, revision, paths['winrate.json'], personal_revision(cid))

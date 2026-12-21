@@ -80,9 +80,9 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**App and data updates are separate.** Click 检查助手更新 in the lower left to check the software version. Download and run a newer version from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases). If your old build has no online check, use the same download. The footer date in 国服 16.24（时间截止到 261218）means 18 December 2026. 启动与诊断 → 数据更新 shows the full cutoff and batch number.
+**App updates.** From 0.1.87 the app checks for a new version once per launch. A notification opens [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest), where you can download and run the new EXE. Click 检查助手更新 to check again. If the check fails on 0.1.86, download 0.1.87 or later manually once.
 
-The repository checks upstream hourly. New statistics for the same patch and Augment pool go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) after validation. Patch changes, pool changes and new guides require review. The app checks hourly while idle, defers checks during matches and keeps the last valid data if a request or validation fails. Routine data refreshes do not require a new EXE.
+**Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer is the statistical cutoff, not the time of the last check. See 启动与诊断 → 数据更新 for the full time and batch. New builds from creators are curated separately.
 
 | Symptom | First checks |
 | --- | --- |

@@ -135,11 +135,15 @@ def project(latest, raw, snapshot, baseline):
                              librarySha256=info['library_sha256']), 'batch mismatch')
     # MAX_BYTES bounds the whole attachment. Only the HUD limits visible guides.
     require(isinstance(rows, list) and len(rows) == info['count'], 'route count')
-    library = load_source((baseline/'hero-playbooks.json').read_bytes())
-    require(library.get('schema') == 'hextech-playbooks/v1', 'incompatible library')
-    heroes = library['heroes']
-    items = available_items(snapshot, (r for h in heroes.values() for r in h['routes']),
-                            baseline.parent.parent/'dist/assets/item')
+    if 'resources' in snapshot:
+        heroes = snapshot['resources']['heroes']
+        items = {int(k): row['name'] for k, row in snapshot['resources']['items'].items()}
+    else:
+        library = load_source((baseline/'hero-playbooks.json').read_bytes())
+        require(library.get('schema') == 'hextech-playbooks/v1', 'incompatible library')
+        heroes = library['heroes']
+        items = available_items(snapshot, (r for h in heroes.values() for r in h['routes']),
+                                baseline.parent.parent/'dist/assets/item')
     output, seen = {}, {}
     for row in rows:
         route = _route(row, snapshot, items, seen)

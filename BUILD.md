@@ -18,7 +18,7 @@
 ## 构建与验证
 
 1. 获取与发行标签一致的仓库源码，在根目录新建 `seed` 文件夹。
-2. 将同一标签下的 `HextechAssistant.exe` 和 `SHA256SUMS.txt` 放入 `seed`。核实来源和校验文件。不要使用未知来源的文件或用下载文件本身的计算结果代替可信校验值。
+2. 将同一标签下的 `HextechAssistant.exe` 和 `SHA256SUMS.txt` 放入 `seed`。构建 0.1.87 时，也可以使用 [0.1.86 正式版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.1.86) 的这两个文件。脚本识别该版本的官方校验值后，会把新增的 `src/resource_update.py` 写入包内，并将其大小和 SHA-256 加入清单。核实来源和校验文件。不要使用未知来源的文件或用下载文件本身的计算结果代替可信校验值。
 3. 从仓库根目录运行以下 PowerShell 命令。
 
 ```powershell
@@ -28,7 +28,7 @@ $digest = ($line -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed .\seed\HextechAssistant.exe --sha256 $digest --check
 ```
 
-结果写入 `build/HextechAssistant.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。可使用 `--version 0.1.86` 显式指定本地测试版本。
+结果写入 `build/HextechAssistant.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.1.87`，可使用 `--version` 指定本地测试版本。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查冷启动和缓存复用，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。常规编译可以省略此选项。
 
@@ -36,11 +36,12 @@ python -B -X utf8 build_standalone.py --seed .\seed\HextechAssistant.exe --sha25
 
 | 文件 | 用途 |
 | --- | --- |
-| 根目录 C#、XAML、manifest | WPF 桌面、设置、数据库、托盘、联动和启动器 |
-| `LeagueLink.cpp` | 随游戏启动与退出的轻量程序 |
+| `build_standalone.py` | 从仓库根目录构建并验证 Windows 发行包 |
+| `desktop/` | C#、XAML 和应用清单，包含 WPF 桌面、设置、数据库、托盘、联动和启动器 |
+| `desktop/LeagueLink.cpp` | 随游戏启动与退出的轻量程序 |
 | `src/` | 选人、局内显示、OCR、监控和玩家数据更新 |
 | `mvp-src/` | Node.js 推荐、统计和装备辅助逻辑 |
-| `bundle_unpack.py` | 打包程序首次解压及文件校验 |
+| `tools/` | 版本号、资源整理和打包辅助工具，`bundle_unpack.py` 负责首次解压及文件校验 |
 | `tests/` | 使用模拟输入和正式资源的回归测试 |
 
 游戏运行时的中文屏幕识别需要 Windows 简体中文 OCR 组件。离线测试不证明对局、云端定时发布或每种用户电脑上的完整行为。

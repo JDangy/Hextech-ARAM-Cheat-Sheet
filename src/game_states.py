@@ -43,6 +43,36 @@ except OSError:
     CHAMPS = {}
     ZH2ID = {}      # 中文名 -> {zh, id}，客户端本地化 championName 用
 
+_bundled_champs = CHAMPS
+_champ_revision = None
+
+
+def _refresh_champions():
+    import data_snapshot
+    global CHAMPS, ZH2ID, _champ_revision
+    try:
+        revision = data_snapshot.revision()
+        if revision == _champ_revision:
+            return
+        heroes = data_snapshot.resources().get('heroes', {})
+    except FileNotFoundError:
+        return
+    if heroes or _champ_revision is not None:
+        updated = dict(_bundled_champs)
+        keys = {entry['id']: key for key, entry in updated.items()}
+        for key, hero in heroes.items():
+            cid = int(key)
+            entry = dict(zh=hero['name'], id=cid)
+            if cid in keys:
+                updated[keys[cid]] = entry
+            alias = hero.get('alias') or keys.get(cid) or key
+            if alias not in updated or updated[alias]['id'] == cid:
+                updated[alias] = entry
+        CHAMPS = updated
+        ZH2ID = {row['zh']: row for row in updated.values()}
+    _champ_revision = revision
+
+
 # ---- LCU 阶段：只用来判断「加载中 / 等待对局数据」，不做任何游戏内操作 ----
 import base64
 import re
@@ -334,6 +364,7 @@ def lcu_champion(min_gap=1.0, timeout=1.0):
         _champ['id'] = _champ['name'] = None
     if cid:
         name = None
+        _refresh_champions()
         for en, meta in CHAMPS.items():
             if meta.get('id') == cid:
                 name = meta.get('zh')
@@ -476,6 +507,7 @@ def _champion_key(me):
     客户端本地化时 championName 是「斯莫德」这种中文，rawChampionName 才是
     `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
     """
+    _refresh_champions()
     raw = (me or {}).get('rawChampionName') or ''
     en = raw.split('_')[-1] if raw else ''
     if en in CHAMPS:
@@ -778,6 +810,7 @@ def champ_select_payload(now=None):
         return None
     cid = (d or {}).get('selfChampionId')
     cname = None
+    _refresh_champions()
     for _en, _meta in CHAMPS.items():
         if cid is not None and _meta.get('id') == cid:
             cname = _meta.get('zh')

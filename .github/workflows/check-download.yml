@@ -1,6 +1,8 @@
 name: Check public data downloads
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '47 */6 * * *'
 permissions: {}
 jobs:
   download:
@@ -19,16 +21,21 @@ jobs:
               with urllib.request.urlopen(base + name, timeout=30) as r:
                   assert r.geturl() == base + name
                   return r.read(16 * 1024 * 1024 + 1)
-          index = json.loads(get("latest.json"))
-          kb = index["knowledge_base"]
-          folder = "releases/" + kb["revision"] + "/"
-          assert json.loads(get(folder + "manifest.json")) == index
-          files = {index["path"] + "/" + name: index["files"][name] for name in (
-              "meta.json", "heroes.json", "augments.json", "hero_augments.json",
-              "hero_item_recommendations.json", "item_metadata.json")}
-          files["reviewed-playbooks.json"] = kb["reviewed_playbooks"]
-          for name, meta in files.items():
-              data = get(folder + name)
-              assert len(data) == meta["size"] <= 16 * 1024 * 1024
-              assert hashlib.sha256(data).hexdigest() == meta["sha256"]
-          print("Verified public feed and seven data files", index["patch"], index["seq"])
+          for pointer in ("latest.json", "latest-v2.json"):
+              index = json.loads(get(pointer))
+              kb = index["knowledge_base"]
+              assert re.fullmatch("[a-f0-9]{64}", kb["revision"])
+              folder = "releases/" + kb["revision"] + "/"
+              assert json.loads(get(folder + "manifest.json")) == index
+              names = ["meta.json", "heroes.json", "augments.json", "hero_augments.json"]
+              names += [n for n in ("hero_item_recommendations.json", "item_metadata.json") if n in index["files"]]
+              files = {index["path"] + "/" + n: index["files"][n] for n in names}
+              if pointer == "latest-v2.json":
+                  files["resources.json"] = kb["resources"]
+              if "reviewed_playbooks" in kb:
+                  files["reviewed-playbooks.json"] = kb["reviewed_playbooks"]
+              for name, meta in files.items():
+                  data = get(folder + name)
+                  assert len(data) == meta["size"] <= 16 * 1024 * 1024
+                  assert hashlib.sha256(data).hexdigest() == meta["sha256"]
+              print("Verified", pointer, index["patch"], index["seq"], len(files), "files")

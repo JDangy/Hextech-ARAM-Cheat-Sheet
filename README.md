@@ -6,6 +6,8 @@
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
+每次启动会检查程序版本，有新版时弹出提醒。胜率、符文和装备数据在空闲时自动更新。[数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+
 在下载页的 **Assets** 里点 `HextechAssistant.exe`。首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。
 
 ## 初选
@@ -38,9 +40,9 @@
 
 ## 计分板 · Tab
 
-按住 **Tab**，左边看核心和备选符文，右边看出装和打法。按 **← / →** 切换套路，商店里的推荐也会一起换。
+按住 **Tab**，推荐栏就在双方计分板上方。左边看核心和备选符文，右边看出装和打法。按 **← / →** 切换套路，商店里的推荐也会一起换。
 
-![计分板顶栏，左侧为符文，中间切换套路，右侧为装备与玩法说明](docs/images/scoreboard.jpg)
+![完整计分板及其上方的推荐栏，左侧为符文，中间切换套路，右侧为装备与玩法说明](docs/images/scoreboard.jpg)
 
 ## 商店
 

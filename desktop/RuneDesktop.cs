@@ -252,6 +252,8 @@ internal sealed class AssistantWindow : Form {
     DateTime startedAt, faultSince;
     CheckResult environment;
     bool updatingData;
+    bool checkingVersion, manualVersionCheck;
+    Version pendingRelease;
     DateTime nextDataCheck=DateTime.MinValue;
     DateTime nextFrameCheck = DateTime.MinValue;
     DateTime nextWindowModeCheck, nextConfigLookup;
@@ -296,6 +298,7 @@ internal sealed class AssistantWindow : Form {
         };
         skin.Minimize.Click += delegate { HideToTray(); };
         skin.Close.Click += delegate { HideToTray(); };
+        skin.CheckAppUpdate.Click += delegate { CheckVersion(true); };
         skin.NavStatus.Click += delegate { nextConfigLookup = nextWindowModeCheck = DateTime.MinValue; };
         Activated += delegate {
             nextWindowModeCheck = DateTime.MinValue;
@@ -354,6 +357,7 @@ internal sealed class AssistantWindow : Form {
             if (!closing && Visible && WindowState == FormWindowState.Normal && DateTime.UtcNow >= nextFrameCheck) RefreshFrame();
             if (!closing && running) RefreshHealth();
             else if (!closing) UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
+            if (!closing && !exitRequested) RefreshReleaseNotice();
             if (!closing && Visible && WindowState == FormWindowState.Normal && skin.CurrentPage=="status")
                 RefreshWindowMode();
             if(!preview&&!closing&&(running||paused)&&!busy) MaybeUpdateData();
@@ -374,6 +378,7 @@ internal sealed class AssistantWindow : Form {
             if (leagueAutoLaunch) await UpdateAutoLaunch(null);
             else {
                 StartupNotification.Notify(this, false, false);
+                CheckVersion(false);
                 await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null, null, true));
             }
         };
@@ -388,8 +393,37 @@ internal sealed class AssistantWindow : Form {
         BeginInvoke((MethodInvoker)(async delegate {
             if (closing || IsDisposed) return;
             StartupNotification.Notify(this, false, true);
+            CheckVersion(false);
             await CheckAndStart(false);
         }));
+    }
+    // Both startup paths run on the UI thread. A manual click while the startup
+    // request is pending asks for its result without starting a second request.
+    async void CheckVersion(bool manual) {
+        if (closing || exitRequested || IsDisposed) return;
+        if (manual) {
+            manualVersionCheck = true;
+            skin.BeginVersionCheck();
+        }
+        if (checkingVersion) return;
+        checkingVersion = true;
+        string label = skin.VersionLabel;
+        var result = await Task.Run(() => AssistantUpdate.Inspect(label));
+        checkingVersion = false;
+        if (closing || exitRequested || IsDisposed) return;
+        Program.Log("assistant update " + (manualVersionCheck ? "manual" : "startup") + " " + label + " | " + result.Message);
+        skin.ShowVersionResult(result, manualVersionCheck);
+        pendingRelease = manualVersionCheck ? null : result.Available;
+        manualVersionCheck = false;
+    }
+    void RefreshReleaseNotice() {
+        if (gamePresent || dataUpdateBlocked || (clientPresent && (busy || (running && screen != "ready")))) {
+            StartupNotification.HideRelease();
+            return;
+        }
+        if (pendingRelease == null || StartupNotification.IsShowing) return;
+        StartupNotification.NotifyRelease(this, pendingRelease, skin.VisitRelease);
+        pendingRelease = null;
     }
     internal void OnClientExited() {
         try {
@@ -1120,6 +1154,7 @@ internal sealed class AssistantWindow : Form {
         e.Cancel = true;
         if (closing) return;
         closing = true; running = false; pulse.Stop(); SetScreen("stopping");
+        StartupNotification.HideRelease();
         if (clientExitRequested) {
             Hide();
             StartupNotification.Notify(this, true, leagueAutoLaunch);

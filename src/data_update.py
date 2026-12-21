@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,7 @@ BASE = 'https://raw.githubusercontent.com/czgreat/aramhex-data/main/'
 NAMES = ('meta.json', 'heroes.json', 'augments.json', 'hero_augments.json')
 MAX_FILE = 16 * 1024 * 1024
 PLAYER_FEED = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/data/'
+PLAYER_CHANNEL = 'github-v2'
 INTERVAL = 3600
 RETRY = 15 * 60
 # Older caches of the same batch did not include checked equipment projections.
@@ -70,12 +72,16 @@ def installed_game_build():
 
 
 def atomic(path, value):
+    atomic_bytes(path, json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+
+
+def atomic_bytes(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.' + str(os.getpid()) + '.part')
     try:
         with temporary.open('wb') as stream:
-            stream.write(json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -96,6 +102,25 @@ def statistics_feed():
 def player_feed():
     """Release clients use the public data branch, independently of the editor's PC."""
     return os.environ.get('LOL_STATISTICS_FEED') or PLAYER_FEED
+
+
+def player_manifest(download):
+    """A legacy fallback is only valid when this endpoint has never been published."""
+    try:
+        raw = download('latest-v2.json')
+    except FileNotFoundError:
+        pass
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        exc.close()
+    else:
+        import resource_update
+        latest = load_source(raw)
+        if not resource_update.descriptor(latest):
+            raise ValueError('Missing resources from version 2 manifest')
+        return latest
+    return load_source(download('latest.json'))
 
 
 def curator_feed():
@@ -127,18 +152,24 @@ def curator_feed():
         return standard
 
 
-def _optional_equipment(latest, download, prefix):
+def _optional_equipment(latest, download, prefix, *, strict=False):
     """Only accept the pair listed by this pinned manifest, never block core statistics."""
     tables = {}
     try:
         for name in playbook_equipment.TABLES:
             info = latest['files'].get(name)
+            if strict and name not in latest['files']:
+                continue
             if (not isinstance(info, dict) or type(info.get('size')) is not int
                     or not 0 < info['size'] <= MAX_FILE
                     or not re.fullmatch('[a-f0-9]{64}', info.get('sha256', ''))):
+                if strict:
+                    raise ValueError('Invalid equipment descriptor: ' + name)
                 return {}
             tables[name] = download(prefix + latest['path'] + '/' + name, info)
     except (OSError, KeyError, TypeError, ValueError):
+        if strict:
+            raise
         return {}
     return tables
 
@@ -207,7 +238,7 @@ def counted(row):
         raise ValueError('Win rate does not agree with counts')
 
 
-def normalize(latest, raw, baseline, overview, catalog, game_build=None):
+def normalize(latest, raw, baseline, overview, catalog, game_build=None, *, resources=None):
     manifest_valid(latest, baseline, game_build)
     meta, heroes, augments, pairs = (raw[name] for name in NAMES)
     for key in ('schema_version', 'patch', 'mode', 'snapshot_at', 'window'):
@@ -227,16 +258,24 @@ def normalize(latest, raw, baseline, overview, catalog, game_build=None):
     if len(known) != len(normal):
         raise ValueError('Duplicate normal-mode ID in the recognition catalog')
     rarity = {'kSilver': 'silver', 'kGold': 'gold', 'kPrismatic': 'prismatic'}
+    excluded = set()
     for identifier, row in augments.items():
         reference = known.get(identifier)
+        if resources is not None and (not reference or reference['name'] != row.get('name')
+                                      or reference['rarity'] != row.get('rarity')):
+            # Validate all source totals below, but never rank a disabled, missing
+            # or ambiguous card. An unobserved card remains in the resource list.
+            excluded.add(identifier)
+            continue
         if reference is None or rarity.get(reference.get('rarity'), reference.get('rarity')) != row.get('rarity'):
             raise ValueError('Recognition catalog is incompatible with augment ' + identifier)
         if reference['name'] != row['name']:
             raise ValueError('Recognition catalog has a different name for augment ' + identifier)
+    roster = overview['rows'] if resources is None else resources['heroes']
     for identifier, row in heroes.items():
-        if identifier not in overview['rows']:
+        if identifier not in roster:
             raise ValueError('New champion requires a compatible recognition catalog')
-        if overview['rows'][identifier]['name'] != row['name']:
+        if roster[identifier]['name'] != row['name']:
             raise ValueError('Recognition catalog has a different name for champion ' + identifier)
         counted(row)
     check_totals(latest, meta, heroes, augments)
@@ -276,19 +315,28 @@ def normalize(latest, raw, baseline, overview, catalog, game_build=None):
                       sourceFiles={name: latest['files'][name] for name in NAMES})
     if 'knowledge_base' in latest:
         provenance['knowledgeBaseRevision'] = latest['knowledge_base']['revision']
+    if resources is not None:
+        if len(excluded) == len(augments):
+            raise ValueError('No compatible observed augment identities')
+        provenance['excludedAugments'] = len(excluded)
+        augments = {k: v for k, v in augments.items() if k not in excluded}
+        pairs = {k: {a: r for a, r in values.items() if a not in excluded} for k, values in pairs.items()}
     wr = {'meta': provenance,
           'heroes': {k: {'name': r['name'], 'wr': r['win_rate'], 'games': r['games']} for k, r in heroes.items()},
           'augments': {k: {'name': r['name'], 'rarity': r['rarity']} for k, r in augments.items()},
           'ha': {k: {a: [r['games'], r['win_rate'], int(r['low_sample']), r['wins']]
                      for a, r in values.items()} for k, values in pairs.items()}}
-    roles = {k: [r['role'] for r in value.get('classes', [])] for k, value in overview['rows'].items()}
+    if resources is not None:
+        roles = {k: value.get('roles', []) for k, value in roster.items()}
+    else:
+        roles = {k: [r['role'] for r in value.get('classes', [])] for k, value in roster.items()}
     display = {}
     for identifier, row in wr['heroes'].items():
         classes = []
         for role in roles.get(identifier, []):
             peers = [r for k, r in wr['heroes'].items() if role in roles.get(k, [])]
             classes.append({'role': role, 'rank': 1 + sum(r['wr'] > row['wr'] for r in peers), 'total': len(peers)})
-        display[identifier] = dict(id=int(identifier), name=overview['rows'][identifier]['name'], wr=row['wr'], games=row['games'],
+        display[identifier] = dict(id=int(identifier), name=roster[identifier]['name'], wr=row['wr'], games=row['games'],
                                    rank=1 + sum(r['wr'] > row['wr'] for r in wr['heroes'].values()), total=len(heroes), classes=classes)
     # Only ranking-method descriptions are static; carrying old overview
     # metadata wholesale can falsely attach the previous publication/build.
@@ -345,31 +393,44 @@ def game_busy(output=OUT):
 def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
     baseline = read(baseline_dir / 'winrate.json')
     overview = read(baseline_dir / 'hero-overview.json')
-    catalog = read(baseline_dir / 'augment-names.json')
+    resources, images = None, {}
+    if 'resources' in latest.get('knowledge_base', {}):
+        import resource_update
+        resources, images = resource_update.decode(latest, raw_bytes.get(resource_update.FILE))
+        catalog = resource_update.catalog(resources)
+        reference = resources
+    else:
+        catalog = read(baseline_dir / 'augment-names.json')
+        reference = read(baseline_dir / 'game-reference.json')
     raw = {}
     for name in NAMES:
         content = raw_bytes[name]; expected = latest['files'][name]
         if len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']:
             raise ValueError('Source integrity failed: ' + name)
         raw[name] = load_source(content)
-    wr, overview, rows = normalize(latest, raw, baseline, overview, catalog, game_build)
-    check_resources(wr['augments'], {str(c['id']): c for c in catalog if c.get('mode', 'normal') == 'normal'},
-                    baseline_dir)
+    wr, overview, rows = normalize(latest, raw, baseline, overview, catalog, game_build, resources=resources)
+    if resources is None:
+        check_resources(wr['augments'], {str(c['id']): c for c in catalog if c.get('mode', 'normal') == 'normal'},
+                        baseline_dir)
+    else:
+        wr['resources'] = resources
+        wr['meta']['resourcesSha256'] = resource_update.digest(resources)
     digest = hashlib.sha256(json.dumps(latest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
-    identity = observed_card_identity(wr['augments'], catalog, read(baseline_dir / 'game-reference.json'))
+    identity = observed_card_identity(wr['augments'], catalog, reference)
     publication = latest.get('knowledge_base', {})
     has_proof = 'observedCardIdentity' in publication
     if has_proof and publication['observedCardIdentity'] != identity:
         raise ValueError('Observed augment identities differ from the knowledge-base publication')
     wr['meta'].update(manifestSha256=digest, dataChecks=DATA_CHECKS, observedCardIdentitySha256=identity['sha256'],
-                      identityScope='knowledge-base-reviewed' if has_proof else 'local-catalog-only')
+                      identityScope=('published-resources' if resources is not None
+                                     else 'knowledge-base-reviewed' if has_proof else 'local-catalog-only'))
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ImportError, RecursionError):
         equipment = playbook_equipment.project(latest, raw_bytes, raw['meta.json'], wr,
                                                baseline_dir.parent.parent / 'dist/assets/item')
         if equipment:
             wr['playbookEquipment'] = equipment
     if reviewed_playbooks.descriptor(latest):
-        if not has_proof:
+        if not has_proof and resources is None:
             raise ValueError('Guide publication needs reviewed card identities')
         wr['reviewedPlaybooks'] = reviewed_playbooks.project(
             latest, raw_bytes.get(reviewed_playbooks.FILE), wr, baseline_dir)
@@ -383,6 +444,8 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
         base_revision = base_meta['knowledgeBaseRevision']
         wr['meta']['validatedAgainstEmbeddedRevision'] = base_revision
     material = f"{digest}:data-checks-{DATA_CHECKS}:{identity['sha256']}:{base_revision}"
+    if resources is not None:
+        material += ':resources:' + wr['meta']['resourcesSha256']
     if 'playbookEquipment' in wr:
         material += ':' + hashlib.sha256(json.dumps(wr['playbookEquipment'], sort_keys=True).encode()).hexdigest()
     if 'reviewedPlaybooks' in wr:
@@ -391,11 +454,23 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
     folder = cache / 'versions' / revision
     folder.mkdir(parents=True, exist_ok=True)
     if (folder / 'descriptor.json').exists():
-        descriptor = read(folder / 'descriptor.json')
-        verified(descriptor, cache, baseline_dir)
-        return descriptor
-    descriptor = dict(format=1, revision=revision, snapshotAt=latest['snapshot_at'], sourceSeq=latest['seq'],
+        try:
+            descriptor = read(folder / 'descriptor.json')
+            saved_revision, _, _ = verified(descriptor, cache, baseline_dir)
+            if saved_revision != revision:
+                raise ValueError('Mismatched cached publication path')
+            return descriptor
+        except (OSError, ValueError, KeyError, TypeError):
+            # A corrupt version can still be referenced by another reader. Rebuild
+            # under a fresh key and switch only after the entire copy verifies.
+            revision = hashlib.sha256(revision.encode('ascii') + os.urandom(16)).hexdigest()
+            folder = cache / 'versions' / revision
+            folder.mkdir(parents=True)
+    descriptor = dict(format=2 if resources is not None else 1, revision=revision,
+                      snapshotAt=latest['snapshot_at'], sourceSeq=latest['seq'],
                       patch=latest['patch'], window=latest['window'], files={}, validatedRows=rows)
+    for name, data in images.items():
+        atomic_bytes(folder / name, data)
     for name, value in zip(FILES, (wr, overview)):
         atomic(folder / name, value)
         content = (folder / name).read_bytes()
@@ -471,7 +546,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             'headlinerCount':len(modes['headliners'])}
     # Do not fetch while playing, and don't repeatedly parse/download unchanged data.
     public_feed = download is None and (feed or player_feed()) == PLAYER_FEED
-    build_changed = state.get('gameBuild') != game_build or (public_feed and state.get('channel') != 'github-v1')
+    build_changed = state.get('gameBuild') != game_build or (public_feed and state.get('channel') != PLAYER_CHANNEL)
     if busy():
         # Nothing was due. Preserve the last check result and the existing schedule.
         if not force and not build_changed and time.time() < state.get('nextCheck', 0):
@@ -480,7 +555,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         return save_status(result,cache,baseline_dir,game_build)
     state['gameBuild'] = game_build
     if public_feed:
-        state['channel'] = 'github-v1'
+        state['channel'] = PLAYER_CHANNEL
     else:
         state.pop('channel', None)
     if not prepare_only and (cache / 'pending.json').exists():
@@ -496,8 +571,11 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         if read_feed:
             base = feed or player_feed()
             download = lambda name, expected=None: fetch_bytes(base, name, expected)
-        latest_bytes = download('latest.json')
-        latest = load_source(latest_bytes)
+        latest = player_manifest(download) if read_feed else load_source(download('latest.json'))
+        resource_info = None
+        if 'resources' in latest.get('knowledge_base', {}):
+            import resource_update
+            resource_info = resource_update.descriptor(latest)
         release_path = ''
         if read_feed:
             revision = latest.get('knowledge_base', {}).get('revision', '')
@@ -515,6 +593,9 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             except (OSError, ValueError, KeyError, TypeError):pass
         if stamp(latest['snapshot_at']) < stamp(current['snapshotAt']) or latest['seq'] < current.get('sourceSeq', 0):
             raise ValueError('Upstream snapshot is older; keeping installed data')
+        if (current.get('resourcesSha256') and not resource_info and latest['seq'] == current.get('sourceSeq')
+                and stamp(latest['snapshot_at']) == stamp(current['snapshotAt'])):
+            raise ValueError('Cannot downgrade the current resource publication')
         digest = hashlib.sha256(json.dumps(latest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
         if current.get('manifestSha256') == digest and (current is baseline['meta'] or current.get('dataChecks') == DATA_CHECKS):
             result = 'current'
@@ -525,16 +606,22 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                     state.update(state='deferred-game', nextCheck=0, error=None)
                     return save_status(state, cache, baseline_dir, game_build)
                 raw[name] = download(release_path + latest['path'] + '/' + name, latest['files'][name])
-            equipment = _optional_equipment(latest, download, release_path)
-            if public_feed and len(equipment) != len(playbook_equipment.TABLES):
+            equipment = _optional_equipment(latest, download, release_path, strict=bool(resource_info))
+            if public_feed and not resource_info and len(equipment) != len(playbook_equipment.TABLES):
                 raise ValueError('Incomplete equipment data in GitHub release')
             raw.update(equipment)
             info = reviewed_playbooks.descriptor(latest)
-            if public_feed and not info:
+            if public_feed and not resource_info and not info:
                 raise ValueError('Missing reviewed guides in GitHub release')
-            if info:
+            if info or resource_info:
                 if load_source(download(release_path + 'manifest.json')) != latest:
-                    raise ValueError('Reviewed guide source changed before download')
+                    raise ValueError('Release manifest changed before download')
+            if resource_info:
+                if busy():
+                    state.update(state='deferred-game', nextCheck=0, error=None)
+                    return save_status(state, cache, baseline_dir, game_build)
+                raw[resource_update.FILE] = download(release_path + resource_update.FILE, resource_info)
+            if info:
                 raw[reviewed_playbooks.FILE] = download(release_path + reviewed_playbooks.FILE, info)
             descriptor = publish(latest, raw, cache, baseline_dir, game_build)
             result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build)

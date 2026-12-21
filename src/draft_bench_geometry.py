@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image
 
 from panel_tactical import asset_root
+from panel_design import icon_path
 
 
 # Measured on the client's 1527 x 861 selection layout. Coordinates are client
@@ -165,6 +166,7 @@ def confirmed_bench_frames(image, bench, client_size=None):
             if not _empty_patch(patch):
                 return None
             continue
-        if not _portrait_matches(patch, asset_dir / f'{ids[index]}.png'):
+        portrait = icon_path('hero', ids[index], asset_dir / f'{ids[index]}.png')
+        if not _portrait_matches(patch, portrait):
             return None
     return tuple(tuple(map(round, frame)) for frame in frames[:len(ids)])

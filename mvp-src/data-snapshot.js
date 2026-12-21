@@ -8,13 +8,45 @@ const cache = path.join(probe, 'data-updates-v2');
 const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
 const resourceDigest = name => crypto.createHash('sha256').update(fs.readFileSync(path.join(baseline, name))).digest('hex');
 
-function observedCardDigest(augments) {
-  const normal = read(path.join(baseline, 'augment-names.json')).filter(card => (card.mode || 'normal') === 'normal');
+// Match the canonical representation produced by resource_update.digest.
+function canonical(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+  if (value && typeof value === 'object')
+    return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical(value[k])).join(',') + '}';
+  return JSON.stringify(value);
+}
+
+function checkResources(folder, format, data) {
+  const r = data.resources, m = data.meta;
+  if (format === 1) {
+    if ('resources' in data || 'resourcesSha256' in m) throw Error('Missing v2 descriptor');
+    return;
+  }
+  if (!r || r.schema !== 1 || r.seq !== m.sourceSeq || r.patch !== m.patch ||
+      !Number.isInteger(m.dataChecks) || m.dataChecks < 5 ||
+      crypto.createHash('sha256').update(canonical(r)).digest('hex') !== m.resourcesSha256)
+    throw Error('Incompatible catalog');
+  for (const [kind, rows] of Object.entries(r.icons)) {
+    if (!['aug', 'champ', 'item'].includes(kind)) throw Error('Invalid icon type');
+    for (const [id, hash] of Object.entries(rows)) {
+      if (!/^[1-9][0-9]{0,8}$/.test(id)) throw Error('Invalid icon ID');
+      const file = path.join(folder, 'assets', kind, id + '.png');
+      if (fs.statSync(file).size > 262144 || crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== hash)
+        throw Error('Bad icon hash');
+    }
+  }
+  for (const [id, hero] of Object.entries(data.heroes))
+    if (r.heroes[id]?.name !== hero.name) throw Error('Mismatched champion');
+}
+
+function observedCardDigest(augments, resources) {
+  const normal = resources ? [] : read(path.join(baseline, 'augment-names.json')).filter(card => (card.mode || 'normal') === 'normal');
   const known = new Map(normal.map(card => [String(card.id), card]));
-  const game = read(path.join(baseline, 'game-reference.json')).augments;
+  const game = resources ? resources.augments : read(path.join(baseline, 'game-reference.json')).augments;
   const tiers = {kSilver: 'silver', kGold: 'gold', kPrismatic: 'prismatic'};
   const rows = Object.keys(augments).sort((a, b) => Number(a) - Number(b)).map(id => {
-    const card = known.get(id), rule = game[id], source = augments[id];
+    const rule = game[id], source = augments[id];
+    const card = resources ? (rule?.enabled ? {...rule, rarity: rule.tier} : null) : known.get(id);
     if (!card || !rule || typeof rule.internal !== 'string' || !rule.internal ||
         card.internal !== rule.internal || !Object.values(tiers).includes(rule.tier) ||
         (tiers[card.rarity] || card.rarity) !== rule.tier || source.rarity !== rule.tier ||
@@ -32,7 +64,7 @@ function compatiblePatch(data, embedded) {
       meta.builds.every(build => typeof build === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(build) &&
         build.split('.').slice(0, 2).join('.') === meta.patch) &&
       (meta.dataChecks >= 4
-        ? meta.observedCardIdentitySha256 === observedCardDigest(data.augments)
+        ? meta.observedCardIdentitySha256 === observedCardDigest(data.augments, data.resources)
         : meta.catalogSha256 === resourceDigest('augment-names.json') &&
           meta.gameReferenceSha256 === resourceDigest('game-reference.json'));
   }
@@ -52,7 +84,7 @@ function select() {
   for (const name of ['active.json', 'previous.json']) {
     try {
       const pointer = read(path.join(cache, name));
-      if (pointer.format !== 1 || !/^[a-f0-9]{64}$/.test(pointer.revision)) throw Error('Unsupported data pointer');
+      if (![1, 2].includes(pointer.format) || !/^[a-f0-9]{64}$/.test(pointer.revision)) throw Error('Unsupported data pointer');
       const folder = path.join(cache, 'versions', pointer.revision);
       const values = {};
       for (const file of ['winrate.json', 'hero-overview.json']) {
@@ -61,6 +93,7 @@ function select() {
         values[file] = JSON.parse(bytes.toString('utf8'));
       }
       const data = values['winrate.json'], meta = data.meta;
+      checkResources(folder, pointer.format, data);
       const overview = values['hero-overview.json'].meta;
       if (!compatiblePatch(data, embedded.meta) ||
           ['patch', 'snapshotAt', 'sourceSeq'].some(key => meta[key] !== pointer[key] || meta[key] !== overview[key]) ||
@@ -89,7 +122,7 @@ function select() {
       // A validated older client cache can represent the identical raw observations
       // without retaining wins. Keep its pointer metadata and use the lossless rows.
       const rawHash = embedded.meta.sourceFiles?.['hero_augments.json']?.sha256;
-      if (rawHash && meta.patch === embedded.meta.patch && meta.sourceSeq === embedded.meta.sourceSeq &&
+      if (!data.resources && rawHash && meta.patch === embedded.meta.patch && meta.sourceSeq === embedded.meta.sourceSeq &&
           rawHash === meta.sourceFiles?.['hero_augments.json']?.sha256) {
         return {...data, ha:embedded.ha};
       }

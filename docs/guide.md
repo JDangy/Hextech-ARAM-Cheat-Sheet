@@ -78,9 +78,9 @@ Get-FileHash -LiteralPath .\HextechAssistant.exe -Algorithm SHA256
 
 ## 更新与排查
 
-**程序和数据分别更新。** 左下角「检查助手更新」查询软件版本。发现新版后，请从[发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases)下载运行。旧版没有在线更新地址时，也可直接下载新版。左下角的「国服 16.24（时间截止到 261218）」表示数据截止日为 2026 年 12 月 18 日。「启动与诊断 → 数据更新」显示完整时间和期次。
+**程序版本**从 0.1.87 开始，每次启动自动查一次。有新版时，点击气泡前往[发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)，下载并运行 HextechAssistant.exe。左下角也能手动检查。0.1.86 如果一直提示无法检查，请先从发行页手动升级一次。
 
-仓库每小时检查一次上游，同版本、同卡池的新统计通过校验后发布到 [data 分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data)。跨版本、卡池变动及新增攻略需人工审核。助手空闲时每小时检查一次数据，对局中延后。网络或校验失败时继续用上次可用数据，通常无需为统计更新重下 EXE。
+**游戏数据**由 [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) 每小时检查。常规版本变动、增删符文、改名和图标更新通过校验后发布到 [data 分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data)。小抄空闲时每小时检查一次，对局中延后，下载或校验失败时保留上次可用数据。左下角的日期是统计截止日，例如 261218 表示 2026 年 12 月 18 日。最近检查时间和统计批次可在「启动与诊断 → 数据更新」查看。作者攻略单独整理。
 
 | 现象 | 先检查 |
 | --- | --- |

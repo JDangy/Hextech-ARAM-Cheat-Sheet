@@ -13,7 +13,8 @@ import tempfile
 import zipfile
 
 from refresh import (TABLES, assemble, client, digest, encode, guides, load_source, read_seed,
-                     refresh, require, snapshot, upstream)
+                     refresh, require, snapshot)
+from publish import V2, refresh_feeds
 
 
 def extract_client(exe, root):
@@ -30,7 +31,8 @@ def extract_client(exe, root):
         require(z.comment == marker and len(z.namelist()) == len(set(z.namelist())), 'Invalid bundle')
         expected = {item['path']: item for item in load_source(z.read('manifest.json'))['files']}
         modules = ['data_snapshot', 'data_integrity', 'runtime_paths', 'data_update',
-                   'client_playbooks', 'playbook_equipment', 'reviewed_playbooks', 'route_progress']
+                   'client_playbooks', 'playbook_equipment', 'reviewed_playbooks', 'route_progress',
+                   'resource_update']
         for mod in modules:
             packaged = z.read('mvp/vision/' + mod + '.py').replace(b'\r\n', b'\n')
             source = (Path(client.__file__).parent / (mod + '.py')).read_bytes().replace(b'\r\n', b'\n')
@@ -47,7 +49,7 @@ def extract_client(exe, root):
             target = root / name
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_bytes(body)
-    print('Verified eight updater modules and extracted only JSON and PNG assets')
+    print(f'Verified {len(modules)} updater modules and extracted only JSON and PNG assets')
     return root / 'mvp/data'
 
 
@@ -95,7 +97,11 @@ def exercise_producer(feed, mirror, live):
             require((mirror / 'latest.json').read_bytes() == pin, 'Failed update altered active data')
         else:
             raise AssertionError('Untrusted upstream accepted')
-    fetch = upstream if live else local
+    if live:
+        revisions = refresh_feeds(mirror)
+        require(V2 in revisions and (mirror / V2).is_file(), 'Version 2 rehearsal did not advance')
+        return old
+    fetch = local
     require(refresh(mirror, download=fetch, check=True) is None
             and (mirror / 'latest.json').read_bytes() == pin, 'Read-only check changed data')
     revision = refresh(mirror, download=fetch)
@@ -111,7 +117,14 @@ def exercise_producer(feed, mirror, live):
 
 
 def exercise_player(cache, baseline, mirror, old, address=None):
-    latest, tables, routes = read_seed(mirror)
+    v2 = (mirror / V2).is_file()
+    if v2:
+        latest = load_source((mirror / V2).read_bytes())
+        folder = mirror / 'releases' / latest['knowledge_base']['revision'] / latest['path']
+        tables = {name: load_source((folder / name).read_bytes()) for name in client.NAMES}
+    else:
+        latest, tables, _ = read_seed(mirror)
+    guide_count = (guides.descriptor(latest) or {}).get('count', 0)
     # Reproduce an older player installation inside this private temporary copy.
     wr = snapshot.read(baseline / 'winrate.json')
     wr['meta'].update(sourceSeq=old['seq'], snapshotAt=old['snapshot_at'], manifestSha256='0' * 64)
@@ -135,9 +148,9 @@ def exercise_player(cache, baseline, mirror, old, address=None):
             and meta['knowledgeBaseRevision'] == latest['knowledge_base']['revision'],
             'Player installed a different batch')
     require(len(data['heroes']) == len(tables['heroes.json'])
-            and len(data['augments']) == len(tables['augments.json'])
-            and data['playbookEquipment']['heroes']
-            and sum(map(len, data['reviewedPlaybooks']['heroes'].values())) == len(routes),
+            and len(data['augments']) + meta.get('excludedAugments', 0) == len(tables['augments.json'])
+            and (bool(meta.get('resourcesSha256')) if v2 else data['playbookEquipment']['heroes'])
+            and sum(map(len, data.get('reviewedPlaybooks', {}).get('heroes', {}).values())) == guide_count,
             'Incomplete client update')
     require(run()['checkedAt'] == state['checkedAt'], 'Unnecessary poll before the next check')
     status = snapshot.read(cache / 'status.json')
@@ -145,11 +158,11 @@ def exercise_player(cache, baseline, mirror, old, address=None):
     client.atomic(cache / 'status.json', status)
     require(run()['state'] == 'current', 'Scheduled recheck was not idempotent')
     if not address:
-        (mirror / 'latest.json').write_bytes(b'{')
+        (mirror / (V2 if v2 else 'latest.json')).write_bytes(b'{')
         require(run(force=True)['state'] == 'kept-previous' and (cache / 'active.json').read_bytes() == pin,
                 'Broken publication damaged the installed data')
     print(f"Player activated {meta['patch']} #{meta['sourceSeq']} with {len(data['heroes'])} heroes, "
-          f"{len(data['augments'])} augments and {len(routes)} guides. Recheck: current.")
+          f"{len(data['augments'])} augments and {guide_count} attached guides. Recheck: current.")
 
 
 def main():

@@ -12,7 +12,8 @@ try:
 except ModuleNotFoundError:
     sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'vendor'))
     import winocr
-NAMES = [
+import data_snapshot
+_BASE_NAMES = [
     entry for entry in json.loads((Path(__file__).resolve().parent.parent/'data/augment-names.json').read_text(encoding='utf-8'))
     if entry.get('mode', 'normal') == 'normal' and (entry.get('name') or '').strip()
 ]
@@ -36,16 +37,49 @@ def stat_shard_title(text):
     return name if name in STAT_SHARD_NAMES else None
 
 
-EXACT = defaultdict(dict)
-NORMALIZED = defaultdict(dict)
-for entry in NAMES:
-    EXACT[title_key(entry['name'])][entry['id']] = entry
-    NORMALIZED[norm(entry['name'])][entry['id']] = entry
-NORM = {key: next(iter(rows.values())) for key, rows in NORMALIZED.items() if key and len(rows) == 1}
-KEYS = [key for key in NORMALIZED if key]
+_revision = None
+NAMES = []
+ordinary_ids = set()
+
+
+def refresh_catalog():
+    """Keep OCR, the recognition gate and recommendation tiers on one batch."""
+    global _revision, EXACT, NORMALIZED, NORM, KEYS
+    try:
+        revision = data_snapshot.revision()
+        if revision == _revision:
+            return
+        cards = data_snapshot.resources().get('augments', {})
+    except FileNotFoundError:
+        revision, cards = 'offline', {}
+        if revision == _revision:
+            return
+    entries = {entry['id']: entry for entry in _BASE_NAMES}
+    tiers = {'silver': 'kSilver', 'gold': 'kGold', 'prismatic': 'kPrismatic'}
+    for key, card in cards.items():
+        ident = int(key)
+        if not card['enabled'] or not card.get('internal'):
+            entries.pop(ident, None)
+            continue
+        entries[ident] = dict(entries.get(ident, {}), id=ident, name=card['name'],
+                              internal=card['internal'], rarity=tiers[card['tier']])
+    exact, normalized = defaultdict(dict), defaultdict(dict)
+    for entry in entries.values():
+        exact[title_key(entry['name'])][entry['id']] = entry
+        normalized[norm(entry['name'])][entry['id']] = entry
+    EXACT, NORMALIZED = exact, normalized
+    NORM = {k: next(iter(v.values())) for k, v in normalized.items() if k and len(v) == 1}
+    KEYS = [k for k in normalized if k]
+    NAMES[:] = entries.values()
+    ordinary_ids.clear()
+    ordinary_ids.update(row['id'] for row in NAMES if row.get('rarity') in tiers.values()
+                        and not row.get('internal', '').startswith('GoH_'))
+    _match_normalized.cache_clear()
+    _revision = revision
 
 
 def match_name(text):
+    refresh_catalog()
     key = title_key(text)
     if key in STAT_SHARD_NAMES:
         return None
@@ -82,7 +116,11 @@ def ocr_lines(img):
         out.append({'text': text, 'x': round(r.x), 'y': round(r.y), 'w': round(r.width), 'h': round(r.height)})
     return out
 
+refresh_catalog()
+
+
 def recover_short_title(image):
+    refresh_catalog()
     """Add known OCR context; require two exact, agreeing catalog matches.
 
     Used only after normal per-slot reads failed. Synthetic context is stripped

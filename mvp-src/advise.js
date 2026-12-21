@@ -8,8 +8,18 @@ const snapshots = require('./data-snapshot.js');
 const winrateData = snapshots.select();
 const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'mvp-data.json'), 'utf8'));
 // catalog 决定卡属于哪个选择池 (普通三档 / 主题 / 事件); 没有它就只能保守地不给排名。
-const table = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'augment-names.json'), 'utf8'))
+let table = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'augment-names.json'), 'utf8'))
   .filter(entry => entry.mode === undefined || entry.mode === 'normal');
+if (winrateData.resources) {
+  const byId = new Map(table.map(row => [row.id, row]));
+  const tiers = {silver:'kSilver', gold:'kGold', prismatic:'kPrismatic'};
+  for (const [key, row] of Object.entries(winrateData.resources.augments)) {
+    const id = Number(key);
+    if (!row.enabled || !row.internal) byId.delete(id);
+    else byId.set(id, {...byId.get(id), id, name:row.name, internal:row.internal, rarity:tiers[row.tier]});
+  }
+  table = [...byId.values()];
+}
 const {history, revision: referenceRevision} = snapshots.previousPeriod(winrateData.meta.patch);
 const previousPeriod = require('./period-reference.js').periodLookup(
   winrateData, new Map(table.map(entry => [entry.id, entry])), history, history && history.review);
@@ -33,7 +43,7 @@ function advise(inp) {
     plays: data.plays,
     creators: data.creators,
   });
-  out.heroName = hero ? hero.name : null;
+  out.heroName = winrateData.resources?.heroes[inp.heroId]?.name || hero?.name || null;
   // 胜率: 候选各自的持有胜率与档内排名; 并给出这个英雄各档胜率最高的, 套路库没数据时也能用
   const ids = out.candidates.map((c) => c.id).filter(Boolean);
   const rankLimit = inp.fullRankings === true ? undefined : 3;

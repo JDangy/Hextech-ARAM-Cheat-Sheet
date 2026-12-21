@@ -13,11 +13,14 @@ import sys
 import uuid
 import zipfile
 
-from bundle_unpack import Resource
+from tools.bundle_unpack import Resource
 
 ROOT = Path(__file__).resolve().parent
+DESKTOP = ROOT / 'desktop'
 BUILD = ROOT / 'build'
 MARKER = b'RuneBundle-Zstd-v1'
+SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
+RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
 APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
 CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
@@ -31,7 +34,7 @@ def sha(path):
 
 
 def sources():
-    mapping = {'runtime/python/rune_unpack.py': ROOT / 'bundle_unpack.py'}
+    mapping = {'runtime/python/rune_unpack.py': ROOT / 'tools/bundle_unpack.py'}
     for folder, dest, kinds in (
         ('src', 'mvp/vision', ('.py', '.manifest', '.ps1')),
         ('mvp-src', 'mvp', ('.js', '.json')),
@@ -43,7 +46,7 @@ def sources():
     return mapping
 
 
-def check_paths(archive, replacements):
+def check_paths(archive, replacements, seed_sha256):
     names = archive.namelist()
     if len(set(x.casefold() for x in names)) != len(names):
         raise ValueError('Duplicate files in the release archive')
@@ -59,12 +62,13 @@ def check_paths(archive, replacements):
             if name.endswith(('.py', '.ps1', '.js', '.manifest')) and name not in replacements:
                 raise ValueError('Missing source for ' + name)
     missing = set(replacements) - set(records)
-    if missing:
+    # 0.1.87 adds one Python module to the otherwise compatible 0.1.86 payload.
+    if missing and not (seed_sha256 == SEED_086 and missing == {RESOURCE_UPDATE}):
         raise ValueError('Use the matching release for these sources: ' + ', '.join(sorted(missing)))
-    return manifest
+    return manifest, missing
 
 
-def rebuild_payload(image, work):
+def rebuild_payload(image, work, seed_sha256):
     # Only use the embedded archive. Never execute the input EXE.
     end = image.rfind(MARKER)
     if end < 22 or image[end - 22:end - 18] != b'PK\x05\x06':
@@ -77,7 +81,7 @@ def rebuild_payload(image, work):
     payload = work / 'payload.zip'
     with memoryview(image)[start:end + len(MARKER)] as blob, \
             zipfile.ZipFile(Resource(blob)) as src, zipfile.ZipFile(payload, 'x') as dst:
-        manifest = check_paths(src, files)
+        manifest, additions = check_paths(src, files, seed_sha256)
         dst.comment = MARKER
         for entry in manifest['files']:
             name = entry['path']
@@ -94,6 +98,11 @@ def rebuild_payload(image, work):
             bootstrap = name.startswith('runtime/python/') and not name.startswith('runtime/python/Lib/')
             mode = zipfile.ZIP_DEFLATED if bootstrap else zipfile.ZIP_ZSTANDARD
             dst.writestr(name, data, mode, compresslevel=9 if bootstrap else 8)
+        for name in sorted(additions):
+            data = files[name].read_bytes()
+            compile(data, name, 'exec')
+            manifest['files'].append({'path': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+            dst.writestr(name, data, zipfile.ZIP_ZSTANDARD, compresslevel=8)
         dst.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2),
                      zipfile.ZIP_ZSTANDARD, compresslevel=8)
     print(f'Packaged {len(files)} source files with {len(manifest["files"])} total resources.')
@@ -106,7 +115,7 @@ def compile_desktop(work, version):
     helper = work / 'LeagueLink.exe'
     subprocess.run(compiler + ['cc', '-target', 'x86_64-windows-gnu', '-x', 'c++', '-std=c++17',
         '-fno-exceptions', '-fno-rtti', '-Os', '-s', '-municode', '-Wl,/subsystem:windows',
-        str(ROOT / 'LeagueLink.cpp'), '-o', str(helper), '-ladvapi32', '-lkernel32'], check=True)
+        str(DESKTOP / 'LeagueLink.cpp'), '-o', str(helper), '-ladvapi32', '-lkernel32'], check=True)
     if not 0 < helper.stat().st_size < 1024**2:
         raise ValueError('Unexpected size for LeagueLink.exe')
     system = Path(os.environ['SystemRoot'])
@@ -132,15 +141,15 @@ def compile_desktop(work, version):
     endpoint.write_text(APP_VERSION_URL, encoding='utf-8')
     command = [str(framework / 'csc.exe'), '/nologo', '/nowarn:0649', '/target:winexe',
                '/platform:x64', '/codepage:65001', '/optimize+',
-               '/win32manifest:' + str(ROOT / 'DesktopApp.manifest'),
+               '/win32manifest:' + str(DESKTOP / 'DesktopApp.manifest'),
                '/win32icon:' + str(work / 'logo.ico'), '/out:' + str(target)]
     for file, alias in ((endpoint, 'Rune.assistant.update'),
                         (work / 'payload.zip', 'Rune.payload.zip'), (work / 'payload.id', 'Rune.payload.id'),
-                        (helper, 'Rune.league.link'), (ROOT / 'RuneSkin.xaml', 'Rune.skin.xaml'),
-                        (ROOT / 'RuneTray.xaml', 'Rune.tray.xaml')):
+                        (helper, 'Rune.league.link'), (DESKTOP / 'RuneSkin.xaml', 'Rune.skin.xaml'),
+                        (DESKTOP / 'RuneTray.xaml', 'Rune.tray.xaml')):
         command.append(f'/resource:{file},{alias}')
     command.extend('/reference:' + x for x in references)
-    command.extend(str(ROOT / (name + '.cs')) for name in CS)
+    command.extend(str(DESKTOP / (name + '.cs')) for name in CS)
     subprocess.run(command + [str(version_cs)], check=True)
     return target
 
@@ -169,15 +178,15 @@ def verify(work, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
+    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag or v0.1.86')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.86')
+    parser.add_argument('--version', default='0.1.87')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
     if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
-        parser.error('Version must be numeric, e.g. 0.1.86')
+        parser.error('Version must be numeric, e.g. 0.1.87')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
     BUILD.mkdir(exist_ok=True)
@@ -188,9 +197,10 @@ def main():
     work.mkdir()
     try:
         with opts.seed.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
-            if hashlib.sha256(image).hexdigest() != opts.sha256.lower():
+            seed_sha256 = hashlib.sha256(image).hexdigest()
+            if seed_sha256 != opts.sha256.lower():
                 parser.error('Input EXE checksum mismatch')
-            rebuild_payload(image, work)
+            rebuild_payload(image, work, seed_sha256)
         target = compile_desktop(work, opts.version)
         if opts.check:
             verify(work, target)

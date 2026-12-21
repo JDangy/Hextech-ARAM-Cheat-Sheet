@@ -3,6 +3,7 @@
 Real hero statistics and sourced strategies are separate models.
 No network, windows, game input, credentials, or model calls are used here.
 """
+import data_snapshot
 import math
 import os
 import json
@@ -210,12 +211,27 @@ def font(size, bold=False, numeric=False):
     return ImageFont.truetype(os.path.join('C:/Windows/Fonts', name), max(9, size))
 
 
-@lru_cache(maxsize=64)
+def icon_path(kind, identifier, fallback):
+    if kind in ('aug', 'item', 'hero'):
+        try:
+            if data_snapshot.resources():
+                return data_snapshot.asset_path('champ' if kind == 'hero' else kind, identifier)
+        except (OSError, ValueError):
+            pass
+    return fallback
+
+
 def augment_icon(identifier, size):
+    path = icon_path('aug', identifier, os.path.join(ASSETS, 'aug', f'{identifier}.png'))
+    return _augment_icon(identifier, size, path)
+
+
+@lru_cache(maxsize=64)
+def _augment_icon(identifier, size, path):
     if not isinstance(identifier, int) or isinstance(identifier, bool) or not 0 < identifier < 2**31:
         return None
     try:
-        with Image.open(os.path.join(ASSETS, 'aug', f'{identifier}.png')) as source:
+        with Image.open(path) as source:
             if max(source.size) > 2048:
                 return None
             icon = source.convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
@@ -225,6 +241,9 @@ def augment_icon(identifier, size):
         return icon
     except (OSError, ValueError):
         return None
+
+
+augment_icon.cache_clear = _augment_icon.cache_clear
 
 
 def global_pick_text(row):

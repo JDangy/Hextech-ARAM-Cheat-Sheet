@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
-from release_version import release_label
+from tools.release_version import release_label
 
 
 class ReleaseVersionTest(unittest.TestCase):

@@ -151,7 +151,8 @@ def refresh(feed, *, download=upstream, check=False):
         print(f"Already current: {m['patch']} #{m['seq']} at {m['snapshot_at']}")
         return None
     require(m['seq'] > old['seq'] and snapshot.stamp(m['snapshot_at']) > snapshot.stamp(old['snapshot_at'])
-            and m['window']['start'] == old['window']['start'] and m['matches'] >= old['matches'],
+            and snapshot.stamp(m['window']['start']) == snapshot.stamp(old['window']['start'])
+            and m['matches'] >= old['matches'],
             'Stale, conflicting or non-cumulative snapshot')
     files = {name: verified_bytes(download(m['path'] + '/' + name, m['files'][name]),
                                   m['files'][name]) for name in TABLES}
@@ -182,15 +183,18 @@ def refresh(feed, *, download=upstream, check=False):
 
 
 def main():
+    from publish import refresh_feeds
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--feed', type=Path, required=True, help='Checked-out data branch')
     parser.add_argument('--check', action='store_true', help='Validate only, do not change the checkout')
     parser.add_argument('--output', type=Path, help='Optional GitHub Actions step output file')
     args = parser.parse_args()
-    revision = refresh(args.feed.resolve(), check=args.check)
-    if args.output and revision:
+    revisions = refresh_feeds(args.feed.resolve(), check=args.check)
+    if args.output and revisions:
         with args.output.open('a', encoding='utf-8') as f:
-            print('revision=' + revision, file=f)
+            for pointer, revision in revisions.items():
+                key = 'revision' if pointer == 'latest.json' else 'revision_v2'
+                print(key + '=' + revision, file=f)
 
 
 if __name__ == '__main__':

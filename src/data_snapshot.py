@@ -113,8 +113,10 @@ def regional_window_status(meta, directory=DATA, now=None):
 
 
 def verified(pointer, cache=CACHE, baseline=DATA):
+    if not isinstance(pointer, dict):
+        raise ValueError('Invalid snapshot descriptor')
     revision = pointer['revision']
-    if pointer.get('format') != 1 or not re.fullmatch('[a-f0-9]{64}', revision):
+    if type(pointer.get('format')) is not int or pointer['format'] not in (1, 2) or not re.fullmatch('[a-f0-9]{64}', revision):
         raise ValueError('Unsupported snapshot descriptor')
     folder = cache / 'versions' / revision
     paths = {name: folder / name for name in FILES}
@@ -126,6 +128,13 @@ def verified(pointer, cache=CACHE, baseline=DATA):
     baseline_meta = read(baseline / 'winrate.json')['meta']
     data = read(paths['winrate.json'])
     meta = data['meta']
+    if pointer['format'] == 2:
+        import resource_update
+        extra = resource_update.verify_cached(data, folder)
+        if type(meta.get('dataChecks')) is not int or meta['dataChecks'] < 5:
+            raise ValueError('Unsupported resource snapshot validation')
+    elif 'resources' in data or 'resourcesSha256' in meta:
+        raise ValueError('A resource snapshot needs a version 2 descriptor')
     if 'reviewedPlaybooks' in data or 'reviewedPlaybooksSha256' in meta:
         from reviewed_playbooks import digest
         guides = data.get('reviewedPlaybooks')
@@ -139,8 +148,11 @@ def verified(pointer, cache=CACHE, baseline=DATA):
         if not isinstance(builds, list) or not builds or any(build_patch(b) != meta['patch'] for b in builds):
             raise ValueError('Cached source builds do not match the source patch')
         if checks >= 4:
-            identity = observed_card_identity(data['augments'], read(baseline / 'augment-names.json'),
-                                              read(baseline / 'game-reference.json'))
+            if pointer['format'] == 2:
+                identity = observed_card_identity(data['augments'], resource_update.catalog(extra), extra)
+            else:
+                identity = observed_card_identity(data['augments'], read(baseline / 'augment-names.json'),
+                                                  read(baseline / 'game-reference.json'))
             if meta.get('observedCardIdentitySha256') != identity['sha256']:
                 raise ValueError('Cached statistics differ from the reviewed observed card identity')
         else:
@@ -225,6 +237,31 @@ def revision():
 
 def data_path(name):
     return resolve()[2][name]
+
+
+@lru_cache(maxsize=2)
+def _resources(rev, path):
+    return read(path)['resources']
+
+
+def resources():
+    _, rev, paths, meta = resolve()
+    return _resources(rev, paths['winrate.json']) if meta.get('resourcesSha256') else {}
+
+
+def asset_path(kind, ident):
+    """Return a validated snapshot PNG if present, otherwise the shipped icon path."""
+    directories = {'champ': 'hero', 'aug': 'aug', 'item': 'item'}
+    key = str(ident)
+    if kind not in directories or not re.fullmatch('[1-9][0-9]{0,8}', key):
+        raise ValueError('Invalid game asset identifier')
+    _, rev, paths, meta = resolve()
+    if meta.get('resourcesSha256'):
+        path = paths['winrate.json']
+        if key in _resources(rev, path)['icons'].get(kind, {}):
+            return path.parent / 'assets' / kind / (key + '.png')
+    root = Path(os.environ.get('LOL_ASSET_ROOT') or DATA.parent.parent / 'dist/assets')
+    return root / directories[kind] / (key + '.png')
 
 
 @lru_cache(maxsize=4)

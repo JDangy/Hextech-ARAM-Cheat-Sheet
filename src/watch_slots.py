@@ -8,7 +8,7 @@ from perf_runtime import configure_threads,Metrics,HEAVY_WORK
 configure_threads()
 from PIL import Image
 from region_ocr import band_box
-from ocr_cards import NAMES
+from ocr_cards import ordinary_ids, refresh_catalog
 from card_reader import CardReader,covered_title_slots
 from button import ButtonDetector, button_box, button_state, cv2
 from slots import slot_of
@@ -31,8 +31,6 @@ det = ButtonDetector()
 LIVE_EVERY = 1.0   # 游戏接口 2999 的查询间隔 (秒)
 METRICS=Metrics('detection')
 reader=CardReader(METRICS)
-ordinary_ids={entry['id'] for entry in NAMES if entry.get('rarity') in ('kSilver','kGold','kPrismatic')
-              and not entry.get('internal','').startswith('GoH_')}
 HEARTBEAT = 5.0    # 空闲时的心跳间隔 (秒)
 
 
@@ -359,6 +357,7 @@ with mss.MSS() as sct:
                                 'lines':[line['text'] for line in lines],
                                 'lines2':[line['text'] for line in lines2]},stream,ensure_ascii=False)
                     except OSError:pass
+                refresh_catalog()
                 slots = [[] for _ in frames]
                 exact_slots=set()
                 for h in hits:

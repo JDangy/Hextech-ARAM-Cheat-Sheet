@@ -100,17 +100,25 @@ def draw_credit(draw, center, label, face, name_color=CREDIT_NAME, stroke=1):
         draw.text((x+round(face.getlength(prefix)), y), marker+name, fill=name_color, **style)
 
 
-@lru_cache(maxsize=160)
 def icon(kind,identifier,size):
+    path = data.icon_path(kind, identifier, asset_root()/kind/(str(identifier)+'.png'))
+    return _icon(path,identifier,size)
+
+
+@lru_cache(maxsize=160)
+def _icon(path,identifier,size):
     if not isinstance(identifier,int) or isinstance(identifier,bool) or not 0<identifier<2**31:return None
     try:
-        with Image.open(asset_root()/kind/(str(identifier)+'.png')) as source:
+        with Image.open(path) as source:
             if max(source.size)>4096:return None
             image=ImageOps.fit(source.convert('RGBA'),(size,size),method=Image.Resampling.LANCZOS)
         mask=Image.new('L',(size,size));ImageDraw.Draw(mask).rounded_rectangle((0,0,size-1,size-1),radius=max(3,size//7),fill=255)
         # Preserve the PNG's alpha: hidden RGB in transparent texels is not art.
         image.putalpha(ImageChops.multiply(image.getchannel('A'),mask));return image
     except (OSError,ValueError):return None
+
+
+icon.cache_clear = _icon.cache_clear
 
 
 @lru_cache(maxsize=20)

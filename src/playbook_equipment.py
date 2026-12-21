@@ -83,7 +83,14 @@ def project(latest, raw_bytes, source_meta, wr, directory):
             return None
         tables.append(table)
     records, metadata = tables
-    eligible = _icons(metadata, directory)
+    if 'resources' in wr:
+        # A missing illustration should not suppress an otherwise usable labelled item.
+        eligible = {int(key): item['name'] for key, item in wr['resources']['items'].items()
+                    if isinstance(metadata.get(key), dict)
+                    and metadata[key].get('category') == 'complete_equipment'
+                    and metadata[key].get('name') == item['name']}
+    else:
+        eligible = _icons(metadata, directory)
     heroes = {}
     for key in wr['heroes']:
         if isinstance(records.get(key), dict):

@@ -162,7 +162,8 @@ SOFTWARE.
        </StackPanel>
       </Button>
       <Border Height="1" Background="#1AF0E6D2" Margin="9,9,9,7"/>
-      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查助手更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="检查海斗小抄是否有新版本。胜率数据会自动更新。" AutomationProperties.Name="检查助手更新"/>
+      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查助手更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="每次启动时自动检查一次。点击可立即检查新版本。" AutomationProperties.Name="检查助手更新"/>
+      <Button x:Name="OpenRelease" Style="{StaticResource SidebarAction}" Visibility="Collapsed" Tag="M 8,1 V 10 M 4,6 L 8,10 L 12,6 M 2,10 V 14 H 14 V 10" ToolTip="前往 GitHub 官方发布页下载新版"/>
       <TextBlock x:Name="AppUpdateResult" Foreground="#F0E6D2" TextWrapping="Wrap" LineHeight="19" Margin="9,0,9,6">
        <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers>
         <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger>

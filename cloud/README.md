@@ -1,30 +1,31 @@
-# 统计数据自动发布
+# 玩家数据自动发布
 
-桌面程序和统计数据分开发版。玩家只需要 EXE。GitHub 托管的任务独立执行，即使维护者关机也会定期检查[公开上游](https://github.com/czgreat/aramhex-data/blob/main/latest.json)。上游决定统计何时更新。定时检查和客户端取数都有延迟。
+GitHub Actions 的 [Refresh player statistics](../.github/workflows/refresh-data.yml) 每小时第 17 分钟尝试运行。它读取 [AramHex 常规模式统计](https://github.com/czgreat/aramhex-data/blob/main/latest.json)和 [CommunityDragon](https://raw.communitydragon.org/) 同版本游戏资料。无需作者电脑在线。定时运行、上游出数和客户端下载均有延迟。
 
-## 日常流程
+## 两个入口
 
-1. 默认分支的 [Refresh player statistics](../.github/workflows/refresh-data.yml) 每小时第 17 分钟检查一次。先在临时目录跑离线测试，再读取公开清单。没有新批次时不提交。
-2. 同一游戏版本、同一卡池的新一期需要通过序号、时间、口径、校验值、英雄和符文映射、对局总数、装备完整性等检查。程序复用已审核玩法，绝不自动导入新的攻略正文。guide_origin 和攻略内的溯源校验值标明原先的人工审核批次。
-3. 通过后将 6 张表、玩法、批次清单以及根目录 latest.json 一次性提交到 data 分支。只允许常规快进推送。读取过程中上游发生变化、校验失败、分支冲突时，当前线上数据保持不变。
-4. 客户端通过 GitHub 的公开原始文件地址读取 data 分支。下载或校验失败时继续用上次可用数据，游戏进行时延后检查。旧批次地址保留以便完成正在进行的下载。
+- 0.1.87 起读 `latest-v2.json`。同一修订下包含原始统计、`manifest.json` 和 `resources.json`，按需带装备和已审核攻略。资源含符文目录、中文名、品阶、内部名、英雄、装备及小图。客户端核对文件摘要、身份及图像后在空闲时切换。
+- 旧版读 `latest.json`。同补丁、统计口径和原有目录都兼容时继续推进。卡池发生不兼容变化时，旧指针停在最近兼容批次，新入口独立推进。保留旧目录供已开始的下载使用。
 
-## 维护和复核
+## 发布规则
 
-- data 分支需要已审核的种子，包含 latest.json 和 releases/批次标识/ 下的 8 个文件。保留该分支的 .gitattributes 规则，避免改变 JSON 字节。新版本、新卡池、统计定义变化或新的人工玩法须单独审核。
-- 仓库需启用 Actions，允许工作流对 data 分支写入内容。推送使用 GitHub 为当次任务提供的临时身份。无需添加个人令牌或云服务密钥。
-- 在 Actions 中打开 Refresh player statistics 并选择 Run workflow。默认勾选 check_only，仅校验。取消勾选后可补发新批次。定时运行自动发布。
-- 可选填同源码版本的 release_tag 做独立演练。任务下载该版 HextechAssistant.exe，只解出数据、图标并比对更新模块源码，不启动 Windows 程序。临时模拟上一期序号和时间，保留真实统计值，现场抓取上游，验证客户端激活、重复检查、局内延后、损坏回退及公开地址匿名下载。测试数据不会推送。历史提交的安装包若与当前源码不一致，演练会拒绝继续。
-- 任务出错时查看 Actions 日志并开启失败通知，排查上游变化或仓库权限后手动复跑。公开仓库连续 60 天无活动时可能停用定时任务，需在 Actions 重新启用。[GitHub 定时任务说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+1. 校验版本、期号、窗口、来源许可、文件大小和摘要，复算胜场和持有记录。换补丁可重开统计窗口。沿用旧期的装备保留来源，客户端不会当作本期推荐。
+2. 通过游戏 ID 合并同版本的 Kiwi 定义、简体中文字符串、英雄和装备。游戏明确禁用，或已通过覆盖检查的游戏目录和当期统计都没有该 ID 时，标记停用。仅缺统计的在池卡继续保留。冲突或缺少可信身份时隔离单卡，保留原始观测。
+3. 仅从固定游戏资源地址取图，解码为最大 64 像素的 PNG，资源包上限 14 MiB。同版同源已验证图片可复用。五分钟后停止派发新图片任务，缺图可在下一小时补齐。即使期号未变，也会检查游戏资源变动。
+4. 新入口忽略已被正式版替换的旧攻略附件。继续使用应用内的已审库，其他有效附件保留原始文字、作者和审核来源。没有新攻略时不自动编写。
+5. 发布前复读上游清单。数据异常、并发变更或推送冲突时不覆盖线上指针。数据文件与两个入口通过一次快进提交发布到 data 分支。任务仅使用当次 GitHub 临时凭据。
 
-## 本地复现
+## 演练
 
-从仓库根目录运行。../feed 指向 data 分支的独立检出目录，需保留其中的原始文件和路径。日常发布脚本只需 Python 3.11 或更高版本的标准库。验证压缩包需 Python 3.14 和 Pillow 12.2.0。
+在 Actions 手动运行时默认勾选 check_only，仅验证。取消勾选可发布更新。可填与源码对应的单个 release_tag，例如 v0.1.87，增加真实客户端演练。它从发布 EXE 提取数据与图标，核对更新模块，验证激活、重复检查、对局内延后、损坏保留和公开下载。它不会启动 Windows 程序。旧版协议由独立离线测试覆盖。
+
+本地从源码根目录运行，使用 Python 3.14 和 Pillow 12.2.0，../feed 为 data 分支的独立检出。前两条使用临时目录离线演练，后两条联网只读核验。均不会推送。
 
 ```sh
 python -B cloud/exercise.py --feed ../feed
+python -B cloud/test_publish.py --feed ../feed
 python -B cloud/refresh.py --feed ../feed --check
 python -B cloud/exercise.py --feed ../feed --live --exe ../HextechAssistant.exe
 ```
 
-第一条离线模拟更新。第二条只读核验真实上游。第三条执行临时演练，可在末尾加 --public-base https://raw.githubusercontent.com/OWNER/REPO/data/，将 OWNER 和 REPO 换成公开仓库所有者和名称，以测试匿名下载。以上命令均不会推送任何数据。
+工作流依赖已审核的旧版种子。保留 data 分支的 .gitattributes 以避免换行变化。若仓库定时任务停用，需要在 Actions 里恢复。详见 [GitHub 定时任务说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。

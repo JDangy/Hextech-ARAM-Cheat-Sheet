@@ -6,6 +6,8 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
+Builds check for a new version on startup. Statistics and game data refresh automatically while idle. [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+
 Select `HextechAssistant.exe` under **Assets**. The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**.
 
 ## First pick
@@ -38,7 +40,7 @@ The arrows mark 亮出你的剑 (Draw Your Sword) at **59.6%**, the highest win 
 
 ## Scoreboard · Tab
 
-Hold **Tab** to see core and alternative Augments on the left, with items and strategy on the right. Press **← / →** to switch builds. The shop recommendations follow your selection.
+Hold **Tab** to see your build above the full scoreboard. Core and alternative Augments appear on the left, with items and strategy on the right. Press **← / →** to switch builds. The shop recommendations follow your selection.
 
 ![The scoreboard overlay with Augments, the selected build, items and strategy](docs/images/scoreboard.jpg)
 

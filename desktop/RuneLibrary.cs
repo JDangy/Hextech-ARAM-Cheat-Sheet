@@ -432,7 +432,7 @@ internal sealed partial class RuneLibrary {
         string sub=hero?e.Title+"   ·   "+String.Join(" / ",e.Roles):e.Tier+"   ·   "+String.Join(" / ",e.Tags);
         var caption=Txt(sub.Trim(' ','·'),12,Muted);caption.ToolTip=caption.Text;names.Children.Add(caption);Put(line,names,1);
         string ink=hero?HeroInk(e):Teal;
-        Put(line,Metric(hero?"英雄胜率":"持有胜率",Percent(e.Wr),ink),2);
+        Put(line,Metric(hero?"英雄胜率":"持有胜率",e.Games>0?Percent(e.Wr):"—",ink),2);
         Put(line,Metric(hero?"胜率位次":"持有人次",hero?e.Rank+" / "+data.Heroes.Count:Games(e.Games),hero?ink:White),3);
         if(hero){
             if(data.ValidMatches>0)Put(line,Metric("登场率",Percent((double)e.Games/data.ValidMatches),White),4);

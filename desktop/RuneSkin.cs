@@ -48,6 +48,10 @@ internal sealed partial class LeagueSkin {
     internal readonly SkinText Title, Description;
     internal readonly SkinButton Primary, Settings;
     internal readonly Button Close, Minimize;
+    internal readonly Button CheckAppUpdate;
+    internal readonly string VersionLabel;
+    readonly System.Windows.Threading.DispatcherTimer dismissResult =
+        new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
     internal readonly Grid Caption;
     internal readonly System.Drawing.Icon AppIcon;
     readonly TextBlock ocrValue, ocrState;
@@ -85,27 +89,13 @@ internal sealed partial class LeagueSkin {
         var release = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
             typeof(LeagueSkin).Assembly, typeof(AssemblyInformationalVersionAttribute));
         if (release == null) version.Visibility = Visibility.Collapsed;
-        else version.Text = "助手 " + release.InformationalVersion;
-        var check = Button("CheckAppUpdate");
-        var result = Text("AppUpdateResult");
-        var dismiss = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
-        dismiss.Tick += delegate { dismiss.Stop(); result.Text = ""; };
+        else version.Text = VersionLabel = release.InformationalVersion;
+        CheckAppUpdate = Button("CheckAppUpdate");
+        dismissResult.Tick += delegate { dismissResult.Stop(); Text("AppUpdateResult").Text = ""; };
         Button("StarGitHub").Click += delegate {
-            if (OpenRepository()) return;
-            result.Text = "无法打开浏览器，请检查默认浏览器设置。";
-            dismiss.Stop();
-            dismiss.Start();
+            if (!OpenRepository()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
         };
-        check.Click += async delegate {
-            if (!check.IsEnabled) return;
-            dismiss.Stop();
-            check.IsEnabled = false;
-            result.Text = "正在检查助手版本…";
-            result.Text = await System.Threading.Tasks.Task.Run(() =>
-                AssistantUpdate.Check(release == null ? null : release.InformationalVersion));
-            check.IsEnabled = true;
-            dismiss.Start();
-        };
+        Button("OpenRelease").Click += delegate { VisitRelease(); };
         Title = Text("Title"); Description = Text("Description");
         Primary = new SkinButton(Button("Primary")); Settings = new SkinButton(Button("Settings"));
         Close = Button("Close"); Minimize = Button("Minimize");
@@ -174,6 +164,25 @@ internal sealed partial class LeagueSkin {
         return new FontFamily(new Uri(folder+Path.DirectorySeparatorChar),"./#Hextech Desktop UI");
     }
     Button Button(string name) { return (Button)View.FindName(name); }
+    void UpdateMessage(string text) {
+        dismissResult.Stop();
+        Text("AppUpdateResult").Text = text;
+        if (text.Length != 0 && CheckAppUpdate.IsEnabled) dismissResult.Start();
+    }
+    internal void VisitRelease() {
+        if (!OpenRelease()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
+    }
+    internal void BeginVersionCheck() {
+        CheckAppUpdate.IsEnabled = false;
+        UpdateMessage("正在检查版本…");
+    }
+    internal void ShowVersionResult(AssistantUpdate.Result result, bool manual) {
+        CheckAppUpdate.IsEnabled = true;
+        var link = Button("OpenRelease");
+        link.Visibility = result.Available == null ? Visibility.Collapsed : Visibility.Visible;
+        if (result.Available != null) link.Content = "下载新版 " + result.Available;
+        if (manual) UpdateMessage(result.Available == null ? result.Message : "");
+    }
     internal void Status(string state, bool ocrReady=false) {
         Button("StatusFix").Visibility=new[]{"missing","denied","download","error","failed","policy","restart","runtime-error","cancelled"}.Contains(state)?Visibility.Visible:Visibility.Collapsed;
         Primary.Visible = state=="paused" || Button("StatusFix").Visibility==Visibility.Visible;
