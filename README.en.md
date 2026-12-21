@@ -6,9 +6,13 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-Builds check for a new version on startup. Statistics and game data refresh automatically while idle. [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+Builds check for a new version on startup. Statistics and game data refresh automatically while idle. The Data Updates page (启动与诊断 → 数据更新) keeps the last 50 local sync results, including checks that found no new data.
 
-Select `HextechAssistant.exe` under **Assets**. The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**.
+After a verified sync, recommendations drop unavailable augments and completed items with no current data. They return when data is available again. The app clears expired snapshots and keeps the current, previous and pending batches. Saved personal builds stay intact.
+
+ [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+
+Under **Assets**, select the versioned file, such as `HextechAssistant-0.1.88.exe`. The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**.
 
 ## First pick
 

@@ -4,9 +4,9 @@
 
 ## 第一次使用
 
-[下载 Windows 64 位版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest/download/HextechAssistant.exe) · [发行说明与校验文件](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)
+[下载 Windows 64 位版、查看发行说明与校验文件](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)
 
-1. **下载并运行** `HextechAssistant.exe`。程序自带运行组件、素材和离线数据。首次解包需要一些时间，无需另装 Python 或 Node.js。0.1.86 未签名，可将下方命令的结果与同一发行页的 `SHA256SUMS.txt` 对照。
+1. **下载并运行** 发行页 Assets 中带版本号的程序，例如 `HextechAssistant-0.1.88.exe`。程序自带运行组件、素材和离线数据。首次解包需要一些时间，无需另装 Python 或 Node.js。可将下方命令的结果与同一发行页的 `SHA256SUMS.txt` 对照。
 2. **检查中文识别。** 在「运行状态」确认中文识别已就绪、胜率数据已载入。若缺少组件，到「启动与诊断 → 中文识别」点击「安装 Windows 中文识别」，按 Windows 提示完成安装。此步骤可能需要联网和系统授权。
 3. **进入对局后设置无边框。** 按 **Esc → 视频 → 窗口模式 → 无边框 → 确认**，让助手浮窗显示在游戏画面上。助手只读取窗口模式，由你在游戏中修改。
 4. **按习惯调整联动。** 首次运行默认随联盟客户端启动和关闭。想单独开关助手，可在「启动与诊断 → 游戏联动」分别取消这两项。升级保留已有选择。
@@ -17,7 +17,7 @@
 在下载目录打开 PowerShell，运行下面的命令。如果文件名有变动，请换成实际名称。
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.1.88.exe -Algorithm SHA256
 ```
 
 核对同一版本、同一文件的完整校验值。若不一致，请勿运行，重新从发行页下载。
@@ -58,7 +58,7 @@ Get-FileHash -LiteralPath .\HextechAssistant.exe -Algorithm SHA256
 - **从符文查。** 「数据库 → 符文」可用符文名、机制或效果搜索，反查哪些英雄经常持有它、结算表现如何。
 - **自己编。** 在英雄页点「复制」或「＋ 新建」，编辑核心、备选、装备和打法。选「存为草稿」留待修改，或「保存并上场」启用，也可设为这个英雄的默认套路。每位英雄最多同时启用四套个人套路，仅保存在本机。
 
-0.1.86 内置国服 16.24 第 28 期数据，统计截止北京时间 2026 年 12 月 18 日 01:00，含 **173 位英雄、238 枚符文**。其中 104 位英雄有具体攻略，按英雄展开共 216 条。全部英雄各有一套统计组合，共 **389 条**。没有具体攻略的 69 位英雄也可查看统计组合。
+0.1.88 内置国服 16.24 第 28 期数据，统计截止北京时间 2026 年 12 月 18 日 01:00，含 **173 位英雄、238 枚符文**。其中 104 位英雄有具体攻略，按英雄展开共 216 条。全部英雄各有一套统计组合，共 **389 条**。没有具体攻略的 69 位英雄也可查看统计组合。
 
 数据库保留完整列表。局内最多展示五项，最后一项留给「高胜率组合」。具体攻略和启用的个人套路使用前面的名额。统计组合按单枚符文表现和装备数据整理，**没有整套玩法的实测胜率**。
 
@@ -78,9 +78,11 @@ Get-FileHash -LiteralPath .\HextechAssistant.exe -Algorithm SHA256
 
 ## 更新与排查
 
-**程序版本**从 0.1.87 开始，每次启动自动查一次。有新版时，点击气泡前往[发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)，下载并运行 HextechAssistant.exe。左下角也能手动检查。0.1.86 如果一直提示无法检查，请先从发行页手动升级一次。
+**程序版本**从 0.1.87 开始，每次启动自动查一次。有新版时，点击气泡前往[发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)，下载并运行带有该版本号的 EXE。左下角也能手动检查。0.1.86 如果一直提示无法检查，请先从发行页手动升级一次。
 
-**游戏数据**由 [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) 每小时检查。常规版本变动、增删符文、改名和图标更新通过校验后发布到 [data 分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data)。小抄空闲时每小时检查一次，对局中延后，下载或校验失败时保留上次可用数据。左下角的日期是统计截止日，例如 261218 表示 2026 年 12 月 18 日。最近检查时间和统计批次可在「启动与诊断 → 数据更新」查看。作者攻略单独整理。
+**游戏数据**由 [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) 每小时检查。常规版本变动、增删符文、改名和图标更新通过校验后发布到 [data 分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data)。小抄空闲时每小时检查一次，对局中延后，下载或校验失败时保留上次可用数据。左下角的日期是统计截止日，例如 261218 表示 2026 年 12 月 18 日。「启动与诊断 → 数据更新」显示检查时间、统计批次和最近 50 条本地同步结果，未发现新数据时也会记录。作者攻略单独整理。
+
+新一批数据通过校验后，已下架或没有当期数据的符文和成装会退出推荐，有数据后自动恢复。助手会清理过期缓存，保留当前、上一次可用和待启用的数据。个人套路原文件保留。
 
 | 现象 | 先检查 |
 | --- | --- |

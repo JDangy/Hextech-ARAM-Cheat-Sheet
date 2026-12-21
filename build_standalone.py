@@ -136,7 +136,7 @@ def compile_desktop(work, version):
         f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n'
         f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0")]\n',
         encoding='utf-8-sig')
-    target = work / 'HextechAssistant.exe'
+    target = work / f'HextechAssistant-{version}.exe'
     endpoint = work / 'assistant-update-url.txt'
     endpoint.write_text(APP_VERSION_URL, encoding='utf-8')
     command = [str(framework / 'csc.exe'), '/nologo', '/nowarn:0649', '/target:winexe',
@@ -178,19 +178,19 @@ def verify(work, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag or v0.1.86')
+    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag or v0.1.87')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.87')
+    parser.add_argument('--version', default='0.1.88')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
     if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
-        parser.error('Version must be numeric, e.g. 0.1.87')
+        parser.error('Version must be numeric, e.g. 0.1.88')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
     BUILD.mkdir(exist_ok=True)
-    output = BUILD / 'HextechAssistant.exe'
+    output = BUILD / f'HextechAssistant-{opts.version}.exe'
     if output.resolve() == opts.seed.resolve():
         parser.error('Keep the input EXE outside the output path')
     work = BUILD / ('tmp-' + uuid.uuid4().hex)

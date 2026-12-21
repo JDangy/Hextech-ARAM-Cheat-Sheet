@@ -11,7 +11,8 @@ const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'mvp-data.j
 let table = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'augment-names.json'), 'utf8'))
   .filter(entry => entry.mode === undefined || entry.mode === 'normal');
 if (winrateData.resources) {
-  const byId = new Map(table.map(row => [row.id, row]));
+  // v2 owns the full tier pool, including removals. Keep separate events.
+  const byId = new Map(table.filter(row => row.rarity === 'kEventChoice').map(row => [row.id, row]));
   const tiers = {silver:'kSilver', gold:'kGold', prismatic:'kPrismatic'};
   for (const [key, row] of Object.entries(winrateData.resources.augments)) {
     const id = Number(key);
@@ -19,6 +20,9 @@ if (winrateData.resources) {
     else byId.set(id, {...byId.get(id), id, name:row.name, internal:row.internal, rarity:tiers[row.tier]});
   }
   table = [...byId.values()];
+  const available = id => byId.has(id) && Object.hasOwn(winrateData.augments, id);
+  data.plays = data.plays.filter(play => (play.core || []).every(available))
+    .map(play => ({...play, alt: (play.alt || []).filter(available)}));
 }
 const {history, revision: referenceRevision} = snapshots.previousPeriod(winrateData.meta.patch);
 const previousPeriod = require('./period-reference.js').periodLookup(
@@ -29,7 +33,7 @@ const winrate = Winrate.make(winrateData, { catalog: table, previousPeriod });
 let popularity = null;
 try {
   const value = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'global-pickrate.json'), 'utf8'));
-  if (value.meta && value.meta.scope === 'global' && value.rows && !Array.isArray(value.rows)) popularity = value;
+  if (value.meta && (!winrateData.resources || value.meta.patch === winrateData.meta.patch) && value.meta.scope === 'global' && value.rows && !Array.isArray(value.rows)) popularity = value;
 } catch (_) { /* unavailable data remains explicitly absent */ }
 
 function advise(inp) {

@@ -6,9 +6,13 @@
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-每次启动会检查程序版本，有新版时弹出提醒。胜率、符文和装备数据在空闲时自动更新。[数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+每次启动会检查程序版本，有新版时弹出提醒。胜率、符文和装备数据在空闲时自动更新。「启动与诊断 → 数据更新」保留最近 50 条本地同步结果，未发现新数据的检查也会显示。
 
-在下载页的 **Assets** 里点 `HextechAssistant.exe`。首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。
+新一批数据通过校验后，已下架或没有当期数据的符文和成装会退出推荐，有数据后自动恢复。助手会清理过期缓存，保留当前、上一次可用和待启用的数据。个人套路原文件保留。
+
+[数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
+
+在下载页的 **Assets** 里点带版本号的程序，例如 `HextechAssistant-0.1.88.exe`。首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。
 
 ## 初选
 

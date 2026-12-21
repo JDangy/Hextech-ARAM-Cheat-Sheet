@@ -4,11 +4,11 @@
 
 ## Before your first game
 
-[Download for Windows x64](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest/download/HextechAssistant.exe) · [Release notes and checksums](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)
+[Windows x64 download, release notes and checksums](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)
 
 The interface and card recognition target Simplified Chinese. The Chinese menu labels below match the app. In these menus, 符文 refers to the Augments offered during the match.
 
-1. **Run** `HextechAssistant.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. Version 0.1.86 is unsigned. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
+1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.1.88.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
 2. **Check OCR.** In 运行状态 (Status), check that Chinese OCR is ready and the win rate data is loaded. If OCR is missing, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别. Follow the Windows prompts. Installation may require internet access and system approval.
 3. **Use Borderless mode.** In a match, go to **Esc → Video → Window Mode → Borderless → Confirm**. This lets the overlay appear above the game. The app reads this setting and leaves changes to you.
 4. **Choose how the app starts and exits.** Both options under 启动与诊断 → 游戏联动 are on by default for a new installation. You can change either independently. Updates keep your preferences.
@@ -19,7 +19,7 @@ The interface and card recognition target Simplified Chinese. The Chinese menu l
 Open PowerShell in the download folder. Adjust the filename if needed.
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.1.88.exe -Algorithm SHA256
 ```
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
@@ -60,7 +60,7 @@ In 助手设置 → 符文选卡, preview card layouts, choose full, static or n
 - **Start with an Augment.** In 数据库 → 符文, search by name, mechanic or effect. See which champions often finish games with it and how those games turn out.
 - **Make a build.** On a champion page choose 复制 (Copy) or ＋ 新建 (New). Edit core picks, alternatives, items and strategy. Choose 存为草稿 (Save draft) or 保存并上场 (Save and enable). You can set a default for the champion. Personal builds stay on this PC, with up to four active per champion.
 
-Version 0.1.86 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
+Version 0.1.88 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
 
 The database keeps the complete list. In a match, up to five builds appear. Guides and enabled personal builds share the first four slots. The final slot is reserved for 高胜率组合, a fallback based on individual Augment and item statistics. **There is no measured win rate for the build as a whole.**
 
@@ -82,7 +82,9 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 **App updates.** From 0.1.87 the app checks for a new version once per launch. A notification opens [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest), where you can download and run the new EXE. Click 检查助手更新 to check again. If the check fails on 0.1.86, download 0.1.87 or later manually once.
 
-**Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer is the statistical cutoff, not the time of the last check. See 启动与诊断 → 数据更新 for the full time and batch. New builds from creators are curated separately.
+**Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer is the statistical cutoff, not the time of the last check. The Data Updates page (启动与诊断 → 数据更新) shows the time, batch and last 50 local sync results, including checks that found no new data. New builds from creators are curated separately.
+
+After a verified sync, recommendations drop unavailable augments and completed items with no current data. They return when data is available again. The app clears expired snapshots and keeps the current, previous and pending batches. Saved personal builds stay intact.
 
 | Symptom | First checks |
 | --- | --- |

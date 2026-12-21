@@ -79,6 +79,15 @@ function compatiblePatch(data, embedded) {
     meta.builds.includes(build) && meta.catalogSha256 === resourceDigest('augment-names.json');
 }
 
+function olderSnapshot(meta, base) {
+  const [major, minor] = meta.patch.split('.').map(Number);
+  const [baseMajor, baseMinor] = base.patch.split('.').map(Number);
+  const newer = major > baseMajor || (major === baseMajor && minor > baseMinor);
+  const now = Date.parse(meta.snapshotAt), before = Date.parse(base.snapshotAt);
+  return (!newer && meta.patch !== base.patch) || !(now >= before) ||
+    (meta.sourceSeq < base.sourceSeq && !(newer && now > before));
+}
+
 function select() {
   const embedded = read(path.join(baseline, 'winrate.json'));
   for (const name of ['active.json', 'previous.json']) {
@@ -97,8 +106,7 @@ function select() {
       const overview = values['hero-overview.json'].meta;
       if (!compatiblePatch(data, embedded.meta) ||
           ['patch', 'snapshotAt', 'sourceSeq'].some(key => meta[key] !== pointer[key] || meta[key] !== overview[key]) ||
-          !(Date.parse(meta.snapshotAt) >= Date.parse(embedded.meta.snapshotAt)) ||
-          meta.sourceSeq < embedded.meta.sourceSeq) throw Error('Incompatible data snapshot');
+          olderSnapshot(meta, embedded.meta)) throw Error('Incompatible data snapshot');
       // Match Python: for the same upstream publication, do not let an old
       // validation/cache-normalization level replace the newer embedded copy.
       // A higher sequence is a separate publication and remains eligible.

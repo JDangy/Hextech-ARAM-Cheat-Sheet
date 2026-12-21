@@ -35,6 +35,15 @@ def patch_parts(value):
     return tuple(map(int, value.split('.')))
 
 
+def older_snapshot(patch, cutoff, sequence, current):
+    # Some feeds start numbering at 1 for a new patch. Never accept an
+    # earlier cutoff, or a reset without a strictly newer patch and cutoff.
+    new, old = patch_parts(patch), patch_parts(current['patch'])
+    now, before = stamp(cutoff), stamp(current['snapshotAt'])
+    return (new < old or now < before or
+            (sequence < current.get('sourceSeq', 0) and (new == old or now <= before)))
+
+
 def build_patch(value):
     if isinstance(value, str) and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', value):
         return value.rsplit('.', 2)[0]
@@ -165,10 +174,8 @@ def verified(pointer, cache=CACHE, baseline=DATA):
                 or build_patch(build) != meta['patch'] or build not in meta.get('builds', ())
                 or meta.get('catalogSha256') != hashlib.sha256((baseline / 'augment-names.json').read_bytes()).hexdigest()):
             raise ValueError('Cached game patch has no matching catalog validation')
-    if stamp(meta['snapshotAt']) < stamp(baseline_meta['snapshotAt']):
+    if older_snapshot(meta['patch'], meta['snapshotAt'], meta.get('sourceSeq', 0), baseline_meta):
         raise ValueError('Cached snapshot is older than the embedded baseline')
-    if meta.get('sourceSeq',0)<baseline_meta.get('sourceSeq',0):
-        raise ValueError('Cached source sequence is older than baseline')
     # A prior normalizer may have produced an incomplete or incorrectly
     # attributed cache for exactly the same upstream snapshot.  A freshly
     # validated embedded copy of that snapshot must win over the older check

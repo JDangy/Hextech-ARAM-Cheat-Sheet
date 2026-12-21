@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from data_snapshot import (CACHE, DATA, FILES, build_patch, observed_card_identity, read, regional_window_status,
-                           stamp, statistics_coverage, verified)
+                           stamp, statistics_coverage, verified, older_snapshot)
 from data_integrity import check_held, check_resources, check_totals, load_source
 import playbook_equipment
 import reviewed_playbooks
@@ -171,6 +171,8 @@ def _optional_equipment(latest, download, prefix, *, strict=False):
         if strict:
             raise
         return {}
+    if strict and tables and len(tables) != len(playbook_equipment.TABLES):
+        raise ValueError('Incomplete equipment manifest')
     return tables
 
 
@@ -494,7 +496,7 @@ def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_bu
             _, _, current = verified(saved, cache, baseline_dir)
             pointer = saved;break
         except (OSError, ValueError, KeyError, TypeError):pass
-    if stamp(meta['snapshotAt']) < stamp(current['snapshotAt']) or meta.get('sourceSeq', 0) < current.get('sourceSeq', 0):
+    if older_snapshot(meta['patch'], meta['snapshotAt'], meta.get('sourceSeq', 0), current):
         raise ValueError('Refusing an older snapshot')
     if (current.get('reviewedPlaybooksSha256') and not meta.get('reviewedPlaybooksSha256')
             and current.get('knowledgeBaseRevision') == meta.get('knowledgeBaseRevision')):
@@ -513,7 +515,90 @@ def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_bu
     return 'updated'
 
 
-def save_status(state,cache,baseline_dir,game_build):
+def _retire_idle(cache, busy):
+    # A housekeeping failure must not turn a successful sync into an error.
+    with contextlib.suppress(Exception):
+        if not busy():
+            from resource_update import prune_snapshots
+            prune_snapshots(cache)
+
+
+_HISTORY_REASONS = {
+    'current': '', 'updated': '', 'pending-idle': '已下载，等待空闲时启用',
+    'deferred-game': '游戏中暂缓检查', 'error': '检查失败，保留原数据',
+}
+_FAILURE_KINDS = (
+    (('timed out', 'timeout'), '检查超时'),
+    (('older', 'downgrade'), '更新源版本较旧'),
+    (('hash', 'digest', 'integrity', 'mismatch'), '数据校验失败'),
+    (('urlopen', 'connection', 'http error', 'network'), '网络连接失败'),
+    (('invalid', 'unsupported', 'incompatible'), '数据格式不兼容'),
+)
+
+
+def _history_row(status, *, stored=False):
+    if not isinstance(status, dict):
+        return None
+    code = status.get('state')
+    if code == 'kept-previous':
+        code = 'error'
+    if not isinstance(code, str) or code not in _HISTORY_REASONS:
+        return None
+    at = status.get('at' if stored else 'checkedAt')
+    if not isinstance(at, str) or len(at) > 48:
+        return None
+    try:
+        at = datetime.fromtimestamp(stamp(at), timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+    source = status if stored else status.get('upstream' if code == 'pending-idle' else 'installed')
+    if not isinstance(source, dict):
+        return None
+    patch, seq = source.get('patch'), source.get('seq', source.get('sourceSeq'))
+    if not isinstance(patch, str) or not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}', patch):
+        return None
+    if type(seq) is not int or not 0 < seq <= 2147483647:
+        return None
+    reason = _HISTORY_REASONS[code]
+    if code == 'error':
+        detail = str(status.get('error', '')).casefold() if not stored else ''
+        for words, label in _FAILURE_KINDS:
+            if status.get('reason') == label or any(w in detail for w in words):
+                reason = label
+                break
+    return dict(at=at, state=code, patch=patch, seq=seq, reason=reason)
+
+
+def _write_history(cache, status, record):
+    path = cache / 'history.json'
+    if not record and path.is_file():
+        return
+    rows = []
+    with contextlib.suppress(OSError, ValueError, RecursionError):
+        if path.stat().st_size <= 128 * 1024:
+            data = read(path)
+            if isinstance(data, dict) and isinstance(data.get('rows'), list):
+                rows = [r for entry in data['rows'][:50] if (r := _history_row(entry, stored=True))]
+    if not rows:
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            prior = read(cache / 'status.json')
+            # A deferral carries the timestamp of a different, earlier check.
+            if isinstance(prior, dict) and prior.get('state') != 'deferred-game':
+                inherited = _history_row(prior)
+                if inherited:
+                    rows.append(inherited)
+    if record:
+        event = status
+        if status.get('state') == 'deferred-game':
+            event = dict(status, checkedAt=datetime.now(timezone.utc).isoformat())
+        row = _history_row(event)
+        if row and (not rows or row != rows[0]):
+            rows.insert(0, row)
+    if rows:
+        atomic(path, {'rows': rows[:50]})
+
+
+def save_status(state,cache,baseline_dir,game_build, *, record=False):
     meta=read(baseline_dir/'winrate.json')['meta']
     for name in ('active.json','previous.json'):
         try:
@@ -528,6 +613,10 @@ def save_status(state,cache,baseline_dir,game_build):
     missing_samples = coverage['status']=='waiting-for-build' or (event and event['sampleGap'])
     if missing_samples and state.get('state') in ('current','updated'):
         state['nextCheck']=min(state['nextCheck'],time.time()+RETRY)
+    # The diagnostic log is optional. Neither malformed history nor write
+    # failures may turn a successfully applied publication into a failed update.
+    with contextlib.suppress(Exception):
+        _write_history(cache, state, record)
     atomic(cache/'status.json',state)
     return state
 
@@ -552,7 +641,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         if not force and not build_changed and time.time() < state.get('nextCheck', 0):
             return save_status(state,cache,baseline_dir,game_build)
         result=dict(state,state='deferred-game',error=None)
-        return save_status(result,cache,baseline_dir,game_build)
+        return save_status(result,cache,baseline_dir,game_build, record=state.get('state') != 'deferred-game')
     state['gameBuild'] = game_build
     if public_feed:
         state['channel'] = PLAYER_CHANNEL
@@ -562,6 +651,8 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         try:
             result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build)
             state.update(state=result)
+            if result in ('updated', 'current'):
+                _retire_idle(cache, busy)
         except (OSError, ValueError, KeyError, TypeError):
             (cache / 'pending.json').unlink(missing_ok=True)
     if not force and not build_changed and time.time() < state.get('nextCheck', 0):
@@ -591,10 +682,9 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                 _, _, current = verified(read(cache / name), cache, baseline_dir)
                 break
             except (OSError, ValueError, KeyError, TypeError):pass
-        if stamp(latest['snapshot_at']) < stamp(current['snapshotAt']) or latest['seq'] < current.get('sourceSeq', 0):
+        if older_snapshot(latest['patch'], latest['snapshot_at'], latest['seq'], current):
             raise ValueError('Upstream snapshot is older; keeping installed data')
-        if (current.get('resourcesSha256') and not resource_info and latest['seq'] == current.get('sourceSeq')
-                and stamp(latest['snapshot_at']) == stamp(current['snapshotAt'])):
+        if current.get('resourcesSha256') and not resource_info:
             raise ValueError('Cannot downgrade the current resource publication')
         digest = hashlib.sha256(json.dumps(latest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
         if current.get('manifestSha256') == digest and (current is baseline['meta'] or current.get('dataChecks') == DATA_CHECKS):
@@ -604,7 +694,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             for name in NAMES:
                 if (not read_feed or base.startswith('https://')) and busy():
                     state.update(state='deferred-game', nextCheck=0, error=None)
-                    return save_status(state, cache, baseline_dir, game_build)
+                    return save_status(state, cache, baseline_dir, game_build, record=True)
                 raw[name] = download(release_path + latest['path'] + '/' + name, latest['files'][name])
             equipment = _optional_equipment(latest, download, release_path, strict=bool(resource_info))
             if public_feed and not resource_info and len(equipment) != len(playbook_equipment.TABLES):
@@ -619,18 +709,20 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             if resource_info:
                 if busy():
                     state.update(state='deferred-game', nextCheck=0, error=None)
-                    return save_status(state, cache, baseline_dir, game_build)
+                    return save_status(state, cache, baseline_dir, game_build, record=True)
                 raw[resource_update.FILE] = download(release_path + resource_update.FILE, resource_info)
             if info:
                 raw[reviewed_playbooks.FILE] = download(release_path + reviewed_playbooks.FILE, info)
             descriptor = publish(latest, raw, cache, baseline_dir, game_build)
             result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build)
+        if result in ('updated', 'current') and not prepare_only:
+            _retire_idle(cache, busy)
         state.update(state=result, checkedAt=datetime.now(timezone.utc).isoformat(), nextCheck=time.time() + INTERVAL,
                      snapshotAt=latest['snapshot_at'], sourceSeq=latest['seq'], window=latest['window'], error=None)
     except Exception as error:
         state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
                      nextCheck=time.time() + RETRY, error=str(error)[:300])
-    return save_status(state,cache,baseline_dir,game_build)
+    return save_status(state,cache,baseline_dir,game_build,record=True)
 
 
 def main():

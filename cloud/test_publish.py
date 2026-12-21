@@ -107,7 +107,7 @@ class Rehearsal(unittest.TestCase):
         for group in self.tables['hero_augments.json'].values():
             if self.first in group:
                 group[new] = group.pop(self.first)
-        self.assertIn(self.first, self.kiwi)  # missing statistics alone must not delete it
+        self.assertIn(self.first, self.kiwi)  # definition still present, but no current observations
         tier = 'gold' if self.observed[self.second]['rarity'] != 'gold' else 'silver'
         self.observed[self.second]['rarity'] = tier
         self.kiwi[self.second]['rarity'] = catalog.TIERS.index(tier)
@@ -121,17 +121,19 @@ class Rehearsal(unittest.TestCase):
         self.hero_rows.append(dict(id=999996, description='新英雄', alias='NewHero', roles=['support']))
         self.tables['item_metadata.json']['999995'] = dict(name='新装备', category='complete_equipment')
         self.item_rows.append(dict(id=999995, name='新装备'))
+        group = next(iter(self.tables['hero_item_recommendations.json'].values()))
+        group['999995'] = group.pop(next(iter(group)))
         self.sync()
         self.assertEqual(set(self.run_check()), {publish.V2})
         self.assertEqual((self.feed / 'latest.json').read_bytes(), self.original)
         m, res = self.active()
         self.assertEqual(m['patch'], patch)
-        self.assertTrue(res['augments'][self.first]['enabled'])
+        self.assertFalse(res['augments'][self.first]['enabled'])
         self.assertEqual(res['augments'][self.second]['tier'], tier)
         self.assertFalse(res['augments'][self.third]['enabled'])
         self.assertEqual(res['augments'][self.fourth]['internal'], 'NewInternalName')
         self.assertEqual(res['augments'][new]['internal'], 'NewAugment')
-        self.assertTrue(res['augments']['999998']['enabled'])
+        self.assertFalse(res['augments']['999998']['enabled'])
         self.assertEqual(res['heroes']['999996']['alias'], 'NewHero')
         self.assertEqual(res['items']['999995']['name'], '新装备')
         del self.kiwi[self.first]
@@ -192,8 +194,88 @@ class Rehearsal(unittest.TestCase):
         for name in TABLES[-2:]:
             self.raw.pop(name)
             self.source['files'].pop(name)
+        with self.assertRaisesRegex(ValueError, 'Declared equipment'):
+            self.run_check()
+        self.tables['meta.json']['components'].pop('equipment_holdings')
+        self.sync()
         self.assertEqual(set(self.run_check()), {publish.V2})
         self.assertFalse(self.active()[1]['items'])
+
+    def test_same_batch_correction_retires_unobserved_cards_and_items_then_restores_them(self):
+        self.card('1337', '尊我为王', 'KingMe', 'prismatic')
+        self.run_check()
+        before, resources = self.active()
+        self.assertTrue(resources['augments'][self.first]['enabled'])
+        item = next(iter(next(iter(self.tables['hero_item_recommendations.json'].values()))))
+        self.assertIn(item, resources['items'])
+        for name, key in (('hero_augments.json', self.first), ('hero_item_recommendations.json', item)):
+            for group in self.tables[name].values():
+                group.pop(key, None)
+        self.sync()
+        self.assertEqual(set(self.run_check()), {publish.V2})
+        revised, resources = self.active()
+        self.assertEqual(revised['seq'], before['seq'])
+        self.assertEqual(revised['snapshot_at'], before['snapshot_at'])
+        self.assertNotEqual(revised['knowledge_base']['revision'], before['knowledge_base']['revision'])
+        self.assertNotIn(item, resources['items'])
+        self.assertNotIn('internal', resources['augments'][self.first])
+        self.assertFalse(resources['augments'][self.first]['enabled'])
+        self.assertTrue(resources['augments']['1337']['enabled'])
+        self.assertFalse(self.run_check())
+        _, tables, _ = read_seed(self.seed)
+        for name in ('hero_augments.json', 'hero_item_recommendations.json'):
+            self.tables[name] = tables[name]
+        self.sync()
+        self.assertEqual(set(self.run_check()), {publish.V2})
+        self.assertEqual(self.active()[1], self.first_resources(before))
+
+    def first_resources(self, m):
+        return load_source((self.feed / 'releases' / m['knowledge_base']['revision']
+                            / 'resources.json').read_bytes())
+
+    def test_matching_patch_increments_can_restart_at_one_but_not_roll_back(self):
+        major, minor = map(int, self.source['patch'].split('.'))
+        patch = f'{major}.{minor + 1}'
+        self.source.update(patch=patch, path=f'patches/{patch}/normal', seq=1)
+        meta = self.tables['meta.json']
+        meta.update(patch=patch, builds=[patch + '.1.1'])
+        meta['components']['equipment_holdings'].update(patch=patch, builds=meta['builds'])
+        self.sync()
+        self.assertEqual(set(self.run_check()), {publish.V2})
+        pin = (self.feed / publish.V2).read_bytes()
+        self.source.update(patch=self.old['patch'], path=self.old['path'], seq=self.old['seq'])
+        with self.assertRaisesRegex(ValueError, 'Stale'):
+            self.run_check()
+        self.assertEqual(pin, (self.feed / publish.V2).read_bytes())
+
+    def test_once_interrupted_game_table_download_is_retried(self):
+        attempts = []
+
+        def retry(patch, path):
+            if path == catalog.SOURCES['zh']:
+                attempts.append(path)
+                if len(attempts) == 1:
+                    raise TimeoutError()
+            return self.game(patch, path)
+
+        self.assertIn(publish.V2, publish.refresh_feeds(self.feed, download=self.download, game=retry))
+        self.assertEqual(len(attempts), 2)
+
+    def test_partial_outage_never_activates_a_mass_removal(self):
+        self.run_check()
+        pin = (self.feed / publish.V2).read_bytes()
+        self.source['seq'] += 1
+        saved = self.kiwi
+        for broken in ({}, {self.first: self.kiwi[self.first]}):
+            self.kiwi = broken
+            with self.assertRaisesRegex(ValueError, 'Incomplete game'):
+                self.run_check()
+        self.kiwi = saved
+        self.tables['hero_item_recommendations.json'] = {}
+        self.sync()
+        with self.assertRaisesRegex(ValueError, 'equipment'):
+            self.run_check()
+        self.assertEqual(pin, (self.feed / publish.V2).read_bytes())
 
     def test_client_activates_with_a_conflict_and_keeps_last_good_cache(self):
         self.zh['label' + self.first] = '新的同号符文'

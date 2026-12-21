@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import data_snapshot
 from playbook_equipment import from_snapshot
-from route_progress import held_rate
+from route_progress import SWAPS, held_rate
 from runtime_paths import PROBE
 
 
@@ -195,24 +195,22 @@ def available_items(snapshot, source, icons):
     rows = list(table.values())
     rows.extend(source)
     items = {}
+    resources = snapshot.get('resources')
     for row in rows:
         for field in ('items', 'itemAlternatives'):
             for slot in row.get(field) or ():
                 if not isinstance(slot, dict):
                     continue
                 ident, name = slot.get('id'), slot.get('name')
-                if (type(ident) is int and ident not in items and isinstance(name, str) and name
-                        and (icons / f'{ident}.png').is_file()):
+                if type(ident) is not int or ident in items:
+                    continue
+                if resources is not None:
+                    # Old build slots and installed icons never prove current availability.
+                    entry = resources['items'].get(str(ident))
+                    if entry:
+                        items[ident] = entry['name']
+                elif isinstance(name, str) and name and (icons / f'{ident}.png').is_file():
                     items[ident] = name
-    # Only add items that occur in published builds. A missing image does not hide the name.
-    updated = snapshot.get('resources', {}).get('items', {})
-    if updated:
-        for row in rows:
-            for field in ('items', 'itemAlternatives'):
-                for slot in row.get(field) or ():
-                    ident = slot.get('id') if isinstance(slot, dict) else None
-                    if type(ident) is int and str(ident) in updated:
-                        items[ident] = updated[str(ident)]['name']
     return items
 
 
@@ -295,7 +293,7 @@ def _stats_route(cid, template, snapshot):
     if selected:
         source['buildEvidence'] = dict(snapshot=f"{meta['patch']}/{meta['sourceSeq']}",
                                        manifestSha256=meta['manifestSha256'])
-    elif same and 'playbookEquipment' not in snapshot:
+    elif same and 'playbookEquipment' not in snapshot and 'resources' not in snapshot:
         selected = template
         source['buildEvidence'] = evidence
     else:
@@ -336,6 +334,67 @@ def packaged_library(library, snapshot):
     return dict(library, heroes=heroes, counts=counts)
 
 
+def _current_text(text, retired):
+    """Drop only clauses naming a retired slot of this guide. Keep the source intact."""
+    if not text or not any(name in text for name in retired):
+        return text
+    parts = re.findall(r'[^，。！？；\n]+[，。！？；\n]*', text)
+    kept = ''.join(part for part in parts if not any(name in part for name in retired)).strip()
+    if re.fullmatch(r'（[^）]*）', kept):
+        return ''
+    kept = re.sub(r'[，；](?=（[^）]*）$)', '。', kept)
+    return kept.rstrip('，；') + ('。' if kept.endswith(('，', '；')) else '')
+
+
+def _current_guide(row, snapshot):
+    """Project a saved guide onto the active batch without modifying the original."""
+    resources = snapshot['resources']
+    definitions, items = resources['augments'], resources['items']
+    current = dict(row)
+    for field in ('runes', 'backup'):
+        current[field] = []
+        for slot in row.get(field) or ():
+            key = str(slot.get('id')) if isinstance(slot, dict) else ''
+            entry = definitions.get(key)
+            if (key not in snapshot['augments'] or not entry
+                    or not entry['enabled'] or not entry.get('internal')):
+                if field == 'runes':
+                    return None
+                continue
+            current[field].append(dict(slot, name=entry['name'], tier=entry['tier']))
+    for field in ('items', 'itemAlternatives'):
+        current[field] = [dict(slot, name=items[str(slot['id'])]['name'])
+                          for slot in row.get(field) or ()
+                          if isinstance(slot, dict) and str(slot.get('id')) in items]
+    retired = set()
+    for field in ('backup', 'items', 'itemAlternatives'):
+        live = {slot['id'] for slot in current[field]}
+        for slot in row.get(field) or ():
+            if isinstance(slot, dict) and slot.get('id') not in live:
+                name = slot.get('name')
+                if isinstance(name, str) and len(name.strip()) >= 2:
+                    retired.add(name)
+    if retired:
+        for field in ('summary', 'preview', 'how', 'avoid'):
+            current[field] = _current_text(row.get(field), retired)
+        current['steps'] = list(filter(None, (_current_text(step, retired) for step in row.get('steps') or ())))
+    # Supplying explicit rules suppresses the legacy shop's built-in substitutions.
+    rules = row.get('swaps')
+    if rules is None and row['id'] == 'draven-home-office':
+        if '6699' not in items or any(str(iid) not in items or items[str(iid)]['name'] != name
+                                      for iid, name in SWAPS.values()):
+            rules = [{'whenHeld': rid, 'replace': 6699, 'with': {'id': iid}}
+                     for rid, (iid, _) in SWAPS.items()]
+    if rules is not None:
+        current['swaps'] = []
+        for rule in rules:
+            replacement = rule.get('with') if isinstance(rule, dict) else None
+            key = str(replacement.get('id')) if isinstance(replacement, dict) else ''
+            if key in items and str(rule.get('replace')) in items:
+                current['swaps'].append({**rule, 'with': dict(replacement, name=items[key]['name'])})
+    return current
+
+
 def visible_routes(cid, rows, credits, snapshot, *, limit=MAX_ROUTES):
     """Share validation and ordering. Only the desktop library can page past the HUD."""
     stats = None
@@ -361,18 +420,10 @@ def visible_routes(cid, rows, credits, snapshot, *, limit=MAX_ROUTES):
                     (('runes', CORE), ('backup', BACKUP), ('items', EQUIPMENT),
                      ('itemAlternatives', EQUIPMENT))):
                 continue
-            definitions = snapshot.get('resources', {}).get('augments', {})
-            if definitions:
-                def active(r):
-                    entry = definitions.get(str(r.get('id'))) if isinstance(r, dict) else None
-                    return entry is None or (entry['enabled'] and bool(entry.get('internal')))
-                if not all(active(r) for r in row['runes']):
+            if 'resources' in snapshot:
+                row = _current_guide(row, snapshot)
+                if row is None:
                     continue
-                def current(r):
-                    entry = definitions.get(str(r['id']))
-                    return dict(r, name=entry['name'], tier=entry['tier']) if entry else r
-                row = dict(row, runes=[current(r) for r in row['runes']],
-                           backup=[current(r) for r in (row.get('backup') or []) if active(r)])
             catalog = snapshot.get('augments')
             if catalog and not any(isinstance(rune, dict) and str(rune.get('id')) in catalog
                                    for rune in row['runes']):
@@ -422,6 +473,8 @@ def published_source(cid, snapshot):
     # contains reviewed guides only and cannot supply its own win rates.
     templates = [row for row in rows if row.get('kind') == 'stats' or (row.get('source') or {}).get('stressOnly')]
     active = reviewed['heroes'].get(str(cid), [])
+    if 'resources' in snapshot:
+        return templates + active, {}
     active_ids = {row['id'] for row in active}
     historical = [row for row in rows if row not in templates and row['id'] not in active_ids
                   and not any(str(r['id']) in snapshot['augments'] for r in row.get('runes') or [])]
@@ -431,6 +484,8 @@ def published_source(cid, snapshot):
 @lru_cache(maxsize=256)
 def _for_hero(cid, revision, path, plans=()):
     snapshot = _snapshot(revision, path)
+    if 'resources' in snapshot and str(cid) not in snapshot['heroes']:
+        return []
     rows, credits = published_source(cid, snapshot)
     published = visible_routes(cid, rows, credits, snapshot)
     return _with_personal(cid, published, plans, revision, path) if plans else published

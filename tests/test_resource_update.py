@@ -159,6 +159,50 @@ class ResourceReplay(unittest.TestCase):
         self.assertFalse(rev.startswith('embedded'))
         return tuple(snapshot.read(paths[name]) for name in snapshot.FILES)
 
+    def history(self):
+        return snapshot.read(self.cache / 'history.json')['rows']
+
+    def test_history_actual_checks_only_and_legacy_import(self):
+        self.publish()
+        first = self.check()
+        (self.cache / 'history.json').unlink()
+        self.check('updated', force=False)
+        self.assertEqual(self.history(), [dict(at=first['checkedAt'], state='updated',
+                                             patch='16.25', seq=29, reason='')])
+        self.check('current')
+        self.check('current', force=False)
+        self.check('current', force=False)
+        self.assertEqual([r['state'] for r in self.history()], ['current', 'updated'])
+        self.check('deferred-game', busy=lambda: True)
+        self.check('deferred-game', busy=lambda: True)
+        self.assertEqual([r['state'] for r in self.history()], ['deferred-game', 'current', 'updated'])
+
+    def test_history_failure_privacy_and_corruption(self):
+        self.cache.mkdir(parents=True)
+        (self.cache / 'history.json').write_bytes(b'{bad data')
+        private = 'https://example.invalid/private?id=123 C:/Private/file'
+        with patch.object(update, 'fetch_bytes', side_effect=TimeoutError('timed out ' + private)):
+            self.check('kept-previous')
+        row, = self.history()
+        self.assertEqual((row['state'], row['reason']), ('error', '检查超时'))
+        update.atomic(self.cache / 'history.json', {'rows': [dict(row, reason=private, raw=private), None]})
+        self.publish()
+        self.check()
+        self.assertNotIn('private', json.dumps(self.history()).lower())
+        self.assertEqual(self.history()[0]['state'], 'updated')
+
+    def test_history_limit_and_write_failure_do_not_block_checks(self):
+        self.cache.mkdir(parents=True)
+        for n in range(53):
+            event = dict(state='current', checkedAt=f'2026-12-21T12:00:{n:02d}+00:00',
+                         installed=dict(patch='16.25', sourceSeq=n+1))
+            update._write_history(self.cache, event, True)
+        self.assertEqual([row['seq'] for row in self.history()], list(range(53, 3, -1)))
+        self.publish()
+        with patch.object(update, '_write_history', side_effect=PermissionError()):
+            self.check()
+            self.check('current')
+
     def test_new_hero_rune_item_unobserved_ambiguous_and_missing_art(self):
         self.obj['augments']['900002'].pop('internal')
         self.obj['augments']['900003']['enabled'] = False
@@ -179,6 +223,70 @@ class ResourceReplay(unittest.TestCase):
         self.assertFalse(snapshot.asset_path('item', 800001).exists())
         route = client_playbooks._stats_route(9999, {'id': 'test'}, wr)
         self.assertEqual((route['runes'][0]['id'], route['items'][0]['id']), (900001, 800001))
+
+    def test_replacement_with_old_name_and_art_does_not_resurrect_recommendations(self):
+        # A verified replacement, even with the same patch and cutoff, supersedes
+        # the old IDs. An outage or missing half of an item pair must not do so.
+        self.publish()
+        self.check()
+        before = (self.cache/'active.json').read_bytes()
+        gear = self.raw.pop('item_metadata.json')
+        self.obj['items'].clear()
+        self.publish()
+        self.check('kept-previous')
+        self.assertEqual((self.cache/'active.json').read_bytes(), before)
+        self.raw['item_metadata.json'] = gear
+        self.obj['augments'].pop('900001')
+        self.obj['icons']['aug'].clear()
+        self.raw['hero_augments.json']['9999']['900002'] = dict(
+            games=5000, wins=3000, win_rate=.6, low_sample=False)
+        self.publish()
+        self.check()
+        wr, _ = self.current()
+        self.assertNotIn('900001', wr['augments'])
+        self.assertNotIn('900001', wr['ha']['9999'])
+        template = dict(id='t', items=[dict(id=800001, name='old')],
+                        source=dict(patch='16.25', seq=29, buildEvidence=dict(snapshot='16.25/29')))
+        recommended = client_playbooks._stats_route(9999, template, wr)
+        self.assertEqual([x['id'] for x in recommended['runes']], [900002])
+        self.assertEqual(recommended['items'], [])
+        self.assertEqual((self.cache/'previous.json').read_bytes(), before)
+        self.obj['items'] = {'800001': dict(name='new item')}
+        self.obj['augments']['900001'] = dict(
+            name='card900001', tier='gold', enabled=True, internal='ARAM_900001')
+        self.publish()
+        self.check()
+        wr, _ = self.current()
+        recovered = client_playbooks._stats_route(9999, template, wr)
+        self.assertEqual(recovered['runes'][0]['id'], 900001)
+        self.assertEqual(recovered['items'][0]['id'], 800001)
+
+    def test_patch_reset_requires_strictly_newer_patch_and_cutoff(self):
+        self.obj['seq'] = self.latest['seq'] = self.raw['meta.json']['seq'] = 1
+        self.publish()
+        self.check()
+        self.assertEqual(self.current()[0]['meta']['sourceSeq'], 1)
+        self.check('current')
+        current = dict(patch='16.25', sourceSeq=58, snapshotAt=self.latest['snapshot_at'])
+        after = '2026-12-19T00:00:00+08:00'
+        self.assertTrue(snapshot.older_snapshot('16.24', after, 59, current))
+        self.assertTrue(snapshot.older_snapshot('16.25', after, 2, current))
+        self.assertTrue(snapshot.older_snapshot('16.26', current['snapshotAt'], 2, current))
+        self.assertFalse(snapshot.older_snapshot('17.1', after, 1, current))
+
+    def test_housekeeping_only_after_idle_success(self):
+        self.publish()
+        with patch.object(resources, 'prune_snapshots', create=True) as prune:
+            self.check('deferred-game', busy=lambda: True)
+            prune.assert_not_called()
+            self.check()
+            prune.assert_called_once_with(self.cache)
+            prune.side_effect = OSError('locked')
+            self.check('current')
+            self.assertEqual(prune.call_count, 2)
+            (self.feed/'latest-v2.json').write_bytes(b'{}')
+            self.check('kept-previous')
+            self.assertEqual(prune.call_count, 2)
 
     def test_deferred_atomic_activation(self):
         self.publish()

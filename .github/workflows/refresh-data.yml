@@ -11,7 +11,7 @@ on:
         default: true
       release_tag:
         type: string
-        description: Optional Release tag to rehearse a real update using HextechAssistant.exe
+        description: Optional matching Release tag for a client rehearsal (e.g. v0.1.88)
         default: ''
 
 concurrency:
@@ -111,11 +111,19 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,90}$ ]]
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'HextechAssistant.exe' --dir "$RUNNER_TEMP"
+          [[ "$TAG" =~ ^v?[0-9]{1,4}[.][0-9]{1,4}[.][0-9]{1,4}$ ]]
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          exe="HextechAssistant-${TAG#v}.exe"
+          if ! grep -Fxq "$exe" <<< "$assets"; then
+            exe='HextechAssistant.exe'
+            grep -Fxq "$exe" <<< "$assets"
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$exe" --dir "$RUNNER_TEMP"
+          test -s "$RUNNER_TEMP/$exe"
+          echo "CLIENT_EXE=$RUNNER_TEMP/$exe" >> "$GITHUB_ENV"
       - name: Test live upstream, isolated player activation and anonymous public download
         run: |
           set -euo pipefail
           python -m pip install --only-binary=:all: --no-deps Pillow==12.2.0
-          python -B cloud/exercise.py --live --feed feed --exe "$RUNNER_TEMP/HextechAssistant.exe" \
+          python -B cloud/exercise.py --live --feed feed --exe "$CLIENT_EXE" \
             --public-base "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/data/"

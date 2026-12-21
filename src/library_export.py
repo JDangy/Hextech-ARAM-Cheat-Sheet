@@ -144,9 +144,10 @@ def export(desktop=False):
     cards = game['cards'] if game['patch'] == meta['patch'] else {}
     heroes, runes, routes, pairs = [], [], [], []
     catalog = dict(stats['augments'])
-    for key, card in resources.get('augments', {}).items():
-        if card['enabled'] and card.get('internal'):
-            catalog[key] = dict(name=card['name'], rarity=card['tier'])
+    # King Me is consumed by its quest, so it has no final held-rate row.
+    king = resources.get('augments', {}).get('1337')
+    if king and king['enabled'] and king.get('internal') == 'KingMe':
+        catalog['1337'] = dict(name=king['name'], rarity=king['tier'])
     totals = {key: [0, 0] for key in catalog}
     for key, hero in overview.items():
         heroes.append(dict(Id=int(key), Name=hero['name'], Title=titles.get(key, ''),
@@ -191,10 +192,9 @@ def export(desktop=False):
         source, credits = client_playbooks.published_source(cid, stats)
         # The five-slot limit is for the HUD only. JSON, Excel and WPF share all guides.
         current = client_playbooks.visible_routes(cid, source, credits, stats, limit=None)
-        # Retain previously published guides with missing cores as historical
-        # references only. They cannot be copied to a live loadout.
+        # Only older snapshots without a published catalog use the offline archive.
         present = {r['id'] for r in current}
-        for row in source:
+        for row in (() if resources else source):
             if (row['id'] not in present and not row.get('partial') and row.get('kind') != 'stats'
                     and row.get('runes') and not any(str(r['id']) in totals for r in row['runes'])):
                 current.append(dict(row, _displayCredit=credits.get(row['id'], '')))

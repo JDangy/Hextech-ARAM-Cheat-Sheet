@@ -68,14 +68,17 @@ def source_batch(feed, old, download):
     # Allow a new patch to start a fresh statistical window, never permit a rollback.
     same = m == {k: v for k, v in old.items() if k != 'knowledge_base'}
     if not same:
-        require(m['seq'] > old['seq']
-                and snapshot.stamp(m['snapshot_at']) > snapshot.stamp(old['snapshot_at'])
-                and snapshot.patch_parts(m['patch']) >= snapshot.patch_parts(old['patch']),
-                'Stale or conflicting snapshot')
+        now, then = snapshot.stamp(m['snapshot_at']), snapshot.stamp(old['snapshot_at'])
         if m['patch'] == old['patch']:
-            require(snapshot.stamp(m['window']['start']) == snapshot.stamp(old['window']['start'])
-                    and m['matches'] >= old['matches'],
-                    'Non-cumulative snapshot')
+            # A corrected or late component may have the same cutoff. Re-fetch
+            # and check every advertised hash before issuing a different revision.
+            require((m['seq'] > old['seq'] and now >= then
+                     or m['seq'] == old['seq'] and now == then)
+                    and snapshot.stamp(m['window']['start']) == snapshot.stamp(old['window']['start'])
+                    and m['matches'] >= old['matches'], 'Stale or non-cumulative snapshot')
+        else:
+            require(snapshot.patch_parts(m['patch']) > snapshot.patch_parts(old['patch'])
+                    and now > then, 'Stale or conflicting patch')
     files = {}
     for name in TABLES:
         if name not in m['files'] and name not in client.NAMES:
@@ -100,19 +103,28 @@ def verify_equipment(m, tables):
     # A previous-patch equipment component is explicitly ignored by the player.
     meta = tables['meta.json']
     coverage = meta.get('components', {}).get('equipment_holdings') or {}
-    if not set(client.playbook_equipment.TABLES) <= tables.keys():
+    names = set(client.playbook_equipment.TABLES)
+    if not names & tables.keys():
+        require(coverage.get('updated_this_release') is not True,
+                'Declared equipment tables missing')
         return False
+    require(names <= tables.keys(), 'Partial equipment tables')
     if not (coverage.get('updated_this_release') is True and coverage.get('patch') == m['patch']
             and coverage.get('end_exclusive') == m['snapshot_at']
             and set(coverage.get('builds') or ()) == set(meta['builds'])
             and set(client.playbook_equipment.TABLES) <= set(coverage.get('files') or ())):
         return False
-    for cid, rows in tables['hero_item_recommendations.json'].items():
+    metadata = tables['item_metadata.json']
+    groups = tables['hero_item_recommendations.json']
+    require(isinstance(metadata, dict) and metadata and isinstance(groups, dict)
+            and any(groups.values()), 'Empty or invalid equipment snapshot')
+    for cid, rows in groups.items():
         hero = tables['heroes.json'].get(cid)
         require(hero and isinstance(rows, dict), 'Unknown equipment owner')
         for key, row in rows.items():
             client.counted(row)
-            require(catalog.ID.fullmatch(key) and row['low_sample'] is (row['games'] < 3000)
+            require(catalog.ID.fullmatch(key) and key in metadata
+                    and row['low_sample'] is (row['games'] < 3000)
                     and row['wins'] <= hero['wins'] and row['games'] - row['wins'] <= hero['games'] - hero['wins'],
                     'Inconsistent equipment observations')
     return True
@@ -174,11 +186,6 @@ def refresh_feeds(feed, *, download=upstream, game=catalog.fetch, check=False):
     last_review = prior['knowledge_base'].get('resource_review', {})
     resource_inputs = tables if current_items else {**tables, 'item_metadata.json': {}}
     resources, review = catalog.build(m, resource_inputs, previous, last_review, download=game)
-    # Don't publish a degraded copy of the same batch just because a CDN timed out.
-    if (prior['seq'] == m['seq'] and last_review and
-            not last_review['sources'].keys() <= review['sources'].keys()):
-        print('Temporary game resource outage. Keeping the verified catalog.')
-        return {}
     revision, parts = assemble_v2(source, m, files, tables, legacy, routes, resources, review)
     changes = {}
     if revision != prior['knowledge_base']['revision']:

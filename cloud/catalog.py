@@ -93,7 +93,13 @@ def game_sources(patch, download):
     fetched, hashes = {}, {}
     for label, path in SOURCES.items():
         try:
-            raw = download(patch, path)
+            try:
+                raw = download(patch, path)
+            except (OSError, http.client.HTTPException):
+                # One retry for a transient connection error on a required table.
+                # Corrupt payloads still fail validation without a second fetch.
+                time.sleep(1)
+                raw = download(patch, path)
             data = load_source(raw)
             if label == 'zh':
                 data = data.get('entries', data)
@@ -155,9 +161,20 @@ def build(manifest, tables, previous, prior_review, *, download=fetch):
     observed = tables['augments.json']
     raw = sources.get('kiwi', {})
     old = previous.get('augments', {})
-    # Treat a truncated download as missing evidence. Unobserved != disabled.
-    complete = (len(raw.keys() & observed.keys()) >= len(observed) * .95
-                and len(raw) >= len(observed) * .95 and 'zh' in sources)
+    # Statistics determine eligibility, game tables confirm identity. A valid
+    # but truncated CDN response must not retire most of a working catalog.
+    strings = sources.get('zh', {})
+    items = tables.get('item_metadata.json', {})
+    heroes = tables['heroes.json']
+    localized = sum(bool(text(strings.get(str((raw.get(key) or {}).get('NameTra')).lower())))
+                    for key in observed)
+    if (not observed or localized < len(observed) * .95
+            or sum(bool(sources.get('heroes', {}).get(k)) for k in heroes) < len(heroes) * .95
+            or sum(bool(sources.get('items', {}).get(k)) for k in items) < len(items) * .95):
+        raise ValueError('Incomplete game resource tables. Keeping the verified catalog.')
+    played = {key for group in tables['hero_augments.json'].values() for key in group}
+    equipped = {key for group in tables.get('hero_item_recommendations.json', {}).values()
+                for key in group}
     same_patch = previous.get('patch') == patch
     assets, icons = {}, {group: {} for group in ('aug', 'item', 'champ')}
     result = dict(schema=1, patch=patch, seq=manifest['seq'], augments={}, heroes={}, items={}, icons=icons)
@@ -177,13 +194,22 @@ def build(manifest, tables, previous, prior_review, *, download=fetch):
         if not ID.fullmatch(key):
             raise ValueError('Invalid augment identifier')
         entry = raw.get(key) or {}
-        card = _augment(entry, observed.get(key), old.get(key), sources.get('zh', {}),
-                        complete and key not in raw)
+        card = _augment(entry, observed.get(key), old.get(key), strings, key not in raw)
         if not card:
             continue
         if key in raw and raw[key] is None:
             card.pop('internal', None)
             card['reason'] = 'duplicate-definition'
+        # Retain a minimal disabled entry so older clients also evict their
+        # built-in copy. An old symbol must not collide with a reissued ID.
+        # King Me is replaced at completion and is visible for OCR only.
+        recognition_only = (key == '1337' and card.get('internal') == 'KingMe'
+                            and key not in observed and entry)
+        if not card['enabled'] or key not in raw or (
+                not recognition_only and (key not in observed or key not in played)):
+            reason = ('missing-definition' if key not in raw else
+                      'disabled' if entry.get('Enabled') is False else 'no-samples')
+            card = dict(name=card['name'], tier=card['tier'], enabled=False, reason=reason)
         result['augments'][key] = card
         path = str(entry.get('AugmentLargeIconPath', '')).lower()
         if card['enabled'] and card.get('internal') and path.endswith('.tex'):
@@ -203,11 +229,12 @@ def build(manifest, tables, previous, prior_review, *, download=fetch):
             hero['roles'] = list(dict.fromkeys(roles))
         image('champ', key, GLOBAL + 'default/v1/champion-icons/' + key + '.png')
 
-    for key, row in tables.get('item_metadata.json', {}).items():
+    for key, row in items.items():
         if not ID.fullmatch(key) or not isinstance(row, dict) or not text(row.get('name')):
             continue
         entry = sources.get('items', {}).get(key) or {}
-        if entry and entry.get('name') != row['name']:
+        if entry.get('name') != row['name'] or (
+                row.get('category') == 'complete_equipment' and key not in equipped):
             continue
         result['items'][key] = {'name': row['name']}
         path = str(entry.get('iconPath', '')).lower()
@@ -240,6 +267,6 @@ def build(manifest, tables, previous, prior_review, *, download=fetch):
                     if encoded_size + len(value) <= MAX_RESOURCE - 1024**2:
                         icons[group][key] = value
                         encoded_size += len(value)
-    review = dict(sources=hashes, complete=complete, missingIcons=sum(
+    review = dict(sources=hashes, complete=True, missingIcons=sum(
         key not in icons[group] for slots in assets.values() for group, key in slots))
     return result, review

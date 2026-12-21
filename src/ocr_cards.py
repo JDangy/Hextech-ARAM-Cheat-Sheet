@@ -49,14 +49,17 @@ def refresh_catalog():
         revision = data_snapshot.revision()
         if revision == _revision:
             return
-        cards = data_snapshot.resources().get('augments', {})
+        cards = data_snapshot.resources().get('augments')
     except FileNotFoundError:
-        revision, cards = 'offline', {}
+        revision, cards = 'offline', None
         if revision == _revision:
             return
-    entries = {entry['id']: entry for entry in _BASE_NAMES}
+    # A resource publication is a replacement. Event choices have their
+    # own pool and are deliberately outside the three-tier statistics feed.
+    entries = {entry['id']: entry for entry in _BASE_NAMES
+               if cards is None or entry.get('rarity') == 'kEventChoice'}
     tiers = {'silver': 'kSilver', 'gold': 'kGold', 'prismatic': 'kPrismatic'}
-    for key, card in cards.items():
+    for key, card in (cards or {}).items():
         ident = int(key)
         if not card['enabled'] or not card.get('internal'):
             entries.pop(ident, None)

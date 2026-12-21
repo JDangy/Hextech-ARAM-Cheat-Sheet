@@ -155,6 +155,7 @@ internal sealed partial class LeagueSkin {
         NavAutoLaunch.Click+=delegate { ShowPage("autolaunch"); };
         AutoLaunchStatus(true, "正在定位 LeagueClient.exe…", false, "正在核验");
         InitialisePages();
+        Button("NavData").Click += delegate { RefreshSyncHistory(); };
         ShowPage("status");
     }
     SkinText Text(string name) { return new SkinText((TextBlock)View.FindName(name)); }
@@ -281,6 +282,74 @@ internal sealed partial class LeagueSkin {
         VisibleIf("DataWarning",!String.IsNullOrWhiteSpace(warning));
         ((StackPanel)View.FindName("DataDetails")).Children.Clear();
         VisibleIf("DataInspector",false);
+        RefreshSyncHistory();
+    }
+    [DataContract] sealed class SyncRecord {
+        [DataMember] public string at, state, patch, reason;
+        [DataMember] public int? seq;
+    }
+    [DataContract] sealed class SyncHistory {
+        [DataMember] public SyncRecord[] rows;
+    }
+    static string SyncResult(SyncRecord row) {
+        switch (row.state) {
+            case "current": return "无数据更新";
+            case "updated": return "已更新";
+            case "pending-idle": return "已下载，空闲时启用";
+            case "deferred-game": return "对局中，延后检查";
+            case "error":
+            case "kept-previous":
+                switch (row.reason) {
+                    case "检查超时": return "检查失败 · 连接超时";
+                    case "网络连接失败": return "检查失败 · 网络异常";
+                    case "数据校验失败": return "更新失败 · 数据校验异常";
+                    case "数据格式不兼容": return "更新失败 · 数据格式不兼容";
+                    case "更新源版本较旧": return "更新失败 · 更新源版本较旧";
+                    default: return "检查失败";
+                }
+            default: return "结果待确认";
+        }
+    }
+    void RefreshSyncHistory() {
+        string folder=Path.Combine(Program.Profile,"data-updates-v2");
+        var rows=(StackPanel)View.FindName("HistoryRows");
+        rows.Children.Clear();
+        SyncRecord[] records=null;
+        try {
+            var file=new FileInfo(Path.Combine(folder,"history.json"));
+            if(file.Exists && file.Length<=262144) records=Program.ReadJson<SyncHistory>(file.FullName).rows;
+        } catch(Exception) { /* Older installations have only the last status. */ }
+        if(records==null || records.Length==0) {
+            try {
+                var last=Program.ReadJson<DataUpdateStatus>(Path.Combine(folder,"status.json"));
+                records=new[]{new SyncRecord { at=last.checkedAt,state=last.state,
+                    patch=last.installed==null?null:last.installed.patch,
+                    seq=last.sourceSeq ?? (last.installed==null?null:last.installed.sourceSeq) }};
+            } catch(Exception) { records=new SyncRecord[0]; }
+        }
+        var style=(Style)rows.FindResource("SettingsCopy");
+        var culture=System.Globalization.CultureInfo.InvariantCulture;
+        foreach(var row in records.Take(100)) {
+            DateTimeOffset stamp;
+            if(row==null || !DateTimeOffset.TryParse(row.at,culture,System.Globalization.DateTimeStyles.None,out stamp))continue;
+            var line=new Grid { MinHeight=29 };
+            foreach(int width in new[]{192,210,92})line.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(width) });
+            line.ColumnDefinitions.Add(new ColumnDefinition());
+            string patch=System.Text.RegularExpressions.Regex.IsMatch(row.patch??"",@"^[0-9]{1,4}\.[0-9]{1,4}$")?row.patch:"—";
+            string[] values={stamp.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss",culture),
+                SyncResult(row),patch,row.seq>0?"第 "+row.seq+" 期":"—"};
+            string color=row.state=="updated"?"#0AC8B9":row.state=="current"?"#F0E6D2":
+                row.state=="error"||row.state=="kept-previous"?"#E4AE9B":"#C8AA6E";
+            for(int i=0;i<values.Length;i++) {
+                var cell=new TextBlock { Style=style,Text=values[i],Foreground=Brush(i==1?color:"#D3C7AD"),
+                    VerticalAlignment=VerticalAlignment.Center };
+                Grid.SetColumn(cell,i);
+                line.Children.Add(cell);
+            }
+            rows.Children.Add(line);
+        }
+        if(rows.Children.Count==0)rows.Children.Add(new TextBlock {Style=style,Text="暂无同步记录，空闲时会自动检查。"});
+        ((ScrollViewer)View.FindName("HistoryScroll")).ScrollToTop();
     }
     internal void DataDetail(string title,string value) {
         if(String.IsNullOrWhiteSpace(value))return;

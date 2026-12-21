@@ -4,6 +4,9 @@ import hashlib
 import io
 import json
 import re
+import stat
+import threading
+from datetime import datetime
 from pathlib import Path
 
 from data_integrity import load_source
@@ -133,3 +136,157 @@ def verify_cached(data, folder):
     for key, row in data['heroes'].items():
         require(resources['heroes'][key]['name'] == row['name'], 'champion identity mismatch')
     return resources
+
+
+# Called at idle under the updater's process-wide update.lock. Refuse partial
+# publications and any directory that also contains unrelated user files.
+_PRUNE_LOCK = threading.Lock()
+_TABLES = ('winrate.json', 'hero-overview.json')
+_SOURCE = ('source-manifest.json', 'source-meta.json')
+
+
+def _ordinary(path, directory=False):
+    info = path.lstat()
+    require(not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and (stat.S_ISDIR(info.st_mode) if directory else
+                 stat.S_ISREG(info.st_mode) and info.st_nlink == 1), 'unsafe cache path')
+    return info
+
+
+def _snapshot_json(path, limit=65536, record=None):
+    require(0 < _ordinary(path).st_size <= limit, 'snapshot file size')
+    raw = path.read_bytes()
+    if record is not None:
+        require(len(raw) == record['size'] and hashlib.sha256(raw).hexdigest() == record['sha256'],
+                'snapshot file mismatch')
+    doc = load_source(raw)
+    require(isinstance(doc, dict), 'snapshot document')
+    return doc
+
+
+def _snapshot_time(doc):
+    stamp = datetime.fromisoformat(doc['snapshotAt'].replace('Z', '+00:00'))
+    require(stamp.utcoffset() is not None, 'snapshot time')
+    return stamp
+
+
+def _snapshot_descriptor(folder):
+    _ordinary(folder, True)
+    doc = _snapshot_json(folder / 'descriptor.json')
+    require(SHA256.fullmatch(folder.name) and doc['revision'] == folder.name
+            and type(doc['format']) is int and doc['format'] in (1, 2)
+            and type(doc['sourceSeq']) is int and doc['sourceSeq'] >= 0
+            and re.fullmatch(r'[0-9]+\.[0-9]+', doc['patch'])
+            and set(doc['files']) == set(_TABLES), 'snapshot descriptor')
+    _snapshot_time(doc)
+    for name in _TABLES:
+        record = doc['files'][name]
+        require(type(record['size']) is int and record['size'] > 0
+                and SHA256.fullmatch(record['sha256'])
+                and _ordinary(folder / name).st_size == record['size'], 'snapshot table')
+    return doc
+
+
+def _protected(cache):
+    _ordinary(cache, True)
+    _ordinary(cache / 'versions', True)
+    pointers = {}
+    for name in ('active', 'previous', 'pending'):
+        path = cache / (name + '.json')
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if name == 'active':
+                raise
+            continue
+        doc = _snapshot_json(path)
+        require(SHA256.fullmatch(doc['revision'])
+                and doc == _snapshot_descriptor(cache / 'versions' / doc['revision']),
+                'cache pointer mismatch')
+        pointers[name] = doc
+    return pointers
+
+
+def _expired_files(folder, active):
+    doc = _snapshot_descriptor(folder)
+    patch = tuple(map(int, doc['patch'].split('.')))
+    current = tuple(map(int, active['patch'].split('.')))
+    require((patch < current or (patch == current and doc['sourceSeq'] <= active['sourceSeq']))
+            and _snapshot_time(doc) <= _snapshot_time(active), 'newer publication')
+    files = [folder / name for name in _TABLES + _SOURCE]
+    files.append(folder / 'descriptor.json')
+    for path in files[2:4]:
+        source = _snapshot_json(path, MAX_BYTES)
+        require(source['patch'] == doc['patch'] and source['snapshot_at'] == doc['snapshotAt'],
+                'source metadata')
+    for path in files[:2]:
+        table = _snapshot_json(path, 64 * 1024 * 1024, doc['files'][path.name])
+        require(all(doc[k] == table['meta'][k] for k in ('sourceSeq', 'patch', 'snapshotAt')),
+                'table metadata')
+        if path.name == 'winrate.json':
+            resources = table.get('resources')
+            if doc['format'] == 2:
+                _metadata(resources, doc['patch'], doc['sourceSeq'])
+                require(digest(resources) == table['meta']['resourcesSha256'], 'resources')
+    # The only permissible subdirectories are those implied by the validated
+    # icon index. Enumerate one level at a time, never following links.
+    dirs = [folder]
+    if doc['format'] == 2:
+        for kind, rows in resources['icons'].items():
+            if not rows:
+                continue
+            assets = folder / 'assets'
+            if assets not in dirs:
+                _ordinary(assets, True)
+                dirs.append(assets)
+            group = assets / kind
+            _ordinary(group, True)
+            dirs.append(group)
+            for key, checksum in rows.items():
+                path = group / (key + '.png')
+                require(_ordinary(path).st_size <= MAX_ICON
+                        and hashlib.sha256(path.read_bytes()).hexdigest() == checksum, 'icon')
+                files.append(path)
+    expected = {p: set() for p in dirs}
+    for path in files + dirs[1:]:
+        expected[path.parent].add(path.name)
+    for path in dirs:
+        require({p.name for p in path.iterdir()} == expected[path], 'unexpected snapshot contents')
+    return files, dirs
+
+
+def prune_snapshots(cache):
+    """Best-effort retirement of obsolete complete snapshots under update.lock."""
+    if not _PRUNE_LOCK.acquire(blocking=False):
+        return 0
+    removed = 0
+    try:
+        cache = Path(cache).absolute()
+        for parent in cache.parents:
+            _ordinary(parent, True)
+        pointers = _protected(cache)
+        keep = {p['revision'] for p in pointers.values()}
+        for folder in list((cache / 'versions').iterdir()):
+            if not SHA256.fullmatch(folder.name) or folder.name in keep:
+                continue
+            try:
+                files, dirs = _expired_files(folder, pointers['active'])
+                if pointers != _protected(cache):
+                    break
+                # Never recursively remove the tree. New or unexpected files
+                # prevent rmdir and are not part of the deletion list.
+                for path in dirs:
+                    _ordinary(path, True)
+                for path in files:
+                    _ordinary(path)
+                    path.unlink()
+                for path in reversed(dirs):
+                    path.rmdir()
+                removed += 1
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                continue
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        pass
+    finally:
+        _PRUNE_LOCK.release()
+    return removed

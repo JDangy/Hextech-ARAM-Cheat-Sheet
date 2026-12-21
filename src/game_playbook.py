@@ -808,7 +808,7 @@ def render(hero_id, route_index=0, expanded=False, *, width, scale=1.0, layout='
     summary_height = len(summary)*_TACTIC_LINE
     play_h = 34 + summary_height
     all_lines = [_wrapped(step, logical[2] - 38, 11, scale) for step in paragraphs if step]
-    if ledger and route['id']=='draven-home-office' and SWAPS.keys() <= progress.held:
+    if ledger and route['id']=='draven-home-office' and route.get('swaps') is None and SWAPS.keys() <= progress.held:
         item_h += 53
     if top:
         # The pick plates cover the full native hint envelope, including the
@@ -850,7 +850,7 @@ def render(hero_id, route_index=0, expanded=False, *, width, scale=1.0, layout='
         rune = _rune_plate(logical[0], scale, runes, rune_h, backup=not route['runes'] and bool(route.get('backup')))
     equip = _item_plate(logical[1], scale, gear, item_h, route, inventory=progress.inventory if ledger else None)
     gear_spots={}
-    if ledger and route['id']=='draven-home-office' and SWAPS.keys() <= progress.held:
+    if ledger and route['id']=='draven-home-office' and route.get('swaps') is None and SWAPS.keys() <= progress.held:
         twin = 3018 if progress.branch==1134 else 1134
         equip.centered(equip.w/2,equip.h-18,'第五件可改为'+SWAPS[twin][1]+'  ›',12,ui.CYAN,True)
         gear_spots['swap']=(6,equip.h-24,equip.w-6,equip.h-2)

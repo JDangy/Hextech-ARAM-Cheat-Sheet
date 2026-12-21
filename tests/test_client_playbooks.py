@@ -46,6 +46,47 @@ def ids(items):
 
 
 class Library(unittest.TestCase):
+    def test_v2_retires_missing_cores_optional_slots_and_installed_gear(self):
+        snapshot = stats()
+        snapshot['resources'] = dict(
+            augments={str(i): dict(name=f'当前{i}', tier='gold', internal=f'A{i}', enabled=True)
+                      for i in (11, 12)},
+            items={'82': dict(name='新版装备')})
+        rows = [guide('missing', runes=[slot(11), slot(13)]),
+                guide('no-data', runes=[slot(11), slot(12)]),
+                guide('live', backup=[slot(12), slot(13)], itemAlternatives=[slot(82)],
+                      how='先买测试81，团战打前排，最后拿测试12。', steps=['买测试81。', '留好大招。']),
+                template()]
+        saved = deepcopy(rows)
+        active, statistical = client.visible_routes(9, rows, {}, snapshot)
+        self.assertEqual(active['id'], 'live')
+        self.assertEqual(active['runes'][0]['name'], '当前11')
+        self.assertEqual(active['backup'], [])
+        self.assertEqual(active['how'], '团战打前排。')
+        self.assertEqual(active['steps'], ['留好大招。'])
+        self.assertEqual(active['items'], [])
+        self.assertEqual(active['itemAlternatives'], [dict(id=82, name='新版装备')])
+        self.assertEqual(statistical['items'], [])
+        self.assertEqual(statistical['itemAlternatives'], [])
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / '81.png').touch()
+            self.assertEqual(client.available_items(snapshot, rows, Path(tmp)), {82: '新版装备'})
+            snapshot['resources']['items'].clear()
+            self.assertEqual(client.available_items(snapshot, rows, Path(tmp)), {})
+        self.assertEqual(rows, saved)
+
+    def test_v2_home_office_does_not_swap_in_a_retired_item(self):
+        snapshot = stats({str(i): [10, .6, 0] for i in (1134, 3018)})
+        snapshot['resources'] = dict(
+            augments={key: dict(name=aug['name'], tier='gold', internal='A'+key, enabled=True)
+                      for key, aug in snapshot['augments'].items()},
+            items={'6699': dict(name='原装备'), '2512': dict(name='新装备')})
+        row = guide('draven-home-office', heroId=119, core=3018, backup=[slot(1134)],
+                    items=[slot(6699)])
+        result, = client.visible_routes(119, [row], {}, snapshot)
+        self.assertEqual(result['swaps'], [{'whenHeld': 3018, 'replace': 6699,
+                                            'with': dict(id=2512, name='新装备')}])
+
     def test_draven_home_office_first_even_when_feed_is_reordered(self):
         rows = [guide(key, heroId=119) for key in ('other', 'second', 'draven-home-office')]
         library = {'heroes': {'119': {'routes': rows}}}
