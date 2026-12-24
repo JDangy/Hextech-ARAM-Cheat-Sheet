@@ -541,14 +541,34 @@ def validate_rune_snapshot(doc: Any) -> dict[str, Any]:
     return doc
 
 
+_INITIAL_PROBE = PROBE
+
+
+def _active_probe_dir() -> Path:
+    if PROBE != _INITIAL_PROBE:
+        return PROBE
+    env_probe = os.environ.get('LOL_PROBE')
+    return Path(env_probe) if env_probe else PROBE
+
+
+def _manifest_sig(directory: Path) -> tuple[int, int, int]:
+    try:
+        st = (directory / 'manifest.json').stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return (0, 0, 0)
+
+
 def rune_snapshot_search_paths() -> list[Path]:
     """Candidate paths for offline ranked rune snapshot, ordered by priority."""
     paths: list[Path] = []
     override = os.environ.get('LOL_RANKED_RUNES')
     if override:
         paths.append(Path(override))
+    probe = _active_probe_dir()
     dirs = [
-        PROBE / 'ranked-runes',
+        probe / 'ranked-data',
+        probe / 'ranked-runes',
         HERE.parent / 'data',
         HERE.parent / 'mvp-src' / 'data',
         ROOT / 'mvp' / 'data',
@@ -571,6 +591,8 @@ def perk_asset_search_dirs() -> list[Path]:
     override = os.environ.get('LOL_PERK_ASSET_ROOT')
     if override:
         dirs.append(Path(override))
+    probe = _active_probe_dir()
+    dirs.append(probe / 'ranked-assets' / 'perks')
     asset_root = os.environ.get('LOL_ASSET_ROOT')
     if asset_root:
         dirs.append(Path(asset_root) / 'perks')
@@ -583,13 +605,13 @@ def perk_asset_search_dirs() -> list[Path]:
         ROOT / 'dist' / 'assets' / 'perks',
     ]
     seen: set[Path] = set()
+    ordered: list[Path] = []
     for d in (*dirs, *candidates):
         if d in seen:
             continue
         seen.add(d)
-        if d not in dirs:
-            dirs.append(d)
-    return dirs
+        ordered.append(d)
+    return ordered
 
 
 def perk_icon_path(perk_id: int, *, asset_dir: str | Path | None = None) -> Path | None:
@@ -607,9 +629,19 @@ def perk_icon_path(perk_id: int, *, asset_dir: str | Path | None = None) -> Path
 
 
 @lru_cache(maxsize=4)
-def _load_rune_file(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
+def _load_rune_file(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    ino: int = 0,
+    manifest_sig: tuple[int, int, int] = (0, 0, 0),
+) -> dict[str, Any]:
     doc = json.loads(Path(path_str).read_text(encoding='utf-8'))
     return validate_rune_snapshot(doc)
+
+
+def clear_rune_snapshot_cache() -> None:
+    _load_rune_file.cache_clear()
 
 
 def load_rune_snapshot(path: str | Path | None = None) -> dict[str, Any]:
@@ -621,7 +653,13 @@ def load_rune_snapshot(path: str | Path | None = None) -> dict[str, Any]:
         except OSError:
             continue
         try:
-            return _load_rune_file(str(candidate), stat.st_mtime_ns, stat.st_size)
+            return _load_rune_file(
+                str(candidate),
+                stat.st_mtime_ns,
+                stat.st_size,
+                stat.st_ino,
+                _manifest_sig(candidate.parent),
+            )
         except (OSError, ValueError, TypeError):
             continue
     return {

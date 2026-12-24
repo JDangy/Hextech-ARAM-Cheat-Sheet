@@ -68,7 +68,7 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         expected_ranked_controls = {
             'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
             'RankedCounterSourceDesc', 'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard',
-            'RankedLedger', 'ResetRanked',
+            'RankedLedger', 'RankedAutoUpdate', 'ResetRanked',
         }
         self.assertTrue(expected_ranked_controls <= ranked_settings_names,
                         f'Missing in RankedSettingsView: {expected_ranked_controls - ranked_settings_names}')
@@ -94,6 +94,7 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
             'RankedCounterPatch', 'RankedCounterDetail',
             'RankedRunesPatch', 'RankedRunesDetail',
             'RankedInsightsPatch', 'RankedInsightsDetail',
+            'RankedSyncStatus', 'RankedSyncNow',
             'RankedLedgerCount', 'RankedLedgerPath', 'RankedLedgerFeedback', 'RankedClearLedger',
             'PreviewRankedBp', 'PreviewRankedLoading', 'PreviewRankedIngame', 'PreviewRankedStop',
             'RankedPreviewStatus',
@@ -132,12 +133,15 @@ $checks = @{
     'RankedBpComp' = 'System.Windows.Controls.CheckBox'
     'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
+    'RankedAutoUpdate' = 'System.Windows.Controls.CheckBox'
     'RankedRuntimeDetail' = 'System.Windows.Controls.TextBlock'
     'RankedLiveStage' = 'System.Windows.Controls.TextBlock'
     'RankedLiveLcu' = 'System.Windows.Controls.TextBlock'
     'RankedLiveSnapshot' = 'System.Windows.Controls.TextBlock'
     'RankedLivePreview' = 'System.Windows.Controls.TextBlock'
     'RankedRefreshStatus' = 'System.Windows.Controls.Button'
+    'RankedSyncStatus' = 'System.Windows.Controls.TextBlock'
+    'RankedSyncNow' = 'System.Windows.Controls.Button'
     'RankedClearLedger' = 'System.Windows.Controls.Button'
     'RankedSnapshotStaleWarning' = 'System.Windows.Controls.TextBlock'
     'PreviewRankedBp' = 'System.Windows.Controls.Button'
@@ -176,21 +180,21 @@ Write-Output 'XAML_LOAD_OK'
         self.assertNotIn('ranked', reset_draft_line.lower())
         for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
             self.assertIn(aram_field, reset_draft_line)
-        # ResetRanked must reset all 7 ranked fields and never touch ARAM fields
+        # ResetRanked must reset all 8 ranked fields and never touch ARAM fields
         for ranked_field in (
             'rankedStats', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
-            'rankedMatchupCard', 'rankedLedger', 'rankedCounterSource',
+            'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedCounterSource',
         ):
             self.assertIn(ranked_field, reset_ranked_line)
         for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
             self.assertNotIn(aram_field, reset_ranked_line)
 
-        # Verify all 7 JSON keys remain 100% intact in RuneDesktop.cs
+        # Verify all 8 JSON keys remain 100% intact in RuneDesktop.cs
         desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
         for key in (
             'ranked_stats_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
             'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
-            'ranked_counter_source',
+            'ranked_auto_update_enabled', 'ranked_counter_source',
         ):
             self.assertIn(f'"{key}"', desktop_src)
 
@@ -528,6 +532,7 @@ class RankedPreviewProtocolAndControllerTests(unittest.TestCase):
             and isinstance(n.func.value, ast.Name)
         }
         self.assertIn(('ranked_preview', 'close'), finally_calls)
+        self.assertIn(('ranked_updater', 'stop'), finally_calls)
 
 
 class DesktopBackendRankedStatusAndLedgerClearTests(unittest.TestCase):

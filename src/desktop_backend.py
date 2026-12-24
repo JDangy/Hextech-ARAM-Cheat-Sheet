@@ -92,12 +92,38 @@ def _find_bundled_dir(relative_mvp_path):
     return None
 
 
-def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None):
-    """Collect offline Ranked snapshot metrics, staleness status, and local 14m SQLite ledger status."""
+def _find_ranked_snapshot_file(filename, probe_dir=None):
+    import ranked_data_updater as rdu
+    hot = rdu.ranked_data_dir(probe_dir) / filename
+    if hot.is_file():
+        return hot, True
+    bundled = _find_bundled_file(Path('data') / filename)
+    return bundled, False
+
+
+def _count_perk_icons(probe_dir=None):
+    import ranked_data_updater as rdu
+    names = set()
+    hot_dir = rdu.ranked_assets_dir(probe_dir) / 'perks'
+    if hot_dir.is_dir():
+        for p in hot_dir.iterdir():
+            if p.is_file() and p.suffix.lower() == '.png':
+                names.add(p.name.lower())
+    bundled_dir = _find_bundled_dir(Path('assets') / 'perks')
+    if bundled_dir is not None:
+        for p in bundled_dir.iterdir():
+            if p.is_file() and p.suffix.lower() == '.png':
+                names.add(p.name.lower())
+    return len(names)
+
+
+def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None, probe_dir=None):
+    """Collect offline Ranked snapshot metrics, staleness status, sync status, and local 14m SQLite ledger status."""
+    import ranked_data_updater as rdu
     from ranked_ledger import RankedLedgerStore, default_ledger_db_path
 
     counter = {'exists': False, 'patch': '', 'generatedAt': '', 'champions': 0, 'consensus': 0}
-    counter_path = _find_bundled_file(Path('data') / 'ranked-counters-dual.json')
+    counter_path, hot_c = _find_ranked_snapshot_file('ranked-counters-dual.json', probe_dir=probe_dir)
     if counter_path is not None:
         try:
             raw = json.loads(counter_path.read_text(encoding='utf-8'))
@@ -123,9 +149,8 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None):
             pass
 
     runes = {'exists': False, 'patch': '', 'generatedAt': '', 'champions': 0, 'pages': 0, 'icons': 0}
-    runes_path = _find_bundled_file(Path('data') / 'ranked-runes-dual.json')
-    perks_dir = _find_bundled_dir(Path('assets') / 'perks')
-    icon_count = sum(1 for p in perks_dir.iterdir() if p.is_file() and p.suffix.lower() == '.png') if perks_dir else 0
+    runes_path, hot_r = _find_ranked_snapshot_file('ranked-runes-dual.json', probe_dir=probe_dir)
+    icon_count = _count_perk_icons(probe_dir=probe_dir)
     if runes_path is not None:
         try:
             raw = json.loads(runes_path.read_text(encoding='utf-8'))
@@ -151,7 +176,7 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None):
         runes['icons'] = icon_count
 
     insights = {'exists': False, 'patch': '', 'generatedAt': '', 'champions': 0, 'soloKills': 0, 'itemPrices': 0}
-    insights_path = _find_bundled_file(Path('data') / 'ranked-insights-dual.json')
+    insights_path, hot_i = _find_ranked_snapshot_file('ranked-insights-dual.json', probe_dir=probe_dir)
     if insights_path is not None:
         try:
             raw = json.loads(insights_path.read_text(encoding='utf-8'))
@@ -174,6 +199,9 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None):
             }
         except (OSError, ValueError):
             pass
+
+    using_hot = bool(hot_c and hot_r and hot_i)
+    sync_info = rdu.read_sync_status(probe_dir)
 
     # Evaluate offline snapshot staleness against installed game build and 21-day freshness threshold.
     installed_build = None
@@ -243,7 +271,30 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None):
         'stale': stale,
         'staleReason': stale_reason,
         'staleMessage': stale_message,
+        'usingHotData': using_hot,
+        'sync': sync_info,
     }
+
+
+def trigger_ranked_data_sync(*, force=True, probe_dir=None):
+    """Run one direct local ranked data sync (used by desktop backend when overlay scheduler is paused)."""
+    import data_update
+    import ranked_data_updater as rdu
+
+    res = rdu.sync_ranked_data(
+        probe_dir=probe_dir,
+        force=force,
+        pause_check=lambda: 'in_match' if data_update.game_busy() else None,
+    )
+    return dict(res, ready=res.get('state') in ('updated', 'up_to_date', 'paused', 'skipped_degraded'))
+
+
+def pause_ranked_data_sync(*, probe_dir=None):
+    """Signal any running ranked data sync to pause cleanly and preserve resumable checkpoints."""
+    import ranked_data_updater as rdu
+
+    rdu.write_sync_command('pause', probe_dir=probe_dir)
+    return {'ready': True, 'state': 'paused', 'message': '已请求暂停排位数据更新'}
 
 
 def clear_ranked_ledger(db_path=None):
@@ -269,6 +320,8 @@ def main():
     parser.add_argument('--owner', type=int)
     parser.add_argument('--ranked-status', action='store_true')
     parser.add_argument('--clear-ranked-ledger', action='store_true')
+    parser.add_argument('--sync-ranked-data', action='store_true')
+    parser.add_argument('--pause-ranked-sync', action='store_true')
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -276,6 +329,10 @@ def main():
             result = ranked_data_status()
         elif args.clear_ranked_ledger:
             result = clear_ranked_ledger()
+        elif args.sync_ranked_data:
+            result = trigger_ranked_data_sync(force=True)
+        elif args.pause_ranked_sync:
+            result = pause_ranked_data_sync()
         elif args.install:
             result = install_environment(args.owner)
         else:

@@ -660,13 +660,33 @@ def validate_insights_snapshot(doc: Any) -> dict[str, Any]:
     return doc
 
 
+_INITIAL_PROBE = PROBE
+
+
+def _active_probe_dir() -> Path:
+    if PROBE != _INITIAL_PROBE:
+        return PROBE
+    env_probe = os.environ.get('LOL_PROBE')
+    return Path(env_probe) if env_probe else PROBE
+
+
+def _manifest_sig(directory: Path) -> tuple[int, int, int]:
+    try:
+        st = (directory / 'manifest.json').stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return (0, 0, 0)
+
+
 def insights_snapshot_search_paths() -> list[Path]:
     paths: list[Path] = []
     override = os.environ.get('LOL_RANKED_INSIGHTS')
     if override:
         paths.append(Path(override))
+    probe = _active_probe_dir()
     dirs = [
-        PROBE / 'ranked-insights',
+        probe / 'ranked-data',
+        probe / 'ranked-insights',
         HERE.parent / 'data',
         HERE.parent / 'mvp-src' / 'data',
         ROOT / 'mvp' / 'data',
@@ -684,9 +704,19 @@ def insights_snapshot_search_paths() -> list[Path]:
 
 
 @lru_cache(maxsize=4)
-def _load_insights_file(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
+def _load_insights_file(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    ino: int = 0,
+    manifest_sig: tuple[int, int, int] = (0, 0, 0),
+) -> dict[str, Any]:
     doc = json.loads(Path(path_str).read_text(encoding='utf-8'))
     return validate_insights_snapshot(doc)
+
+
+def clear_insights_snapshot_cache() -> None:
+    _load_insights_file.cache_clear()
 
 
 def load_insights_snapshot(path: str | Path | None = None) -> dict[str, Any]:
@@ -697,7 +727,13 @@ def load_insights_snapshot(path: str | Path | None = None) -> dict[str, Any]:
         except OSError:
             continue
         try:
-            return _load_insights_file(str(candidate), stat.st_mtime_ns, stat.st_size)
+            return _load_insights_file(
+                str(candidate),
+                stat.st_mtime_ns,
+                stat.st_size,
+                stat.st_ino,
+                _manifest_sig(candidate.parent),
+            )
         except (OSError, ValueError, TypeError):
             continue
     return {
@@ -1010,6 +1046,133 @@ def lookup_matchup_delta(
     if enemy_advantage is not None:
         return round(-enemy_advantage, 4)
     return None
+
+
+def lookup_matchup_winrate(
+    my_champion_id: int,
+    enemy_champion_id: int,
+    lane: str | None = None,
+    *,
+    counter_snapshot: dict[str, Any] | None = None,
+) -> float | None:
+    """Return dual-source matchup winrate from MY perspective in (0, 1), or None if absent."""
+    snap = counter_snapshot if counter_snapshot is not None else load_counter_snapshot('dual')
+    champs = (snap or {}).get('champions') or {}
+    norm_lane = normalize_lane(lane) if lane else None
+
+    def _find_wr(target_id: int, cand_id: int) -> float | None:
+        entry = champs.get(str(target_id))
+        if not isinstance(entry, dict):
+            return None
+        lanes = entry.get('lanes') or {}
+        order = [norm_lane] if (norm_lane and norm_lane in lanes) else []
+        order.extend(ln for ln in lanes if ln not in order)
+        for ln in order:
+            for row in (lanes.get(ln) or {}).get('counters') or ():
+                if isinstance(row, dict) and _positive_int(row.get('championId')) == cand_id:
+                    wr = normalize_rate(row.get('counterWinRate'), scale_hint='auto')
+                    if wr is not None and 0.0 < wr < 1.0:
+                        return round(float(wr), 4)
+        return None
+
+    # If I appear in enemy's counter list, counterWinRate is MY winrate vs enemy.
+    my_wr = _find_wr(enemy_champion_id, my_champion_id)
+    if my_wr is not None:
+        return my_wr
+    # If enemy appears in my counter list, counterWinRate is ENEMY's winrate vs me -> complement.
+    enemy_wr = _find_wr(my_champion_id, enemy_champion_id)
+    if enemy_wr is not None:
+        return round(1.0 - enemy_wr, 4)
+    return None
+
+
+BOT_2V2_POS_THRESHOLD = 0.525
+BOT_2V2_NEG_THRESHOLD = 0.475
+
+
+def _extract_lane_matchup_wr(matchup: dict[str, Any] | None) -> float | None:
+    """Extract lane matchup winrate W in (0, 1): prefer accurate matchupWinRate, fallback 0.5 + delta."""
+    if not isinstance(matchup, dict):
+        return None
+    for key in ('matchupWinRate', 'winRate'):
+        raw = matchup.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+            v = float(raw)
+            if 0.0 < v < 1.0:
+                return v
+    raw_delta = matchup.get('matchupDelta')
+    if isinstance(raw_delta, (int, float)) and not isinstance(raw_delta, bool) and math.isfinite(float(raw_delta)):
+        return max(0.05, min(0.95, 0.5 + float(raw_delta)))
+    return None
+
+
+def estimate_bot_2v2_outlook(
+    adc_matchup: dict[str, Any] | None,
+    sup_matchup: dict[str, Any] | None,
+    ally_syn: dict[str, Any] | None,
+    enemy_syn: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Estimate bot-lane 2v2 comprehensive outlook via consistent additive fusion.
+
+    Formula:
+      - W_1 = ADC lane matchup winrate (preferring accurate matchupWinRate, fallback 0.5 + delta_adc)
+      - W_2 = Support lane matchup winrate (preferring accurate matchupWinRate, fallback 0.5 + delta_sup)
+      - lane_avg = (W_1 + W_2) / 2 when both present, else whichever lane is available
+      - syn_shift = (ally_syn['synergyDelta'] if present else 0.0)
+                    - (enemy_syn['synergyDelta'] if present else 0.0)
+      - est_wr = clamp(lane_avg + syn_shift, 0.25, 0.75)
+
+    Strictly an additive heuristic estimate (clearly marked `estimated=True` and `note='不含跨位克制'`);
+    never subtracts global duo winrates against local lane matchups.
+    """
+    w1 = _extract_lane_matchup_wr(adc_matchup)
+    w2 = _extract_lane_matchup_wr(sup_matchup)
+    if w1 is None and w2 is None:
+        return None
+    if w1 is not None and w2 is not None:
+        lane_avg = (w1 + w2) / 2.0
+    else:
+        lane_avg = w1 if w1 is not None else w2
+    assert lane_avg is not None
+
+    ally_delta = 0.0
+    has_ally_syn = False
+    if isinstance(ally_syn, dict):
+        raw_ad = ally_syn.get('synergyDelta')
+        if isinstance(raw_ad, (int, float)) and not isinstance(raw_ad, bool) and math.isfinite(float(raw_ad)):
+            ally_delta = float(raw_ad)
+            has_ally_syn = True
+
+    enemy_delta = 0.0
+    has_enemy_syn = False
+    if isinstance(enemy_syn, dict):
+        raw_ed = enemy_syn.get('synergyDelta')
+        if isinstance(raw_ed, (int, float)) and not isinstance(raw_ed, bool) and math.isfinite(float(raw_ed)):
+            enemy_delta = float(raw_ed)
+            has_enemy_syn = True
+
+    syn_shift = ally_delta - enemy_delta
+    est_wr = max(0.25, min(0.75, lane_avg + syn_shift))
+
+    if est_wr >= BOT_2V2_POS_THRESHOLD:
+        label, tone = '偏优', 'pos'
+    elif est_wr <= BOT_2V2_NEG_THRESHOLD:
+        label, tone = '偏劣', 'neg'
+    else:
+        label, tone = '均势', 'neutral'
+
+    return {
+        'winRate': round(est_wr, 4),
+        'laneAvg': round(lane_avg, 4),
+        'adcWinRate': round(w1, 4) if w1 is not None else None,
+        'supportWinRate': round(w2, 4) if w2 is not None else None,
+        'synergyShift': round(syn_shift, 4),
+        'label': label,
+        'tone': tone,
+        'hasFullSynergy': has_ally_syn and has_enemy_syn,
+        'estimated': True,
+        'note': '不含跨位克制',
+    }
 
 
 def _matchup_conclusion(
@@ -1684,10 +1847,16 @@ def build_matchup_card_data(
     enemy_curve = get_champion_curve(en_id, norm_lane, snapshot=snap) if en_id else None
     solo = get_solo_kill_insight(my_id, en_id, norm_lane, snapshot=snap) if en_id else None
     delta = lookup_matchup_delta(my_id, en_id, norm_lane, counter_snapshot=counter_snapshot) if en_id else None
+    matchup_wr = lookup_matchup_winrate(my_id, en_id, norm_lane, counter_snapshot=counter_snapshot) if en_id else None
 
     if delta is None and solo is not None and solo.get('winRate') is not None:
         # Smooth fallback to raw matchup WR centered at 50% when pair isn't in top-15 counter list.
         delta = round(float(solo['winRate']) - 0.5, 4)
+    if matchup_wr is None:
+        if solo is not None and solo.get('winRate') is not None:
+            matchup_wr = round(float(solo['winRate']), 4)
+        elif delta is not None:
+            matchup_wr = round(max(0.05, min(0.95, 0.5 + float(delta))), 4)
 
     solo_rate = solo['rate'] if solo else None
     solo_games = solo['games'] if solo else 0
@@ -1703,6 +1872,7 @@ def build_matchup_card_data(
         'soloKillRate': solo_rate,
         'soloKillGames': solo_games,
         'matchupDelta': delta,
+        'matchupWinRate': matchup_wr,
         'myCurve': my_curve,
         'enemyCurve': enemy_curve,
         'conclusion': conclusion if en_id else '未匹配同路对位英雄',
@@ -1769,6 +1939,7 @@ def build_ranked_matchup_card(
         )
         ally_synergy = lookup_bot_synergy(snap, ally_adc, ally_sup) if (ally_adc and ally_sup) else None
         enemy_synergy = lookup_bot_synergy(snap, enemy_adc, enemy_sup) if (enemy_adc and enemy_sup) else None
+        outlook_2v2 = estimate_bot_2v2_outlook(adc_matchup, sup_matchup, ally_synergy, enemy_synergy)
 
         return {
             'kind': 'bot_duo',
@@ -1786,6 +1957,7 @@ def build_ranked_matchup_card(
             'supportMatchup': sup_matchup,
             'allySynergy': ally_synergy,
             'enemySynergy': enemy_synergy,
+            'outlook2v2': outlook_2v2,
             'enemyChampionId': enemy_adc if my_lane == 'bottom' else enemy_sup,
             'matched': bool(
                 (adc_matchup and adc_matchup.get('matched'))

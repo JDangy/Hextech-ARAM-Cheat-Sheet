@@ -850,6 +850,24 @@ def validate_snapshot(doc: Any) -> dict[str, Any]:
     return doc
 
 
+_INITIAL_PROBE = PROBE
+
+
+def _active_probe_dir() -> Path:
+    if PROBE != _INITIAL_PROBE:
+        return PROBE
+    env_probe = os.environ.get('LOL_PROBE')
+    return Path(env_probe) if env_probe else PROBE
+
+
+def _manifest_sig(directory: Path) -> tuple[int, int, int]:
+    try:
+        st = (directory / 'manifest.json').stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return (0, 0, 0)
+
+
 def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
     """Candidate paths for offline ranked counter snapshots, ordered by priority."""
     preferred = source if source in VALID_SOURCES else DEFAULT_SOURCE
@@ -859,8 +877,10 @@ def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
     override = os.environ.get('LOL_RANKED_COUNTERS')
     if override:
         paths.append(Path(override))
+    probe = _active_probe_dir()
     dirs = [
-        PROBE / 'ranked-counters',
+        probe / 'ranked-data',
+        probe / 'ranked-counters',
         HERE.parent / 'data',
         HERE.parent / 'mvp-src' / 'data',
         ROOT / 'mvp' / 'data',
@@ -879,9 +899,19 @@ def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
 
 
 @lru_cache(maxsize=6)
-def _load_file(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
+def _load_file(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    ino: int = 0,
+    manifest_sig: tuple[int, int, int] = (0, 0, 0),
+) -> dict[str, Any]:
     data = json.loads(Path(path_str).read_text(encoding='utf-8'))
     return validate_snapshot(data)
+
+
+def clear_snapshot_cache() -> None:
+    _load_file.cache_clear()
 
 
 def load_counter_snapshot(source: str = DEFAULT_SOURCE, path: str | Path | None = None) -> dict[str, Any]:
@@ -893,7 +923,13 @@ def load_counter_snapshot(source: str = DEFAULT_SOURCE, path: str | Path | None 
         except OSError:
             continue
         try:
-            return _load_file(str(candidate), stat.st_mtime_ns, stat.st_size)
+            return _load_file(
+                str(candidate),
+                stat.st_mtime_ns,
+                stat.st_size,
+                stat.st_ino,
+                _manifest_sig(candidate.parent),
+            )
         except (OSError, ValueError, TypeError):
             continue
     return {

@@ -7,7 +7,7 @@ using System.Windows.Media.Imaging;
 
 internal sealed partial class LeagueSkin {
     internal Button NavLibrary, NavSettings, NavRanked, NavRankedSettings, NavRankedPreview, ButtonForData;
-    internal Button RankedRefreshStatus, RankedClearLedger;
+    internal Button RankedRefreshStatus, RankedClearLedger, RankedSyncNow;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
     internal Action<Action<ShortcutSettings>> ChangePreference;
     RuneLibrary library;
@@ -42,6 +42,7 @@ internal sealed partial class LeagueSkin {
         NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
         NavRanked=Button("NavRanked"); NavRankedSettings=Button("NavRankedSettings"); NavRankedPreview=Button("NavRankedPreview");
         RankedRefreshStatus=Button("RankedRefreshStatus"); RankedClearLedger=Button("RankedClearLedger");
+        RankedSyncNow=Button("RankedSyncNow");
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
@@ -69,6 +70,7 @@ internal sealed partial class LeagueSkin {
         BindSwitch("RankedBpComp",(s,v)=>s.rankedBpComp=v);
         BindSwitch("RankedMatchupCard",(s,v)=>s.rankedMatchupCard=v);
         BindSwitch("RankedLedger",(s,v)=>s.rankedLedger=v);
+        BindSwitch("RankedAutoUpdate",(s,v)=>s.rankedAutoUpdate=v);
         BindSwitch("RankedStats",(s,v)=>s.rankedStats=v);
         BindSwitch("TabStrip",(s,v)=>s.tab=v);
         BindSwitch("ShopPanel",(s,v)=>s.shop=v);
@@ -76,7 +78,7 @@ internal sealed partial class LeagueSkin {
         Button("CounterSrcQq101").Click+=delegate{ Change(s=>s.rankedCounterSource="qq101"); };
         Button("CounterSrcOpgg").Click+=delegate{ Change(s=>s.rankedCounterSource="opgg"); };
         Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
-        Button("ResetRanked").Click+=delegate{ Change(s=>{s.rankedStats=s.rankedBpCounter=s.rankedBpRunes=s.rankedBpComp=s.rankedMatchupCard=s.rankedLedger=true;s.rankedCounterSource="dual";}); };
+        Button("ResetRanked").Click+=delegate{ Change(s=>{s.rankedStats=s.rankedBpCounter=s.rankedBpRunes=s.rankedBpComp=s.rankedMatchupCard=s.rankedLedger=s.rankedAutoUpdate=true;s.rankedCounterSource="dual";}); };
         Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
         Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
         Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
@@ -155,7 +157,7 @@ internal sealed partial class LeagueSkin {
         Check("LoadingStats").IsChecked=s.loading; Check("TabStrip").IsChecked=s.tab; Check("ShopPanel").IsChecked=s.shop;
         Check("RankedBpCounter").IsChecked=s.rankedBpCounter; Check("RankedBpRunes").IsChecked=s.rankedBpRunes;
         Check("RankedBpComp").IsChecked=s.rankedBpComp; Check("RankedMatchupCard").IsChecked=s.rankedMatchupCard;
-        Check("RankedLedger").IsChecked=s.rankedLedger; Check("RankedStats").IsChecked=s.rankedStats;
+        Check("RankedLedger").IsChecked=s.rankedLedger; Check("RankedAutoUpdate").IsChecked=s.rankedAutoUpdate; Check("RankedStats").IsChecked=s.rankedStats;
         SelectTag(Button("CounterSrcDual"),s.rankedCounterSource=="dual");
         SelectTag(Button("CounterSrcQq101"),s.rankedCounterSource=="qq101");
         SelectTag(Button("CounterSrcOpgg"),s.rankedCounterSource=="opgg");
@@ -266,6 +268,14 @@ internal sealed partial class LeagueSkin {
         label.Text=text??"";
         label.View.Foreground=Brush(error?"#E4AE9B":"#0AC8B9");
         VisibleIf("RankedLedgerFeedback",!String.IsNullOrWhiteSpace(text));
+    }
+    internal void SetRankedSyncState(string text, bool isSyncing, bool isError=false, bool isWarning=false) {
+        var label=Text("RankedSyncStatus");
+        label.Text=String.IsNullOrWhiteSpace(text)?"等待检查排位数据更新状态…":text;
+        label.View.Foreground=Brush(isError?"#E4AE9B":isSyncing?"#0AC8B9":isWarning?"#DFC07A":"#A09B8C");
+        string caption=isSyncing?"暂停更新":"立即更新排位数据";
+        RankedSyncNow.Content=caption;
+        System.Windows.Automation.AutomationProperties.SetName(RankedSyncNow, caption);
     }
     internal void SetRankedPreviewStatus(string text, bool highlight=false, bool error=false) {
         var label=Text("RankedPreviewStatus");

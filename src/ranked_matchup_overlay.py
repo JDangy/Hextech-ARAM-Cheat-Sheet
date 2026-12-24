@@ -29,7 +29,7 @@ import ranked_ui_style as hx
 CARD_WIDTH = 362
 CARD_HEIGHT = 266
 BOT_DUO_CARD_WIDTH = 398
-BOT_DUO_CARD_HEIGHT = 486
+BOT_DUO_CARD_HEIGHT = 518
 
 # Restrained Hextech palette tokens
 HEX_MY_COLOR = hx.SEM_TEAL               # #2BC4B3 restrained Hextech teal for local player
@@ -656,6 +656,42 @@ def _render_bot_duo_card(
         card_data.get('enemySynergy'),
         y_top=row2_y, row_h=syn_row_h, w=w, pad=pad, scale=scale,
     )
+
+    # 4b. Compact 2v2 Comprehensive Outlook (Estimated) Summary Row
+    sep3_y = row2_y + syn_row_h + px(3)
+    hx.draw_tapered_divider(
+        img, pad, sep3_y, w - pad, sep3_y,
+        color=hx.GOLD_ANTIQUE, max_alpha=145, diamond=False,
+    )
+    outlook = card_data.get('outlook2v2')
+    out_y = sep3_y + px(3)
+    out_h = px(24)
+    out_cy = out_y + out_h / 2.0
+    if isinstance(outlook, dict) and isinstance(outlook.get('winRate'), (int, float)):
+        o_tone = str(outlook.get('tone') or 'neutral')
+        if o_tone == 'pos':
+            rib_rgb, o_col = (44, 152, 134), HEX_POS
+        elif o_tone == 'neg':
+            rib_rgb, o_col = (168, 66, 68), HEX_NEG
+        else:
+            rib_rgb, o_col = (158, 132, 78), HEX_IVORY
+        _draw_feathered_ribbon(img, pad, out_y, w - 2 * pad, out_h, rib_rgb, max_alpha=36)
+        draw = ImageDraw.Draw(img)
+        hx.draw_mixed_text(draw, pad, out_cy, '2v2 综合估算', max(9, px(10.0)), HEX_GOLD, bold=True)
+        o_wr = float(outlook['winRate']) * 100.0
+        o_lbl = str(outlook.get('label') or '均势')
+        o_val = f'{o_wr:.1f}% {o_lbl}'
+        hx.draw_mixed_text(
+            draw, cx + px(8), out_cy, o_val, max(10, px(12.2)), o_col,
+            bold=True, numeric_ascii=True, align='center',
+            stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        o_note = str(outlook.get('note') or '不含跨位克制')
+        hx.draw_mixed_text(draw, w - pad, out_cy, o_note, max(8, px(8.8)), HEX_MUTED, align='right')
+    else:
+        draw = ImageDraw.Draw(img)
+        hx.draw_mixed_text(draw, pad, out_cy, '2v2 综合估算', max(9, px(10.0)), HEX_GOLD, bold=True)
+        hx.draw_mixed_text(draw, w - pad, out_cy, '样本不足 · 不含跨位克制', max(8, px(9.0)), HEX_MUTED, align='right')
 
     # 5. Footer: compact legend + release hint
     draw = ImageDraw.Draw(img)

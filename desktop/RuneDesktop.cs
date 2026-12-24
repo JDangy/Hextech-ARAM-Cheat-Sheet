@@ -370,6 +370,25 @@ internal static class Program {
     [DataMember] public int games;
     [DataMember] public string dbPath;
 }
+[DataContract] internal sealed class RankedSyncStatus {
+    [DataMember] public string state;
+    [DataMember] public string reason;
+    [DataMember] public string patch;
+    [DataMember] public string targetPatch;
+    [DataMember] public string checkedAt;
+    [DataMember] public string updatedAt;
+    [DataMember] public string[] sources;
+    [DataMember] public string degradedSource;
+    [DataMember] public int completed;
+    [DataMember] public int total;
+    [DataMember] public string error;
+    [DataMember] public string message;
+}
+[DataContract] internal sealed class RankedSyncCommand {
+    [DataMember] public string action;
+    [DataMember] public bool force;
+    [DataMember] public double requestedAt;
+}
 [DataContract] internal sealed class RankedDataStatus {
     [DataMember] public bool ready;
     [DataMember] public string error;
@@ -383,6 +402,8 @@ internal static class Program {
     [DataMember] public bool stale;
     [DataMember] public string staleReason;
     [DataMember] public string staleMessage;
+    [DataMember] public bool usingHotData;
+    [DataMember] public RankedSyncStatus sync;
 }
 [DataContract] internal sealed class RankedClearLedgerResult {
     [DataMember] public bool ready;
@@ -422,6 +443,10 @@ internal sealed class AssistantWindow : Form {
     bool loadingChoiceSettings;
     bool rankedStatusBusy;
     bool rankedLedgerEnabled = true;
+    bool rankedSyncActive;
+    bool rankedSyncManualBusy;
+    string rankedSyncLastState;
+    DateTime nextRankedSyncPoll = DateTime.MinValue;
     bool previewWasActive;
     bool rankedSnapshotStale;
     string rankedSnapshotQuickLabel;
@@ -517,6 +542,9 @@ internal sealed class AssistantWindow : Form {
         skin.RankedClearLedger.Click += async delegate {
             await ClearRankedLedger();
         };
+        skin.RankedSyncNow.Click += async delegate {
+            await ToggleRankedSync();
+        };
         skin.PreviewRankedBp.Click += delegate {
             TriggerRankedPreview("bp", "BP 四面外侧（含下拉/符文/天敌 Ban）");
         };
@@ -585,6 +613,8 @@ internal sealed class AssistantWindow : Form {
             if (!closing && !exitRequested) RefreshReleaseNotice();
             if (!closing && Visible && WindowState == FormWindowState.Normal && skin.CurrentPage=="status")
                 RefreshWindowMode();
+            if (!preview && !closing && (rankedSyncActive || (Visible && skin.CurrentPage == "ranked-preview")))
+                PollRankedSyncStatus();
             if(!preview&&!closing&&(running||paused)&&!busy) MaybeUpdateData();
         };
         if (!preview) pulse.Start();
@@ -1199,12 +1229,22 @@ internal sealed class AssistantWindow : Form {
     }
     static string QuickRankedSnapshotSummary() {
         try {
-            if (String.IsNullOrWhiteSpace(Program.Bundle)) return "排位快照待检测";
-            string dataDir = Path.Combine(Program.Bundle, @"mvp\data");
-            string cPath = Path.Combine(dataDir, "ranked-counters-dual.json");
-            string rPath = Path.Combine(dataDir, "ranked-runes-dual.json");
-            string iPath = Path.Combine(dataDir, "ranked-insights-dual.json");
-            bool ok = File.Exists(cPath) && File.Exists(rPath) && File.Exists(iPath);
+            string hotDir = Path.Combine(Program.Profile, "ranked-data");
+            string hotC = Path.Combine(hotDir, "ranked-counters-dual.json");
+            string hotR = Path.Combine(hotDir, "ranked-runes-dual.json");
+            string hotI = Path.Combine(hotDir, "ranked-insights-dual.json");
+            string cPath = null;
+            bool ok = File.Exists(hotC) && File.Exists(hotR) && File.Exists(hotI);
+            if (ok) {
+                cPath = hotC;
+            } else {
+                if (String.IsNullOrWhiteSpace(Program.Bundle)) return "排位快照待检测";
+                string dataDir = Path.Combine(Program.Bundle, @"mvp\data");
+                cPath = Path.Combine(dataDir, "ranked-counters-dual.json");
+                string rPath = Path.Combine(dataDir, "ranked-runes-dual.json");
+                string iPath = Path.Combine(dataDir, "ranked-insights-dual.json");
+                ok = File.Exists(cPath) && File.Exists(rPath) && File.Exists(iPath);
+            }
             if (!ok) return "排位快照不完整";
             string head = "";
             using (var reader = new StreamReader(cPath, Encoding.UTF8)) {
@@ -1580,6 +1620,9 @@ internal sealed class AssistantWindow : Form {
             if (!closing && !IsDisposed) {
                 rankedSnapshotStale = status != null && status.ready && status.stale;
                 skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null);
+                if (status != null && status.ready) {
+                    ApplyRankedSyncStatus(status.sync, status.snapshotPatch);
+                }
                 if (status != null && status.ready && status.counter != null && status.counter.exists) {
                     string patch = !String.IsNullOrWhiteSpace(status.snapshotPatch) ? status.snapshotPatch
                         : (!String.IsNullOrWhiteSpace(status.counter.patch) ? status.counter.patch : "未知");
@@ -1640,6 +1683,140 @@ internal sealed class AssistantWindow : Form {
             }
         }
         await RefreshRankedDataStatus(false);
+    }
+    internal static string FormatRankedSyncSummary(RankedSyncStatus sync, string fallbackPatch) {
+        if (sync == null || String.IsNullOrWhiteSpace(sync.state) || sync.state == "idle") {
+            return String.IsNullOrWhiteSpace(fallbackPatch)
+                ? "空闲时自动检查排位数据版本"
+                : ("已是最新 (" + fallbackPatch + ")");
+        }
+        string patch = !String.IsNullOrWhiteSpace(sync.patch) ? sync.patch : (fallbackPatch ?? "");
+        string srcLabel = !String.IsNullOrWhiteSpace(sync.degradedSource) ? "国服 101 单源"
+            : (sync.sources != null && sync.sources.Length >= 2 ? "双源交叉" : "");
+        string updatedPart = !String.IsNullOrWhiteSpace(sync.updatedAt) ? (" · 最近同步 " + DataTime(sync.updatedAt)) : "";
+        string srcPart = !String.IsNullOrWhiteSpace(srcLabel) ? (" (" + srcLabel + ")") : "";
+        if (sync.state == "checking") {
+            return String.IsNullOrWhiteSpace(sync.message) ? "正在检测排位数据版本…" : sync.message;
+        }
+        if (sync.state == "running") {
+            if (!String.IsNullOrWhiteSpace(sync.message)) return sync.message;
+            string tp = !String.IsNullOrWhiteSpace(sync.targetPatch) ? (" " + sync.targetPatch) : "";
+            string prog = sync.total > 0 ? (" (" + sync.completed + "/" + sync.total + ")") : "";
+            return "检测到新版本" + tp + "，空闲自动更新中" + prog;
+        }
+        if (sync.state == "paused") {
+            if (!String.IsNullOrWhiteSpace(sync.message)) return sync.message;
+            return sync.reason == "in_match" ? "对局中已暂停，空闲后续传" : "已暂停更新";
+        }
+        if (sync.state == "updated" || sync.state == "up_to_date") {
+            string head = String.IsNullOrWhiteSpace(patch) ? "已是最新" : ("已是最新 (" + patch + ")");
+            return head + updatedPart + srcPart;
+        }
+        if (sync.state == "skipped_degraded") {
+            return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("OP.GG 暂不可达，已保留双源快照 (" + patch + ")");
+        }
+        if (sync.state == "error") {
+            return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("更新失败，已保留原快照：" + (sync.error ?? ""));
+        }
+        return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("已是最新 (" + patch + ")");
+    }
+    void ApplyRankedSyncStatus(RankedSyncStatus sync, string fallbackPatch) {
+        string state = sync == null ? "" : (sync.state ?? "");
+        bool active = state == "running" || state == "checking";
+        bool err = state == "error";
+        bool warn = state == "paused" || state == "skipped_degraded";
+        rankedSyncActive = active || rankedSyncManualBusy;
+        skin.SetRankedSyncState(FormatRankedSyncSummary(sync, fallbackPatch), rankedSyncActive, err, warn);
+    }
+    internal static void WriteRankedSyncCommand(string profileDir, string action, bool force = true) {
+        string dir = Path.Combine(profileDir, "ranked-data");
+        Directory.CreateDirectory(dir);
+        string flagPath = Path.Combine(dir, "sync-pause.flag");
+        if (action == "pause") {
+            File.WriteAllText(flagPath, "pause", new UTF8Encoding(false));
+        } else if (File.Exists(flagPath)) {
+            File.Delete(flagPath);
+        }
+        string cmdPath = Path.Combine(dir, "sync-command.json");
+        var payload = new RankedSyncCommand {
+            action = action,
+            force = force,
+            requestedAt = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds
+        };
+        string temp = cmdPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                new DataContractJsonSerializer(typeof(RankedSyncCommand)).WriteObject(file, payload);
+            if (File.Exists(cmdPath)) File.Replace(temp, cmdPath, null); else File.Move(temp, cmdPath);
+        } finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+    async void PollRankedSyncStatus() {
+        if (DateTime.UtcNow < nextRankedSyncPoll) return;
+        nextRankedSyncPoll = DateTime.UtcNow.AddMilliseconds(900);
+        try {
+            string path = Path.Combine(Program.Profile, @"ranked-data\sync-status.json");
+            if (!File.Exists(path)) return;
+            var sync = Program.ReadJson<RankedSyncStatus>(path);
+            if (sync == null) return;
+            string prev = rankedSyncLastState;
+            rankedSyncLastState = sync.state;
+            ApplyRankedSyncStatus(sync, null);
+            if ((prev == "running" || prev == "checking") && (sync.state == "updated" || sync.state == "up_to_date" || sync.state == "skipped_degraded")) {
+                rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
+                await RefreshRankedDataStatus(false);
+            }
+        } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (SerializationException) { }
+    }
+    async Task ToggleRankedSync() {
+        if (preview || closing) return;
+        try {
+            if (rankedSyncActive) {
+                WriteRankedSyncCommand(Program.Profile, "pause", false);
+                rankedSyncActive = false;
+                skin.SetRankedSyncState("正在暂停排位数据更新…", false, false, true);
+                return;
+            }
+            if (gamePresent || dataUpdateBlocked) {
+                skin.SetRankedSyncState("当前正在对局或选人中，为避免干扰实战请退回空闲后再更新。", false, false, true);
+                return;
+            }
+            if (running && screen == "ready") {
+                WriteRankedSyncCommand(Program.Profile, "start", true);
+                rankedSyncActive = true;
+                rankedSyncLastState = "checking";
+                nextRankedSyncPoll = DateTime.MinValue;
+                skin.SetRankedSyncState("已触发后台排位数据更新，正在检测版本…", true, false, false);
+                return;
+            }
+            if (rankedSyncManualBusy) return;
+            rankedSyncManualBusy = true;
+            rankedSyncActive = true;
+            rankedSyncLastState = "checking";
+            nextRankedSyncPoll = DateTime.MinValue;
+            WriteRankedSyncCommand(Program.Profile, "start", true);
+            skin.SetRankedSyncState("正在后台同步最新排位数据…", true, false, false);
+            string report = Path.Combine(Program.Output, "ranked-sync-" + Guid.NewGuid().ToString("N") + ".json");
+            try {
+                Directory.CreateDirectory(Program.Output);
+                await Task.Run(delegate {
+                    using (var process = job.Start(Program.PythonCommand("desktop_backend.py", "--sync-ranked-data --report " + Program.Quote(report)))) {
+                        process.WaitForExit();
+                    }
+                });
+            } finally {
+                try { File.Delete(report); } catch (Exception) { }
+                rankedSyncManualBusy = false;
+                rankedSyncActive = false;
+            }
+            if (!closing && !IsDisposed) {
+                rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
+                await RefreshRankedDataStatus(false);
+            }
+        } catch (Exception error) {
+            Program.Log("ranked sync: " + error.Message);
+            rankedSyncActive = false;
+            if (!closing && !IsDisposed) skin.SetRankedSyncState("触发排位数据更新失败：" + error.Message, false, true, false);
+        }
     }
     void SetUpCardLayouts() {
         try {
@@ -1796,7 +1973,7 @@ internal sealed class ShortcutSettings {
     internal int draftRankFrameWidth=2;
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
-    internal bool rankedStats=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true;
+    internal bool rankedStats=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
     internal string rankedCounterSource="dual";
     internal string effect="full";
     internal int volume=100;
@@ -1831,6 +2008,7 @@ internal sealed class ShortcutSettings {
         settings.rankedBpComp=DefaultOn(root["ranked_bp_comp_enabled"]);
         settings.rankedMatchupCard=DefaultOn(root["ranked_matchup_card_enabled"]);
         settings.rankedLedger=DefaultOn(root["ranked_ledger_enabled"]);
+        settings.rankedAutoUpdate=DefaultOn(root["ranked_auto_update_enabled"]);
         var src=root["ranked_counter_source"];
         if(src!=null && src.GetAttribute("type")=="string" && (src.InnerText=="dual" || src.InnerText=="qq101" || src.InnerText=="opgg")) settings.rankedCounterSource=src.InnerText;
         var effect=root["choice_effect_mode"];
@@ -1875,6 +2053,7 @@ internal sealed class ShortcutSettings {
         SetValue("ranked_bp_comp_enabled","boolean",rankedBpComp?"true":"false");
         SetValue("ranked_matchup_card_enabled","boolean",rankedMatchupCard?"true":"false");
         SetValue("ranked_ledger_enabled","boolean",rankedLedger?"true":"false");
+        SetValue("ranked_auto_update_enabled","boolean",rankedAutoUpdate?"true":"false");
         SetValue("ranked_counter_source","string",rankedCounterSource);
         SetValue("choice_effect_mode","string",effect);
         SetValue("recommendation_volume","number",volume.ToString(System.Globalization.CultureInfo.InvariantCulture));

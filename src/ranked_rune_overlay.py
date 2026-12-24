@@ -83,7 +83,7 @@ def _has_meaningful_transparency(rgba: Image.Image) -> bool:
 
 
 @lru_cache(maxsize=256)
-def _load_perk_icon_at(perk_id: int, size: int, path_str: str, is_shard: bool) -> Image.Image | None:
+def _load_perk_icon_at(perk_id: int, size: int, path_str: str, is_shard: bool, mtime_ns: int = 0) -> Image.Image | None:
     try:
         with Image.open(path_str) as src:
             rgba = src.convert('RGBA')
@@ -112,6 +112,10 @@ def _load_perk_icon_at(perk_id: int, size: int, path_str: str, is_shard: bool) -
     return out
 
 
+def clear_perk_icon_cache() -> None:
+    _load_perk_icon_at.cache_clear()
+
+
 def _perk_icon(
     perk_id: int,
     size: int,
@@ -124,7 +128,11 @@ def _perk_icon(
     resolved = perk_icon_path(perk_id, asset_dir=asset_dir)
     if resolved is None:
         return None
-    return _load_perk_icon_at(perk_id, size, str(resolved), is_shard)
+    try:
+        mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return _load_perk_icon_at(perk_id, size, str(resolved), is_shard, mtime_ns)
 
 
 def monitor_work_area(monitor: dict[str, int]) -> dict[str, int]:

@@ -673,14 +673,17 @@ class TabVisibleItemGoldAndPreferencesTests(unittest.TestCase):
                 defaults = read_game_settings(cfg)
                 self.assertTrue(defaults.ranked_bp_comp_enabled)
                 self.assertTrue(defaults.ranked_matchup_card_enabled)
+                self.assertTrue(defaults.ranked_auto_update_enabled)
 
                 cfg.write_text(json.dumps({
                     'ranked_bp_comp_enabled': False,
                     'ranked_matchup_card_enabled': False,
+                    'ranked_auto_update_enabled': False,
                 }), encoding='utf-8')
                 loaded = read_game_settings(cfg)
                 self.assertFalse(loaded.ranked_bp_comp_enabled)
                 self.assertFalse(loaded.ranked_matchup_card_enabled)
+                self.assertFalse(loaded.ranked_auto_update_enabled)
 
     def test_m4_tab_item_gold_pairs_by_position_with_index_fallback(self):
         """M4: Tab item-gold +/-300g highlight compares same-lane opponent first, falling back to index."""
@@ -1276,6 +1279,84 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
             self.assertEqual(captured_card['card']['myLane'], 'bottom')
             self.assertEqual(captured_card['card']['enemyAdcId'], 236)
             self.assertEqual(captured_card['card']['enemySupportId'], 117)
+
+    def test_estimate_bot_2v2_outlook_math_sign_preservation_and_rendering(self):
+        """Additive 2v2 outlook math: consistent sign preservation (no sign flip on losing lanes + tiny synergy)."""
+        # 1. Anti-example: BOTH lanes lose matchup (ADC 45.5%, Sup 46.5% -> avg 46.0%) + small ally synergy edge (+0.8pt)
+        #    MUST remain <= 47.5% ('偏劣', tone='neg') and never invert sign!
+        anti = ri.estimate_bot_2v2_outlook(
+            {'matchupWinRate': 0.455, 'matchupDelta': -0.045},
+            {'matchupWinRate': 0.465, 'matchupDelta': -0.035},
+            {'synergyDelta': 0.012, 'winRate': 0.560},
+            {'synergyDelta': 0.004, 'winRate': 0.490},
+        )
+        self.assertIsNotNone(anti)
+        self.assertAlmostEqual(anti['laneAvg'], 0.460, places=4)
+        self.assertAlmostEqual(anti['synergyShift'], 0.008, places=4)
+        self.assertAlmostEqual(anti['winRate'], 0.468, places=4)
+        self.assertEqual(anti['label'], '偏劣')
+        self.assertEqual(anti['tone'], 'neg')
+        self.assertTrue(anti['hasFullSynergy'])
+        self.assertTrue(anti['estimated'])
+        self.assertEqual(anti['note'], '不含跨位克制')
+
+        # 2. Positive advantage: delta fallback when matchupWinRate omitted
+        pos = ri.estimate_bot_2v2_outlook(
+            {'matchupDelta': 0.015},   # 0.515
+            {'matchupDelta': 0.025},   # 0.525 -> avg 0.520
+            {'synergyDelta': 0.030},
+            {'synergyDelta': -0.010},  # shift +0.040 -> 0.560
+        )
+        self.assertAlmostEqual(pos['winRate'], 0.560, places=4)
+        self.assertEqual(pos['label'], '偏优')
+        self.assertEqual(pos['tone'], 'pos')
+
+        # 3. Single-lane fallback + partial synergy + neutral band
+        mid = ri.estimate_bot_2v2_outlook(
+            {'matchupWinRate': 0.505},
+            None,
+            {'synergyDelta': 0.005},
+            None,
+        )
+        self.assertAlmostEqual(mid['winRate'], 0.510, places=4)
+        self.assertEqual(mid['label'], '均势')
+        self.assertEqual(mid['tone'], 'neutral')
+        self.assertFalse(mid['hasFullSynergy'])
+
+        # 4. Clamping bounds [0.25, 0.75] and empty input returns None
+        hi = ri.estimate_bot_2v2_outlook({'matchupWinRate': 0.70}, {'matchupWinRate': 0.70}, {'synergyDelta': 0.20}, {'synergyDelta': -0.10})
+        lo = ri.estimate_bot_2v2_outlook({'matchupWinRate': 0.30}, {'matchupWinRate': 0.30}, {'synergyDelta': -0.20}, {'synergyDelta': 0.10})
+        self.assertEqual(hi['winRate'], 0.75)
+        self.assertEqual(lo['winRate'], 0.25)
+        self.assertIsNone(ri.estimate_bot_2v2_outlook(None, None, None, None))
+
+        # 5. End-to-end bot_duo card includes outlook2v2 and renders '2v2 综合估算' + '不含跨位克制' cleanly!
+        insights = self._sample_bot_insights()
+        live_pl = [
+            {'championId': 222, 'team': 'ORDER', 'position': 'BOTTOM'},
+            {'championId': 201, 'team': 'ORDER', 'position': 'UTILITY'},
+            {'championId': 236, 'team': 'CHAOS', 'position': 'BOTTOM'},
+            {'championId': 117, 'team': 'CHAOS', 'position': 'UTILITY'},
+        ]
+        card = ri.build_ranked_matchup_card(222, live_playerlist=live_pl, insights=insights)
+        self.assertIsNotNone(card['outlook2v2'])
+        self.assertEqual(card['outlook2v2']['note'], '不含跨位克制')
+
+        captured: list[str] = []
+        orig_draw = matchup_ui.hx.draw_mixed_text
+
+        def _spy_draw(draw, x, cy, text, *args, **kwargs):
+            captured.append(text)
+            return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+        with patch.object(matchup_ui.hx, 'draw_mixed_text', side_effect=_spy_draw):
+            rendered = matchup_ui.render_matchup_card(card, 1920, 1080)
+        self.assertIsNotNone(rendered)
+        img, (ax, ay) = rendered
+        self.assertLessEqual(ay + img.height, round(1080 * 0.70))
+        self.assertIn('2v2 综合估算', captured)
+        self.assertIn('不含跨位克制', captured)
+        self.assertTrue(any('% ' in t for t in captured))
 
 
 if __name__ == '__main__':

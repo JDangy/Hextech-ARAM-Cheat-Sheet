@@ -2490,6 +2490,8 @@ def main():
     draft_window = DraftWindow()
     from ranked_preview import RankedPreviewController
     ranked_preview = RankedPreviewController(sh.mons, primary=sh.primary, log_path=SELFCHECK_LOG, log=log)
+    from ranked_data_updater import RankedAutoUpdateScheduler
+    ranked_updater = RankedAutoUpdateScheduler(probe_dir=PROBE, log_fn=log)
     settings = sh.settings
     hotkey = GameHotkey(read_key(hotkey_config))
     next_hotkey_check = 0
@@ -2648,6 +2650,13 @@ def main():
                 game_present=bool(target and target[2] == 'game'),
                 client_target=preview_client,
                 now=now,
+            )
+            ranked_updater.tick(
+                state=policy.state,
+                state_fresh=state_fresh_now,
+                settings=settings,
+                game_present=bool(target and target[2] == 'game'),
+                now=tick_started,
             )
             live_route = (not capture_dormant and target and target[2] == 'game' and mode_allowed
                           and policy.state.get('state') in ('in_game', 'death')
@@ -3005,6 +3014,7 @@ def main():
         if getattr(sh,'comparison_panel',None):sh.comparison_panel.close()
         sh.close_ranked_panels()
         ranked_preview.close()
+        ranked_updater.stop()
 
 
 if __name__ == '__main__':

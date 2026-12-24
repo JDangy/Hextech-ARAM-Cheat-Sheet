@@ -18,6 +18,16 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 import panel_design as data
+from runtime_paths import PROBE
+
+_INITIAL_PROBE = PROBE
+
+
+def _active_probe_dir() -> Path:
+    if PROBE != _INITIAL_PROBE:
+        return PROBE
+    env_probe = os.environ.get('LOL_PROBE')
+    return Path(env_probe) if env_probe else PROBE
 
 # ---------------------------------------------------------------------------
 # Restrained Low-Saturation Black-Gold Hextech Palette
@@ -668,7 +678,7 @@ def composite_metallic_circle(
 
 
 @lru_cache(maxsize=160)
-def circle_portrait_at(champion_id: int, size: int, path: str) -> Image.Image | None:
+def circle_portrait_at(champion_id: int, size: int, path: str, mtime_ns: int = 0) -> Image.Image | None:
     """Shared 4x-AA circular champion portrait cache across all Ranked overlays."""
     try:
         with Image.open(path) as src:
@@ -686,13 +696,31 @@ def circle_portrait_at(champion_id: int, size: int, path: str) -> Image.Image | 
     return face
 
 
+def clear_portrait_cache() -> None:
+    circle_portrait_at.cache_clear()
+
+
 def circle_portrait(champion_id: int | None, size: int) -> Image.Image | None:
-    """Load a circular champion portrait via the unified Ranked LRU cache."""
+    """Load a circular champion portrait via the unified Ranked LRU cache.
+
+    Checks hot-updated `PROBE / 'ranked-assets' / 'hero' / '{id}.png'` first,
+    then falls back to bundled `panel_design` hero assets.
+    """
     if type(champion_id) is not int or champion_id <= 0 or size < 8:
         return None
+    hot_hero = _active_probe_dir() / 'ranked-assets' / 'hero' / f'{champion_id}.png'
+    try:
+        if hot_hero.is_file():
+            return circle_portrait_at(champion_id, size, str(hot_hero), hot_hero.stat().st_mtime_ns)
+    except OSError:
+        pass
     fallback = Path(data.ASSETS) / 'hero' / f'{champion_id}.png'
     path = str(data.icon_path('hero', champion_id, str(fallback)))
-    return circle_portrait_at(champion_id, size, path)
+    try:
+        mtime_ns = Path(path).stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return circle_portrait_at(champion_id, size, path, mtime_ns)
 
 
 @lru_cache(maxsize=16)
