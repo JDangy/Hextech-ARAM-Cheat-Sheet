@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 import zipfile
 
@@ -173,23 +174,34 @@ def compile_desktop(work, version):
 def verify(work, target):
     # Exercise the loader twice, without starting the assistant or installing the helper.
     pwsh = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    parent = work / 'cache'
-    raw = subprocess.check_output([str(pwsh), '-NoProfile', '-NonInteractive', '-File',
-                                   str(ROOT / 'tests/verify_bundle.ps1'), '-Exe', str(target),
-                                   '-Parent', str(parent)], timeout=180)
-    digest = (work / 'payload.id').read_text(encoding='ascii')
-    cache = parent / ('r6-' + digest[:20])
-    if json.loads(raw)['directory'] != cache.name or (cache / '.complete').read_text('utf8') != digest:
-        raise ValueError('Unexpected extracted runtime')
-    for name, src in sources().items():
-        if sha(cache / name) != sha(src):
-            raise ValueError('Unpacked source does not match ' + name)
-    print('Extracted source checks passed.', flush=True)
-    env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
-    env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
-               LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
-    subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
-                    str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
+    # Use a short temporary parent when the checkout path is deep so Windows MAX_PATH
+    # does not truncate nested Python site-packages paths during cold unpack checks.
+    short_tmp = None
+    if len(str(work)) > 72:
+        short_tmp = Path(tempfile.mkdtemp(prefix='hx-'))
+        parent = short_tmp / 'c'
+    else:
+        parent = work / 'cache'
+    try:
+        raw = subprocess.check_output([str(pwsh), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                                       str(ROOT / 'tests/verify_bundle.ps1'), '-Exe', str(target),
+                                       '-Parent', str(parent)], timeout=180)
+        digest = (work / 'payload.id').read_text(encoding='ascii')
+        cache = parent / ('r6-' + digest[:20])
+        if json.loads(raw)['directory'] != cache.name or (cache / '.complete').read_text('utf8') != digest:
+            raise ValueError('Unexpected extracted runtime')
+        for name, src in sources().items():
+            if sha(cache / name) != sha(src):
+                raise ValueError('Unpacked source does not match ' + name)
+        print('Extracted source checks passed.', flush=True)
+        env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
+        env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
+                   LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
+        subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
+                        str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
+    finally:
+        if short_tmp is not None:
+            shutil.rmtree(short_tmp, ignore_errors=True)
 
 
 def main():

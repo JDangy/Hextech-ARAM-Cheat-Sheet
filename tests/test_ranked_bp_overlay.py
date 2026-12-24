@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src'))
+if not any(Path(p).name == 'vision' for p in sys.path):
+    sys.path.append(str(ROOT / 'src'))
 
 import ranked_bp_overlay as bp_ui
 import ranked_stats_views as stats_ui

@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src'))
+if not any(Path(p).name == 'vision' for p in sys.path if p) and str(ROOT / 'src') not in sys.path:
+    sys.path.append(str(ROOT / 'src'))
 
 from ranked_counter_data import (
     DEFAULT_MIN_GAMES,

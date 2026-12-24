@@ -12,8 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src'))
-sys.path.insert(0, str(ROOT / 'cloud'))
+if not any(Path(p).name == 'vision' for p in sys.path):
+    sys.path.append(str(ROOT / 'src'))
+if str(ROOT / 'cloud') not in sys.path:
+    sys.path.append(str(ROOT / 'cloud'))
 
 import ranked_counter as rc
 import ranked_counter_data as rcd

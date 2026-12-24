@@ -356,14 +356,15 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
         except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             _endpoint_failure(port, e, now, 'choices')
             # Keep a truthful pending state instead of the background hero.
-    qinfo = lcu_queue_info(min_gap=1.5, timeout=timeout)
-    if qinfo.get('queueId'):
-        parsed['queueId'] = qinfo['queueId']
-    if qinfo.get('isRanked'):
-        from ranked_counter import parse_bp_session
-        bp = parse_bp_session(raw, queue_id=qinfo['queueId'])
-        if bp is not None:
-            parsed['bp'] = bp
+    if not raw.get('allowSubsetChampionPicks') and not raw.get('benchEnabled'):
+        qinfo = lcu_queue_info(min_gap=1.5, timeout=timeout)
+        if qinfo.get('queueId'):
+            parsed['queueId'] = qinfo['queueId']
+        if qinfo.get('isRanked'):
+            from ranked_counter import parse_bp_session
+            bp = parse_bp_session(raw, queue_id=qinfo['queueId'])
+            if bp is not None:
+                parsed['bp'] = bp
     _draft['data'], _draft['at'], _draft['phase'] = parsed, now, ph
     return _draft['data']
 
