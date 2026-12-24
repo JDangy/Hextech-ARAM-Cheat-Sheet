@@ -213,6 +213,54 @@ internal static class Program {
     [DataMember] public string start;
     [DataMember] public string end_exclusive;
 }
+[DataContract] internal sealed class RankedCounterStatus {
+    [DataMember] public bool exists;
+    [DataMember] public string patch;
+    [DataMember] public int champions;
+    [DataMember] public int consensus;
+}
+[DataContract] internal sealed class RankedRunesStatus {
+    [DataMember] public bool exists;
+    [DataMember] public string patch;
+    [DataMember] public int champions;
+    [DataMember] public int pages;
+    [DataMember] public int icons;
+}
+[DataContract] internal sealed class RankedInsightsStatus {
+    [DataMember] public bool exists;
+    [DataMember] public string patch;
+    [DataMember] public int champions;
+    [DataMember] public int soloKills;
+    [DataMember] public int itemPrices;
+}
+[DataContract] internal sealed class RankedLedgerStatus {
+    [DataMember] public bool exists;
+    [DataMember] public int games;
+    [DataMember] public string dbPath;
+}
+[DataContract] internal sealed class RankedDataStatus {
+    [DataMember] public bool ready;
+    [DataMember] public string error;
+    [DataMember] public RankedCounterStatus counter;
+    [DataMember] public RankedRunesStatus runes;
+    [DataMember] public RankedInsightsStatus insights;
+    [DataMember] public RankedLedgerStatus ledger;
+}
+[DataContract] internal sealed class RankedClearLedgerResult {
+    [DataMember] public bool ready;
+    [DataMember] public bool existed;
+    [DataMember] public int cleared;
+    [DataMember] public int games;
+    [DataMember] public string dbPath;
+    [DataMember] public string error;
+}
+[DataContract] internal sealed class RankedPreviewRequest {
+    [DataMember] public string scene;
+    [DataMember] public double createdAt;
+    [DataMember] public double expiresAt;
+    [DataMember] public int ttlSeconds;
+    [DataMember] public string token;
+}
 
 internal sealed class AssistantWindow : Form {
     internal static readonly Color Paper = ColorTranslator.FromHtml("#0A151E");
@@ -233,6 +281,7 @@ internal sealed class AssistantWindow : Form {
     bool clientSeen, clientExitRequested;
     int absentSamples;
     bool loadingChoiceSettings;
+    bool rankedStatusBusy;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
     readonly ToolTip tips;
@@ -309,6 +358,33 @@ internal sealed class AssistantWindow : Form {
         };
         skin.NavSettings.Click += delegate {
             ShowChoiceSettings(ReadShortcutSettings());
+        };
+        skin.NavRanked.Click += delegate {
+            ShowChoiceSettings(ReadShortcutSettings());
+        };
+        skin.NavRankedSettings.Click += delegate {
+            ShowChoiceSettings(ReadShortcutSettings());
+        };
+        skin.NavRankedPreview.Click += async delegate {
+            await RefreshRankedDataStatus(false);
+        };
+        skin.RankedRefreshStatus.Click += async delegate {
+            await RefreshRankedDataStatus(true);
+        };
+        skin.RankedClearLedger.Click += async delegate {
+            await ClearRankedLedger();
+        };
+        skin.PreviewRankedBp.Click += delegate {
+            TriggerRankedPreview("bp", "BP 四面外侧（含下拉/符文/天敌 Ban）");
+        };
+        skin.PreviewRankedLoading.Click += delegate {
+            TriggerRankedPreview("loading", "10 人加载页（原生头像左侧无框）");
+        };
+        skin.PreviewRankedIngame.Click += delegate {
+            TriggerRankedPreview("ingame", "Tab 战绩横幅 + ~ 对线速查卡");
+        };
+        skin.PreviewRankedStop.Click += delegate {
+            TriggerRankedPreview("none", null);
         };
         skin.ChangePreference = SavePreference;
         skin.NavChoiceLight.Click += delegate { ShowChoiceSettings(ReadShortcutSettings()); };
@@ -1111,6 +1187,126 @@ internal sealed class AssistantWindow : Form {
             return ShortcutSettings.Load(Path.Combine(Program.Profile, "settings.json"));
         } catch (Exception err) { Program.Log("settings read: " + err.Message); return new ShortcutSettings(); }
     }
+    internal static void WriteRankedPreviewFile(string profileDir, string scene, int ttlSeconds = 60) {
+        string path = Path.Combine(profileDir, "ranked_preview.json");
+        if (String.IsNullOrWhiteSpace(scene) || scene == "none") {
+            if (File.Exists(path)) File.Delete(path);
+            return;
+        }
+        Directory.CreateDirectory(profileDir);
+        double now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+        int ttl = Math.Max(5, Math.Min(ttlSeconds, 300));
+        var payload = new RankedPreviewRequest {
+            scene = scene,
+            createdAt = now,
+            expiresAt = now + ttl,
+            ttlSeconds = ttl,
+            token = Guid.NewGuid().ToString("N").Substring(0, 12)
+        };
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                new DataContractJsonSerializer(typeof(RankedPreviewRequest)).WriteObject(file, payload);
+            if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+        } finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+    void TriggerRankedPreview(string scene, string label) {
+        if (preview || closing) return;
+        try {
+            if (scene == "none") {
+                WriteRankedPreviewFile(Program.Profile, "none");
+                skin.SetRankedPreviewStatus("已收起实屏预览。", false, false);
+                return;
+            }
+            if (paused) {
+                skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行状态」取消暂停后再开启实屏预览。", false, true);
+                return;
+            }
+            if (!running) {
+                skin.SetRankedPreviewStatus("浮层服务尚未就绪，请稍候（或先在「运行状态」确认助手已运行）再试。", false, true);
+                return;
+            }
+            if (gamePresent || dataUpdateBlocked) {
+                WriteRankedPreviewFile(Program.Profile, "none");
+                skin.SetRankedPreviewStatus("当前正在对局或选人中，为避免干扰实战已自动禁用实屏预览。", false, true);
+                return;
+            }
+            WriteRankedPreviewFile(Program.Profile, scene, 60);
+            skin.SetRankedPreviewStatus("已开启「" + label + "」实屏预览（60 秒自动收起，按 Esc 或点「收起预览」可随时关闭）。", true, false);
+        } catch (Exception error) {
+            Program.Log("ranked preview: " + error.Message);
+            skin.SetRankedPreviewStatus("实屏预览写入失败：" + error.Message, false, true);
+        }
+    }
+    async Task RefreshRankedDataStatus(bool manual) {
+        if (preview || closing || rankedStatusBusy) return;
+        rankedStatusBusy = true;
+        skin.RankedRefreshStatus.IsEnabled = false;
+        skin.RankedClearLedger.IsEnabled = false;
+        if (manual) skin.SetRankedLedgerFeedback("", false);
+        string report = Path.Combine(Program.Output, "ranked-status-" + Guid.NewGuid().ToString("N") + ".json");
+        try {
+            Directory.CreateDirectory(Program.Output);
+            var status = await Task.Run(delegate {
+                using (var process = job.Start(Program.PythonCommand("desktop_backend.py", "--ranked-status --report " + Program.Quote(report)))) {
+                    if (!process.WaitForExit(15000)) { process.Kill(); throw new TimeoutException("状态检测超时"); }
+                    return Program.ReadJson<RankedDataStatus>(report);
+                }
+            });
+            if (!closing && !IsDisposed) {
+                skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null);
+                if (manual) skin.SetRankedLedgerFeedback("已刷新快照与本地账本状态。", false);
+            }
+        } catch (Exception error) {
+            Program.Log("ranked status: " + error.Message);
+            if (!closing && !IsDisposed) skin.ShowRankedDataStatus(null, error.Message);
+        } finally {
+            try { File.Delete(report); } catch (Exception) { }
+            rankedStatusBusy = false;
+            if (!closing && !IsDisposed) {
+                skin.RankedRefreshStatus.IsEnabled = true;
+                skin.RankedClearLedger.IsEnabled = true;
+            }
+        }
+    }
+    async Task ClearRankedLedger() {
+        if (preview || closing || rankedStatusBusy) return;
+        rankedStatusBusy = true;
+        skin.RankedRefreshStatus.IsEnabled = false;
+        skin.RankedClearLedger.IsEnabled = false;
+        skin.SetRankedLedgerFeedback("正在清空本地黑账本…", false);
+        string report = Path.Combine(Program.Output, "ranked-clear-" + Guid.NewGuid().ToString("N") + ".json");
+        try {
+            Directory.CreateDirectory(Program.Output);
+            var result = await Task.Run(delegate {
+                using (var process = job.Start(Program.PythonCommand("desktop_backend.py", "--clear-ranked-ledger --report " + Program.Quote(report)))) {
+                    if (!process.WaitForExit(15000)) { process.Kill(); throw new TimeoutException("清空超时"); }
+                    return Program.ReadJson<RankedClearLedgerResult>(report);
+                }
+            });
+            if (!closing && !IsDisposed) {
+                if (result != null && result.ready) {
+                    string msg = !result.existed ? "本地黑账本当前为空，无需清理。"
+                        : result.cleared > 0 ? ("已清空 " + result.cleared + " 场本地对位记录。")
+                        : "本地黑账本已清空（当前 0 场记录）。";
+                    skin.SetRankedLedgerFeedback(msg, false);
+                } else {
+                    skin.SetRankedLedgerFeedback("清空失败：" + (result == null ? "未知错误" : result.error), true);
+                }
+            }
+        } catch (Exception error) {
+            Program.Log("ranked ledger clear: " + error.Message);
+            if (!closing && !IsDisposed) skin.SetRankedLedgerFeedback("清空失败：" + error.Message, true);
+        } finally {
+            try { File.Delete(report); } catch (Exception) { }
+            rankedStatusBusy = false;
+            if (!closing && !IsDisposed) {
+                skin.RankedRefreshStatus.IsEnabled = true;
+                skin.RankedClearLedger.IsEnabled = true;
+            }
+        }
+        await RefreshRankedDataStatus(false);
+    }
     void SetUpCardLayouts() {
         try {
             var index=Program.ReadJson<CardLayoutIndex>(Path.Combine(Program.Bundle,@"mvp\data\card-presets.json"));
@@ -1154,6 +1350,7 @@ internal sealed class AssistantWindow : Form {
         e.Cancel = true;
         if (closing) return;
         closing = true; running = false; pulse.Stop(); SetScreen("stopping");
+        try { WriteRankedPreviewFile(Program.Profile, "none"); } catch (Exception) { }
         StartupNotification.HideRelease();
         if (clientExitRequested) {
             Hide();

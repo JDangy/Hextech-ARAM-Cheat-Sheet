@@ -2325,6 +2325,8 @@ def main():
     status_badge = GameStatusBadge()
     game_window = ScanWindow(find_game, _window_pid, passive_choice_target)
     draft_window = DraftWindow()
+    from ranked_preview import RankedPreviewController
+    ranked_preview = RankedPreviewController(sh.mons, primary=sh.primary, log_path=SELFCHECK_LOG, log=log)
     settings = sh.settings
     hotkey = GameHotkey(read_key(hotkey_config))
     next_hotkey_check = 0
@@ -2465,6 +2467,20 @@ def main():
                 and not any(key_state(k) & 0x8000 for k in (0x11, 0x12, 0x5B, 0x5C))
             )
             capture_dormant = sh.sync_capture_dormancy(policy.state)
+            state_fresh_now = now - policy.state_at <= policy.STATE_TTL
+            preview_client = None
+            if (not in_match and not (target and target[2] == 'game')
+                    and (ranked_preview.active or ranked_preview._path.exists())):
+                preview_client = (target if target and target[2] == 'client'
+                                  else draft_window.resolve(front, tick_started))
+            preview_active = ranked_preview.tick(
+                settings=settings,
+                state=policy.state,
+                state_fresh=state_fresh_now,
+                game_present=bool(target and target[2] == 'game'),
+                client_target=preview_client,
+                now=now,
+            )
             live_route = (not capture_dormant and target and target[2] == 'game' and mode_allowed
                           and policy.state.get('state') in ('in_game', 'death')
                           and policy.state.get('gameMode') == 'KIWI'
@@ -2547,7 +2563,7 @@ def main():
                 guide.hide()
                 last_signature = None
                 pump(.02)
-                time.sleep(.10)
+                time.sleep(.02 if preview_active else .10)
                 continue
             offer_ttl = policy.OBSERVATION_TTL if policy.native_tracking else policy.STATE_TTL
             current_pick=policy.window=='OPEN' and now-policy.window_at<=offer_ttl
@@ -2648,7 +2664,7 @@ def main():
             if mode is None:
                 if sh.mode: sh.hide()
                 last_signature = None
-                delay = .04 if current_pick else .12
+                delay = .02 if preview_active else (.04 if current_pick else .12)
                 if tab_ready:
                     if not current_pick and not tab_down and HEAVY_WORK.allow():
                         guide.prime_tab(p)
@@ -2820,6 +2836,7 @@ def main():
         if getattr(sh,'draft_right',None): sh.draft_right.close()
         if getattr(sh,'comparison_panel',None):sh.comparison_panel.close()
         sh.close_ranked_panels()
+        ranked_preview.close()
 
 
 if __name__ == '__main__':

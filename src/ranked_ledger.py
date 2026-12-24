@@ -725,6 +725,29 @@ class RankedLedgerStore:
                 )
                 return [dict(row) for row in cur.fetchall()]
 
+    def total_games(self) -> int:
+        """Count total recorded ranked matchup rows across all accounts (read-only; returns 0 if DB absent)."""
+        if not self.db_path.is_file():
+            return 0
+        with self._lock:
+            try:
+                with contextlib.closing(self._connect()) as conn:
+                    row = conn.execute('SELECT COUNT(*) FROM ranked_matchups').fetchone()
+                    return int(row[0]) if row else 0
+            except sqlite3.Error:
+                return 0
+
+    def clear_all(self) -> int:
+        """Safely delete all rows in `ranked_matchups` without unlinking the DB file."""
+        if not self.db_path.is_file():
+            return 0
+        with self._lock:
+            with contextlib.closing(self._connect()) as conn:
+                cur = conn.execute('DELETE FROM ranked_matchups')
+                cleared = int(cur.rowcount or 0) if cur.rowcount is not None and cur.rowcount >= 0 else 0
+                conn.commit()
+                return cleared
+
     def query_personal_bans(
         self,
         puuid: str,
@@ -884,6 +907,7 @@ class RankedLedgerService:
         self._cached_puuid: str | None = None
         self._cached_rows: list[dict[str, Any]] = []
         self._cache_loaded: bool = False
+        self._cached_db_sig: tuple[int, int] | None = None
         self._in_flight: bool = False
         self._last_backfill_at: float = float('-inf')
         self._endgame_synced: bool = False
@@ -924,11 +948,19 @@ class RankedLedgerService:
                 self._local_puuid = puuid
                 self._cache_loaded = False
 
+    def _db_signature(self) -> tuple[int, int] | None:
+        try:
+            st = self.store.db_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _reload_cache_locked(self, puuid: str) -> list[dict[str, Any]]:
         rows = self.store.recent_records(puuid, window_games=self.window_games)
         self._cached_puuid = puuid
         self._cached_rows = rows
         self._cache_loaded = True
+        self._cached_db_sig = self._db_signature()
         return rows
 
     def cached_window_rows(self, puuid: str | None = None) -> list[dict[str, Any]]:
@@ -938,6 +970,10 @@ class RankedLedgerService:
             if not is_valid_puuid(target):
                 return []
             if self._cache_loaded and self._cached_puuid == target:
+                if self._current_phase not in ('InProgress', 'GameStart'):
+                    sig = self._db_signature()
+                    if sig != self._cached_db_sig:
+                        return list(self._reload_cache_locked(target))
                 return list(self._cached_rows)
             return list(self._reload_cache_locked(target))
 

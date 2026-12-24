@@ -125,6 +125,7 @@
       <StackPanel Margin="0,14,0,0">
      <TextBlock Text="概览" Foreground="#A09B8C" FontSize="12" Margin="19,0,0,5"/><Button x:Name="NavStatus" Content="运行状态" Style="{StaticResource Nav}" Tag="selected"/>
        <Button x:Name="NavLibrary" Content="数据库" Style="{StaticResource Nav}"/>
+       <Button x:Name="NavRanked" Content="排位模式" Style="{StaticResource Nav}"/>
      <TextBlock Text="设置与维护" Foreground="#A09B8C" FontSize="12" Margin="19,16,0,5"/>
        <Button x:Name="NavSettings" Content="助手设置" Style="{StaticResource Nav}"/>
        <Button x:Name="NavDiagnostics" Content="启动与诊断" Style="{StaticResource Nav}"/>
@@ -191,6 +192,10 @@ SOFTWARE.
        <Button x:Name="NavData" Content="数据更新" Style="{StaticResource Nav}"/>
        <Button x:Name="NavPerformance" Content="性能监测" Style="{StaticResource Nav}"/>
       </StackPanel>
+      <StackPanel Orientation="Horizontal" x:Name="RankedBar" Visibility="Collapsed">
+       <Button x:Name="NavRankedSettings" Content="排位设置" Style="{StaticResource Nav}"/>
+       <Button x:Name="NavRankedPreview" Content="数据与实屏预览" Style="{StaticResource Nav}"/>
+      </StackPanel>
       <TextBlock x:Name="SettingFeedback" Foreground="#A09B8C" VerticalAlignment="Center" HorizontalAlignment="Right"/>
      </Grid>
     </Border>
@@ -229,6 +234,52 @@ SOFTWARE.
       <Setter Property="MinHeight" Value="35"/>
       <Setter Property="MinWidth" Value="98"/>
       <Setter Property="FontSize" Value="13"/>
+     </Style>
+     <Style x:Key="SectionAction" TargetType="Button" BasedOn="{StaticResource Action}">
+      <Setter Property="MinWidth" Value="88"/><Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="12,3"/><Setter Property="FontSize" Value="13"/>
+     </Style>
+     <Style x:Key="EffectChoice" TargetType="Button" BasedOn="{StaticResource SectionAction}">
+      <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="#58492D"/>
+      <Setter Property="Foreground" Value="#C8AA6E"/>
+      <Style.Triggers>
+       <Trigger Property="Tag" Value="selected">
+        <Setter Property="BorderBrush" Value="#C8AA6E"/><Setter Property="Background" Value="#302B21"/>
+        <Setter Property="Foreground" Value="#F0E6D2"/><Setter Property="FontWeight" Value="Bold"/>
+       </Trigger>
+      </Style.Triggers>
+     </Style>
+     <Style x:Key="SettingsSection" TargetType="TextBlock" BasedOn="{StaticResource SettingsValue}">
+      <Setter Property="Foreground" Value="#C8AA6E"/><Setter Property="Margin" Value="0,0,12,0"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+     </Style>
+     <Style x:Key="SettingsRule" TargetType="Border">
+      <Setter Property="Background" Value="#49785A28"/><Setter Property="Height" Value="1"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+     </Style>
+     <Style x:Key="SettingSlider" TargetType="Slider">
+      <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Height" Value="28"/>
+      <Setter Property="TickFrequency" Value="1"/><Setter Property="IsSnapToTickEnabled" Value="True"/>
+      <Setter Property="IsMoveToPointEnabled" Value="True"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
+       <Grid Background="Transparent">
+        <Track x:Name="PART_Track" Height="24">
+         <Track.DecreaseRepeatButton><RepeatButton Command="{x:Static Slider.DecreaseLarge}" Focusable="False">
+          <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Grid Background="Transparent"><Border Background="#C8AA6E" Height="3"/></Grid></ControlTemplate></RepeatButton.Template>
+         </RepeatButton></Track.DecreaseRepeatButton>
+         <Track.Thumb><Thumb Width="14" Cursor="Hand">
+          <Thumb.Template><ControlTemplate TargetType="Thumb">
+           <Border x:Name="grip" Background="#C8AA6E" BorderBrush="#F0E6D2" BorderThickness="1" Width="12" Height="18" CornerRadius="2"/>
+           <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="grip" Property="Background" Value="#F0E6D2"/></Trigger></ControlTemplate.Triggers>
+          </ControlTemplate></Thumb.Template>
+         </Thumb></Track.Thumb>
+         <Track.IncreaseRepeatButton><RepeatButton Command="{x:Static Slider.IncreaseLarge}" Focusable="False">
+          <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Grid Background="Transparent"><Border Background="#514A3E" Height="3"/></Grid></ControlTemplate></RepeatButton.Template>
+         </RepeatButton></Track.IncreaseRepeatButton>
+        </Track>
+       </Grid>
+       <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
      </Style>
      <ControlTemplate x:Key="SettingsInspector" TargetType="Expander">
       <StackPanel>
@@ -491,54 +542,6 @@ SOFTWARE.
          </Style.Triggers>
         </Style>
        </StackPanel.Style>
-       <StackPanel.Resources>
-        <Style x:Key="SectionAction" TargetType="Button" BasedOn="{StaticResource Action}">
-         <Setter Property="MinWidth" Value="88"/><Setter Property="Height" Value="32"/>
-         <Setter Property="Padding" Value="12,3"/><Setter Property="FontSize" Value="13"/>
-        </Style>
-        <Style x:Key="EffectChoice" TargetType="Button" BasedOn="{StaticResource SectionAction}">
-         <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="#58492D"/>
-         <Setter Property="Foreground" Value="#C8AA6E"/>
-         <Style.Triggers>
-          <Trigger Property="Tag" Value="selected">
-           <Setter Property="BorderBrush" Value="#C8AA6E"/><Setter Property="Background" Value="#302B21"/>
-           <Setter Property="Foreground" Value="#F0E6D2"/><Setter Property="FontWeight" Value="Bold"/>
-          </Trigger>
-         </Style.Triggers>
-        </Style>
-        <Style x:Key="SettingsSection" TargetType="TextBlock" BasedOn="{StaticResource SettingsValue}">
-         <Setter Property="Foreground" Value="#C8AA6E"/><Setter Property="Margin" Value="0,0,12,0"/>
-         <Setter Property="VerticalAlignment" Value="Center"/>
-        </Style>
-        <Style x:Key="SettingsRule" TargetType="Border">
-         <Setter Property="Background" Value="#49785A28"/><Setter Property="Height" Value="1"/>
-         <Setter Property="VerticalAlignment" Value="Center"/>
-        </Style>
-        <Style x:Key="SettingSlider" TargetType="Slider">
-         <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Height" Value="28"/>
-         <Setter Property="TickFrequency" Value="1"/><Setter Property="IsSnapToTickEnabled" Value="True"/>
-         <Setter Property="IsMoveToPointEnabled" Value="True"/>
-         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
-          <Grid Background="Transparent">
-           <Track x:Name="PART_Track" Height="24">
-            <Track.DecreaseRepeatButton><RepeatButton Command="{x:Static Slider.DecreaseLarge}" Focusable="False">
-             <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Grid Background="Transparent"><Border Background="#C8AA6E" Height="3"/></Grid></ControlTemplate></RepeatButton.Template>
-            </RepeatButton></Track.DecreaseRepeatButton>
-            <Track.Thumb><Thumb Width="14" Cursor="Hand">
-             <Thumb.Template><ControlTemplate TargetType="Thumb">
-              <Border x:Name="grip" Background="#C8AA6E" BorderBrush="#F0E6D2" BorderThickness="1" Width="12" Height="18" CornerRadius="2"/>
-              <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="grip" Property="Background" Value="#F0E6D2"/></Trigger></ControlTemplate.Triggers>
-             </ControlTemplate></Thumb.Template>
-            </Thumb></Track.Thumb>
-            <Track.IncreaseRepeatButton><RepeatButton Command="{x:Static Slider.IncreaseLarge}" Focusable="False">
-             <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Grid Background="Transparent"><Border Background="#514A3E" Height="3"/></Grid></ControlTemplate></RepeatButton.Template>
-            </RepeatButton></Track.IncreaseRepeatButton>
-           </Track>
-          </Grid>
-          <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger></ControlTemplate.Triggers>
-         </ControlTemplate></Setter.Value></Setter>
-        </Style>
-       </StackPanel.Resources>
        <StackPanel x:Name="DraftGroup">
         <Grid Height="36">
          <TextBlock Text="选人" Style="{StaticResource SettingsTitle}"/>
@@ -589,40 +592,6 @@ SOFTWARE.
          <TextBlock Text="英雄胜率与位次" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
          <TextBlock x:Name="LoadingExample" Margin="257,0,50,0" Style="{StaticResource SettingsCopy}" Visibility="Collapsed" VerticalAlignment="Center"/>
          <CheckBox x:Name="LoadingStats" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="加载页胜率与位次"/>
-        </Grid>
-        <Border Style="{StaticResource SettingsRule}" Margin="0,10,0,15"/>
-        <TextBlock Text="排位辅助（只读）" Style="{StaticResource SettingsTitle}"/>
-        <Grid Height="44" Margin="0,6,0,0">
-         <TextBlock Text="BP 外侧 Top 3 Counter 提示" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedBpCounter" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 外侧 Top 3 Counter 提示"/>
-        </Grid>
-        <Grid Height="40">
-         <TextBlock Text="Counter 数据源" VerticalAlignment="Center" Style="{StaticResource SettingsValue}"/>
-         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-          <Button x:Name="CounterSrcDual" Content="双源校验" Style="{StaticResource EffectChoice}"/>
-          <Button x:Name="CounterSrcQq101" Content="国服 101" Style="{StaticResource EffectChoice}" Margin="10,0"/>
-          <Button x:Name="CounterSrcOpgg" Content="OP.GG" Style="{StaticResource EffectChoice}"/>
-         </StackPanel>
-        </Grid>
-        <Grid Height="44">
-         <TextBlock Text="BP 底部极简推荐符文条" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedBpRunes" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 底部极简推荐符文条"/>
-        </Grid>
-        <Grid Height="44">
-         <TextBlock Text="BP 顶边阵容体检与发力期" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedBpComp" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 顶边阵容体检与发力期"/>
-        </Grid>
-        <Grid Height="44">
-         <TextBlock Text="局内按住 ~ 对线单杀与发力期" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedMatchupCard" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位局内按住波浪键对线单杀与发力期"/>
-        </Grid>
-        <Grid Height="44">
-         <TextBlock Text="本地14分钟对位黑账本与个人推荐Ban" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedLedger" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="本地14分钟对位黑账本与个人推荐Ban"/>
-        </Grid>
-        <Grid Height="44">
-         <TextBlock Text="本地只读排位查战绩（不破匿名）" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
-         <CheckBox x:Name="RankedStats" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="本地只读排位查战绩"/>
         </Grid>
        </StackPanel>
        <StackPanel x:Name="ChoiceGroup" Visibility="Collapsed">
@@ -708,6 +677,147 @@ SOFTWARE.
         <TextBlock x:Name="ShiftPagingHint" Text="选卡或打开商店时，按 Shift + ← / → 切换套路，其他面板同步选中。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
        </StackPanel>
 
+      </StackPanel>
+      <StackPanel x:Name="RankedSettingsView" MaxWidth="600" HorizontalAlignment="Stretch" Visibility="Collapsed">
+       <StackPanel.Style>
+        <Style TargetType="StackPanel">
+         <Style.Triggers>
+          <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=ContentScroll}" Value="Visible">
+           <Setter Property="Margin" Value="17,0,0,0"/>
+          </DataTrigger>
+         </Style.Triggers>
+        </Style>
+       </StackPanel.Style>
+       <Grid Height="36">
+        <TextBlock Text="排位设置" Style="{StaticResource SettingsTitle}"/>
+        <Button x:Name="ResetRanked" Content="恢复排位默认" Style="{StaticResource SectionAction}" HorizontalAlignment="Right" AutomationProperties.Name="恢复排位默认设置"/>
+       </Grid>
+       <TextBlock Text="仅在排位模式（单双排 / 灵活排位）生效，100% 纯本地只读，局内零截屏零 OCR。修改即时保存并热加载。" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+       <DockPanel Margin="0,16,0,6">
+        <TextBlock Text="战绩与局内速查" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <Grid Margin="0,6,0,10">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="排位查战绩（纯本地 LCU 只读）" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="灵活排位选人查队友，单双排/灵活排位加载页无框战绩与局内 Tab 战绩+可见装备净值；单双排选人严守匿名零请求。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedStats" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位查战绩（纯本地 LCU 只读）"/>
+       </Grid>
+       <Grid Margin="0,4,0,8">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="局内 ~ 键 1v1 对线单杀与发力期速查卡" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="仅排位生效，按住 ~ 呼出、松开即隐，纯本地离线统计，零截屏零 OCR。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedMatchupCard" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="局内 ~ 键 1v1 对线单杀与发力期速查卡"/>
+       </Grid>
+       <DockPanel Margin="0,10,0,6">
+        <TextBlock Text="BP 外侧辅助" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <Grid Margin="0,6,0,10">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="BP 外侧 Top 3 Counter 与分路下拉" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="左右外侧斜切金属边条，点击分路按钮不抢焦点切换并联动敌方分路。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedBpCounter" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="BP 外侧 Top 3 Counter 与分路下拉"/>
+       </Grid>
+       <Grid Height="40" Margin="0,0,0,2">
+        <TextBlock Text="Counter 数据源" VerticalAlignment="Center" Style="{StaticResource SettingsValue}"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+         <Button x:Name="CounterSrcDual" Content="双源交叉校验" Style="{StaticResource EffectChoice}" ToolTip="双源交叉校验（国服 101 × OP.GG 韩服，推荐）"/>
+         <Button x:Name="CounterSrcQq101" Content="仅国服 101" Style="{StaticResource EffectChoice}" Margin="8,0" ToolTip="仅使用国服 101 对位数据"/>
+         <Button x:Name="CounterSrcOpgg" Content="仅 OP.GG 韩服" Style="{StaticResource EffectChoice}" ToolTip="仅使用 OP.GG 韩服翡翠+ 数据"/>
+        </StackPanel>
+       </Grid>
+       <TextBlock x:Name="RankedCounterSourceDesc" Text="当前：双源交叉校验（国服 101 × OP.GG 韩服，推荐）" Style="{StaticResource SettingsCopy}" Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite"/>
+       <Grid Margin="0,4,0,10">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="BP 底部极简纯图标推荐符文条" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="锁定后显示纯图标符文条，悬停看胜率差，切方案 2/3 高亮差异槽位，纯只读不写符文页。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedBpRunes" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="BP 底部极简纯图标推荐符文条"/>
+       </Grid>
+       <Grid Margin="0,4,0,8">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="BP 顶部阵容体检与发力期胶囊" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="检测全物理/全魔法/缺前排/缺开团与三段发力期对比，与天敌 Ban 位互斥不堆叠。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedBpComp" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="BP 顶部阵容体检与发力期胶囊"/>
+       </Grid>
+       <DockPanel Margin="0,10,0,6">
+        <TextBlock Text="本地对位账本" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <Grid Margin="0,6,0,4">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,18,0">
+         <TextBlock Text="纯本地前 14 分钟对位黑账本与个人天敌 Ban 位" Style="{StaticResource SettingsValue}"/>
+         <TextBlock Text="仅空闲大厅与结算页写入本地 SQLite，近 100 场滑窗 ≥3 场触发，局内零磁盘 I/O。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <CheckBox x:Name="RankedLedger" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="纯本地前 14 分钟对位黑账本与个人天敌 Ban 位"/>
+       </Grid>
+      </StackPanel>
+      <StackPanel x:Name="RankedPreviewView" MaxWidth="600" HorizontalAlignment="Stretch" Visibility="Collapsed">
+       <StackPanel.Style>
+        <Style TargetType="StackPanel">
+         <Style.Triggers>
+          <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=ContentScroll}" Value="Visible">
+           <Setter Property="Margin" Value="17,0,0,0"/>
+          </DataTrigger>
+         </Style.Triggers>
+        </Style>
+       </StackPanel.Style>
+       <Grid Height="36">
+        <TextBlock Text="数据与实屏预览" Style="{StaticResource SettingsTitle}"/>
+        <Button x:Name="RankedRefreshStatus" Content="刷新状态" Style="{StaticResource SectionAction}" HorizontalAlignment="Right" AutomationProperties.Name="刷新排位快照与本地黑账本状态"/>
+       </Grid>
+       <TextBlock Text="离线核对内置排位快照与本地黑账本记录，或在不进排位、不开训练营的情况下直接实屏验收浮窗效果。" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+       <DockPanel Margin="0,16,0,10">
+        <TextBlock Text="离线快照状态" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <UniformGrid Columns="3">
+        <StackPanel Margin="0,0,14,0">
+         <TextBlock Text="Counter 双源快照" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedCounterPatch" Text="检测中…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+         <TextBlock x:Name="RankedCounterDetail" Text="—" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <StackPanel Margin="0,0,14,0">
+         <TextBlock Text="排位符文快照" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedRunesPatch" Text="检测中…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+         <TextBlock x:Name="RankedRunesDetail" Text="—" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <StackPanel>
+         <TextBlock Text="排位洞察快照" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedInsightsPatch" Text="检测中…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+         <TextBlock x:Name="RankedInsightsDetail" Text="—" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+        </StackPanel>
+       </UniformGrid>
+       <DockPanel Margin="0,18,0,10">
+        <TextBlock Text="本地前 14 分钟黑账本" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,16,0">
+         <TextBlock x:Name="RankedLedgerCount" Text="正在读取本地账本…" Style="{StaticResource SettingsValue}"/>
+         <TextBlock x:Name="RankedLedgerPath" Text="%LOCALAPPDATA%\LOLHextechAssistant\run\ranked_ledger.db" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+         <TextBlock x:Name="RankedLedgerFeedback" Text="" Style="{StaticResource SettingsCopy}" Foreground="#0AC8B9" Margin="0,4,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <Button x:Name="RankedClearLedger" Grid.Column="1" Content="清空本地黑账本" Style="{StaticResource SectionAction}" VerticalAlignment="Top" AutomationProperties.Name="清空本地前 14 分钟对位黑账本"/>
+       </Grid>
+       <DockPanel Margin="0,20,0,10">
+        <TextBlock Text="一键实屏预览（当前真实显示器分辨率）" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <TextBlock Text="零 LCU 写操作、零截屏，直接用内置 16.24 真实快照在当前屏幕上渲染 Win32 透明分层浮窗。按 Esc、进入真实对局、点击「收起预览」或 60 秒后自动关闭。" Style="{StaticResource SettingsCopy}" Margin="0,0,0,14"/>
+       <UniformGrid Columns="2">
+        <Button x:Name="PreviewRankedBp" Content="预览 BP 四面外侧（含下拉/符文/天敌 Ban）" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,10,10" AutomationProperties.Name="预览 BP 四面外侧（含下拉/符文/天敌 Ban）"/>
+        <Button x:Name="PreviewRankedLoading" Content="预览 10 人加载页（原生头像左侧无框）" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,0,10" AutomationProperties.Name="预览 10 人加载页（原生头像左侧无框）"/>
+        <Button x:Name="PreviewRankedIngame" Content="预览 Tab 战绩横幅 + ~ 对线速查卡" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,10,0" AutomationProperties.Name="预览 Tab 战绩横幅 + ~ 对线速查卡"/>
+        <Button x:Name="PreviewRankedStop" Content="收起预览" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,0,0" AutomationProperties.Name="收起排位实屏预览"/>
+       </UniformGrid>
+       <TextBlock x:Name="RankedPreviewStatus" Text="未开启实屏预览 · 点击上方按钮可在当前屏幕直接验收渲染效果。" Style="{StaticResource SettingsCopy}" Margin="0,12,0,0" AutomationProperties.LiveSetting="Polite"/>
       </StackPanel>
      </Grid>
     </Grid>

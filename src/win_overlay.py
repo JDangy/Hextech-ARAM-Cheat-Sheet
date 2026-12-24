@@ -823,7 +823,7 @@ class Panel:
 
     def keep_above(self, other):
         """Restore the small numerator above its backing text after a HUD refresh."""
-        if not other or (foreground() != self.target_hwnd and not self._focus_matches_game(foreground())):
+        if not other or (self.over_game and foreground() != self.target_hwnd and not self._focus_matches_game(foreground())):
             return
         window = u32.GetWindow(self.hwnd, 3)  # GW_HWNDPREV
         seen = set()

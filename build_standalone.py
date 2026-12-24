@@ -36,6 +36,7 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_matchup_overlay.py',
     'mvp/vision/ranked_ledger.py',
     'mvp/vision/ranked_ban_overlay.py',
+    'mvp/vision/ranked_preview.py',
     'mvp/data/ranked-counters-dual.json',
     'mvp/data/ranked-counters-qq101.json',
     'mvp/data/ranked-counters-opgg.json',

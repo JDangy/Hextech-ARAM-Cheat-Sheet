@@ -1,0 +1,501 @@
+"""Unit tests for the standalone WPF Ranked Mode page, real-screen preview protocol,
+desktop backend status/ledger-clear actions, and ARAM/Ranked reset decoupling.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+if not any(Path(p).name == 'vision' for p in sys.path):
+    sys.path.append(str(ROOT / 'src'))
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+import build_standalone
+import desktop_backend
+import ranked_ledger as rl
+import ranked_preview as rp
+
+XAML_NS = {'x': 'http://schemas.microsoft.com/winfx/2006/xaml',
+           'w': 'http://schemas.microsoft.com/winfx/2006/xaml/presentation'}
+X_NAME = '{http://schemas.microsoft.com/winfx/2006/xaml}Name'
+
+
+def _named_descendants(node: ET.Element) -> set[str]:
+    names = set()
+    for elem in node.iter():
+        val = elem.attrib.get(X_NAME)
+        if val:
+            names.add(val)
+    return names
+
+
+def _find_by_name(root: ET.Element, target: str) -> ET.Element | None:
+    for elem in root.iter():
+        if elem.attrib.get(X_NAME) == target:
+            return elem
+    return None
+
+
+class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
+    def test_xaml_xml_structure_and_ranked_controls_migrated_cleanly(self):
+        xaml_path = ROOT / 'desktop' / 'RuneSkin.xaml'
+        tree = ET.parse(xaml_path)
+        root = tree.getroot()
+
+        all_names = _named_descendants(root)
+        # Top-level nav & sub-tabs
+        for name in (
+            'NavStatus', 'NavLibrary', 'NavRanked', 'NavSettings', 'NavDiagnostics',
+            'RankedBar', 'NavRankedSettings', 'NavRankedPreview',
+            'RankedSettingsView', 'RankedPreviewView', 'ResetRanked',
+        ):
+            self.assertIn(name, all_names, f'Missing XAML element {name}')
+
+        # All 7 ranked controls must live cleanly inside RankedSettingsView
+        ranked_settings_node = _find_by_name(root, 'RankedSettingsView')
+        self.assertIsNotNone(ranked_settings_node)
+        ranked_settings_names = _named_descendants(ranked_settings_node)
+        expected_ranked_controls = {
+            'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
+            'RankedCounterSourceDesc', 'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard',
+            'RankedLedger', 'ResetRanked',
+        }
+        self.assertTrue(expected_ranked_controls <= ranked_settings_names,
+                        f'Missing in RankedSettingsView: {expected_ranked_controls - ranked_settings_names}')
+
+        # DraftGroup must be purely ARAM settings (no ranked controls left behind)
+        draft_group = _find_by_name(root, 'DraftGroup')
+        self.assertIsNotNone(draft_group)
+        draft_names = _named_descendants(draft_group)
+        leaked = expected_ranked_controls & draft_names
+        self.assertEqual(leaked, set(), f'Ranked controls leaked in DraftGroup: {leaked}')
+
+        # All status & live-screen preview controls must live inside RankedPreviewView
+        ranked_preview_node = _find_by_name(root, 'RankedPreviewView')
+        self.assertIsNotNone(ranked_preview_node)
+        preview_names = _named_descendants(ranked_preview_node)
+        expected_preview_controls = {
+            'RankedRefreshStatus',
+            'RankedCounterPatch', 'RankedCounterDetail',
+            'RankedRunesPatch', 'RankedRunesDetail',
+            'RankedInsightsPatch', 'RankedInsightsDetail',
+            'RankedLedgerCount', 'RankedLedgerPath', 'RankedLedgerFeedback', 'RankedClearLedger',
+            'PreviewRankedBp', 'PreviewRankedLoading', 'PreviewRankedIngame', 'PreviewRankedStop',
+            'RankedPreviewStatus',
+        }
+        self.assertTrue(expected_preview_controls <= preview_names,
+                        f'Missing in RankedPreviewView: {expected_preview_controls - preview_names}')
+
+    def test_wpf_xaml_reader_load_instantiation_and_findname(self):
+        """Instantiate desktop/RuneSkin.xaml with real WPF XamlReader.Load in an STA PowerShell process."""
+        xaml_path = (ROOT / 'desktop' / 'RuneSkin.xaml').resolve()
+        pwsh = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase
+$stream = [System.IO.File]::OpenRead($env:HEXTECH_XAML_PATH)
+try {
+    $root = [System.Windows.Markup.XamlReader]::Load($stream)
+} finally {
+    $stream.Dispose()
+}
+$checks = @{
+    'NavRanked' = 'System.Windows.Controls.Button'
+    'RankedBar' = 'System.Windows.Controls.StackPanel'
+    'NavRankedSettings' = 'System.Windows.Controls.Button'
+    'NavRankedPreview' = 'System.Windows.Controls.Button'
+    'RankedSettingsView' = 'System.Windows.Controls.StackPanel'
+    'RankedPreviewView' = 'System.Windows.Controls.StackPanel'
+    'ResetRanked' = 'System.Windows.Controls.Button'
+    'RankedStats' = 'System.Windows.Controls.CheckBox'
+    'RankedBpCounter' = 'System.Windows.Controls.CheckBox'
+    'CounterSrcDual' = 'System.Windows.Controls.Button'
+    'CounterSrcQq101' = 'System.Windows.Controls.Button'
+    'CounterSrcOpgg' = 'System.Windows.Controls.Button'
+    'RankedCounterSourceDesc' = 'System.Windows.Controls.TextBlock'
+    'RankedBpRunes' = 'System.Windows.Controls.CheckBox'
+    'RankedBpComp' = 'System.Windows.Controls.CheckBox'
+    'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
+    'RankedLedger' = 'System.Windows.Controls.CheckBox'
+    'RankedRefreshStatus' = 'System.Windows.Controls.Button'
+    'RankedClearLedger' = 'System.Windows.Controls.Button'
+    'PreviewRankedBp' = 'System.Windows.Controls.Button'
+    'PreviewRankedLoading' = 'System.Windows.Controls.Button'
+    'PreviewRankedIngame' = 'System.Windows.Controls.Button'
+    'PreviewRankedStop' = 'System.Windows.Controls.Button'
+    'RankedPreviewStatus' = 'System.Windows.Controls.TextBlock'
+}
+foreach ($kv in $checks.GetEnumerator()) {
+    $el = $root.FindName($kv.Key)
+    if ($null -eq $el) { throw "FindName returned null for $($kv.Key)" }
+    if ($el.GetType().FullName -ne $kv.Value) {
+        throw "Unexpected type for $($kv.Key): $($el.GetType().FullName) != $($kv.Value)"
+    }
+}
+Write-Output 'XAML_LOAD_OK'
+"""
+        proc = subprocess.run(
+            [str(pwsh), '-NoProfile', '-NonInteractive', '-STA', '-Command', script],
+            env={**os.environ, 'HEXTECH_XAML_PATH': str(xaml_path)},
+            capture_output=True, text=True, encoding='utf-8', timeout=45,
+        )
+        self.assertEqual(proc.returncode, 0, f'WPF XamlReader.Load failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}')
+        self.assertIn('XAML_LOAD_OK', proc.stdout)
+
+    def test_dotnet_48_csc_warnaserror_compile_and_reset_decoupling(self):
+        """Compile all desktop/*.cs with .NET 4.8 csc.exe /warnaserror+ and verify ResetDraft/ResetRanked decoupling."""
+        prefs_src = (ROOT / 'desktop' / 'RunePreferences.cs').read_text(encoding='utf-8')
+        reset_draft_line = next((ln for ln in prefs_src.splitlines() if 'Button("ResetDraft")' in ln), '')
+        reset_ranked_line = next((ln for ln in prefs_src.splitlines() if 'Button("ResetRanked")' in ln), '')
+        self.assertTrue(reset_draft_line, 'ResetDraft handler not found')
+        self.assertTrue(reset_ranked_line, 'ResetRanked handler not found')
+        # ResetDraft must only touch ARAM draft/loading fields, never ranked fields
+        self.assertNotIn('ranked', reset_draft_line.lower())
+        for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
+            self.assertIn(aram_field, reset_draft_line)
+        # ResetRanked must reset all 7 ranked fields and never touch ARAM fields
+        for ranked_field in (
+            'rankedStats', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
+            'rankedMatchupCard', 'rankedLedger', 'rankedCounterSource',
+        ):
+            self.assertIn(ranked_field, reset_ranked_line)
+        for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
+            self.assertNotIn(aram_field, reset_ranked_line)
+
+        # Verify all 7 JSON keys remain 100% intact in RuneDesktop.cs
+        desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
+        for key in (
+            'ranked_stats_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
+            'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
+            'ranked_counter_source',
+        ):
+            self.assertIn(f'"{key}"', desktop_src)
+
+        # Real .NET 4.8 csc.exe /warnaserror+ compilation check
+        system = Path(os.environ['SystemRoot'])
+        framework = system / 'Microsoft.NET/Framework64/v4.0.30319'
+        metadata = system / 'System32/WinMetadata'
+        desktop_dir = ROOT / 'desktop'
+        with tempfile.TemporaryDirectory(prefix='hx-csc-test-') as tmp:
+            work = Path(tmp)
+            dummy = work / 'dummy.bin'
+            dummy.write_bytes(b'123')
+            ver = work / 'ReleaseVersion.cs'
+            ver.write_text('[assembly: System.Reflection.AssemblyInformationalVersion("0.1.93")]\n', encoding='utf-8-sig')
+            target = work / 'test-desktop.exe'
+            refs = [
+                'System.Web.Extensions.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
+                'System.Runtime.Serialization.dll', 'System.Xaml.dll', 'System.IO.Compression.dll',
+                *(str(framework / 'WPF' / (x + '.dll')) for x in
+                  ('WindowsBase', 'PresentationCore', 'PresentationFramework', 'WindowsFormsIntegration')),
+                str(framework / 'System.Runtime.dll'),
+                *(str(metadata / ('Windows.' + x + '.winmd')) for x in ('UI', 'Data', 'Foundation')),
+            ]
+            cmd = [
+                str(framework / 'csc.exe'), '/nologo', '/warnaserror+', '/nowarn:0649',
+                '/target:winexe', '/platform:x64', '/codepage:65001', '/optimize+',
+                f'/out:{target}',
+                f'/resource:{dummy},Rune.assistant.update',
+                f'/resource:{dummy},Rune.payload.zip',
+                f'/resource:{dummy},Rune.payload.id',
+                f'/resource:{dummy},Rune.league.link',
+                f'/resource:{desktop_dir / "RuneSkin.xaml"},Rune.skin.xaml',
+                f'/resource:{desktop_dir / "RuneTray.xaml"},Rune.tray.xaml',
+                *('/reference:' + r for r in refs),
+                *(str(desktop_dir / (name + '.cs')) for name in build_standalone.CS),
+                str(ver),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=60)
+            self.assertEqual(proc.returncode, 0, f'csc.exe /warnaserror+ failed:\n{proc.stdout}\n{proc.stderr}')
+            self.assertTrue(target.is_file())
+
+
+class _FakePanel:
+    _seq = 0
+
+    def __init__(self, mon, log_path=None, over_game=True, *, decorative=False):
+        _FakePanel._seq += 1
+        self.hwnd = 5000 + _FakePanel._seq
+        self.mon = mon
+        self.log_path = log_path
+        self.over_game = over_game
+        self.decorative = decorative
+        self.target_hwnd = None
+        self.target_rect = None
+        self.target_kind = None
+        self.view_kind = None
+        self.inline_anchor = None
+        self.visible = False
+        self.desired = False
+        self.last_image = None
+        self.last_hotspots = None
+        self.actions: list[str] = []
+        self.kept_above: list[int] = []
+        self.closed = False
+
+    def show_image(self, image, persistent=False, *, hotspots=None):
+        self.last_image = image
+        self.last_hotspots = hotspots
+        self.visible = True
+        self.desired = True
+        return True
+
+    def show_decoration(self, image):
+        self.last_image = image
+        self.visible = True
+        self.desired = True
+        return True
+
+    def hide(self):
+        self.visible = False
+        self.desired = False
+
+    def close(self):
+        self.hide()
+        self.closed = True
+
+    def tick(self, allow_background=False):
+        pass
+
+    def take_actions(self):
+        out, self.actions = list(self.actions), []
+        return out
+
+    def keep_above(self, other_hwnd):
+        self.kept_above.append(other_hwnd)
+
+
+class RankedPreviewProtocolAndControllerTests(unittest.TestCase):
+    def test_preview_request_write_read_ttl_expiry_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'ranked_preview.json'
+            rp.write_preview_request('bp', ttl_seconds=60, path=p, now=1000.0, token='tok1')
+            self.assertTrue(p.is_file())
+            req = rp.read_preview_request(p, now=1030.0)
+            self.assertIsNotNone(req)
+            self.assertEqual(req['scene'], 'bp')
+            self.assertEqual(req['token'], 'tok1')
+            self.assertEqual(req['expiresAt'], 1060.0)
+
+            # Expired at TTL -> returns None and deletes file
+            self.assertIsNone(rp.read_preview_request(p, now=1060.0))
+            self.assertFalse(p.exists())
+
+            # Writing 'none' clears file cleanly
+            rp.write_preview_request('loading', path=p, now=2000.0)
+            self.assertTrue(p.exists())
+            rp.write_preview_request('none', path=p, now=2001.0)
+            self.assertFalse(p.exists())
+
+            # Invalid JSON or invalid scene is cleaned up safely
+            p.write_text('{bad json', encoding='utf-8')
+            self.assertIsNone(rp.read_preview_request(p, now=2002.0))
+            self.assertFalse(p.exists())
+
+            p.write_text(json.dumps({'scene': 'unknown', 'createdAt': 2000.0, 'expiresAt': 2060.0}), encoding='utf-8')
+            self.assertIsNone(rp.read_preview_request(p, now=2005.0))
+            self.assertFalse(p.exists())
+
+    def test_live_match_mutual_exclusion_blocks_and_clears_preview(self):
+        for st in ('champ_select', 'loading', 'waiting', 'in_game', 'death'):
+            self.assertTrue(rp.is_live_match_blocking_preview({'state': st}, True))
+        self.assertTrue(rp.is_live_match_blocking_preview({'state': 'offline'}, False, game_present=True))
+        self.assertFalse(rp.is_live_match_blocking_preview({'state': 'offline'}, True, game_present=False))
+        self.assertFalse(rp.is_live_match_blocking_preview({'state': 'in_game'}, False, game_present=False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'ranked_preview.json'
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080, 'is_primary': True}
+            ctrl = rp.RankedPreviewController([mon], panel_factory=_FakePanel, path=p)
+            settings = Mock(ranked_counter_source='dual', ranked_ledger_enabled=True)
+            rp.write_preview_request('loading', path=p, now=100.0)
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                now=101.0, key_state=lambda vk: 0,
+            ))
+            self.assertTrue(ctrl.active)
+            self.assertTrue(ctrl.loading_top.visible)
+
+            # Entering a real match immediately hides preview & removes ranked_preview.json!
+            self.assertFalse(ctrl.tick(
+                settings=settings, state={'state': 'champ_select'}, state_fresh=True,
+                now=102.0, key_state=lambda vk: 0,
+            ))
+            self.assertFalse(ctrl.active)
+            self.assertFalse(ctrl.loading_top.visible)
+            self.assertFalse(p.exists())
+            ctrl.close()
+
+    def test_preview_controller_renders_all_three_scenes_interactive_and_esc_dismiss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'ranked_preview.json'
+            mon = {'left': 0, 'top': 0, 'width': 2560, 'height': 1440, 'is_primary': True}
+            ctrl = rp.RankedPreviewController([mon], panel_factory=_FakePanel, path=p)
+            settings = Mock(ranked_counter_source='dual', ranked_ledger_enabled=True)
+
+            # 1) BP scene (virtual 1280x720 centered box when LeagueClientUx not open)
+            rp.write_preview_request('bp', path=p, now=1000.0, token='bp1')
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                client_target=None, now=1001.0, key_state=lambda vk: 0, cursor_pos=(0, 0),
+            ))
+            self.assertEqual(ctrl.active_scene, 'bp')
+            for attr in ('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_top'):
+                panel = getattr(ctrl, attr)
+                self.assertIsNotNone(panel, f'Expected {attr} panel to be created')
+                self.assertTrue(panel.visible, f'Expected {attr} panel to be visible')
+                self.assertFalse(panel.over_game)
+                self.assertGreater(panel.last_image.width, 40)
+                self.assertGreater(panel.last_image.height, 20)
+
+            # Interactive lane dropdown click + rune page switch work cleanly
+            ctrl.bp_dropdown.actions.append('lane-select:middle')
+            ctrl.bp_runes.actions.append('rune-page:1')
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                client_target=None, now=1002.0, key_state=lambda vk: 0, cursor_pos=(0, 0),
+            ))
+            self.assertEqual(ctrl._manual_lanes[('theirTeam', 0)]['lane'], 'middle')
+            self.assertEqual(ctrl._rune_index, 1)
+            self.assertFalse(ctrl.bp_dropdown.visible)
+
+            # 2) BP scene attached to a real open LeagueClientUx rect
+            live_client = (8888, (400, 200, 1680, 920), 'client')
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                client_target=live_client, now=1003.0, key_state=lambda vk: 0, cursor_pos=(0, 0),
+            ))
+            self.assertEqual(ctrl.bp_left.target_hwnd, 8888)
+            self.assertEqual(ctrl.bp_left.target_rect, (400, 200, 1680, 920))
+
+            # 3) Loading scene (10-player frameless rows)
+            rp.write_preview_request('loading', path=p, now=1004.0, token='load1')
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                now=1005.0, key_state=lambda vk: 0,
+            ))
+            self.assertEqual(ctrl.active_scene, 'loading')
+            self.assertFalse(ctrl.bp_left.visible)
+            self.assertTrue(ctrl.loading_top.visible)
+            self.assertTrue(ctrl.loading_bot.visible)
+            self.assertGreater(ctrl.loading_top.last_image.width, 800)
+
+            # 4) Ingame scene (Tab ranked board + ~ 1v1 matchup card simultaneously)
+            rp.write_preview_request('ingame', path=p, now=1006.0, token='ig1')
+            self.assertTrue(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                now=1007.0, key_state=lambda vk: 0,
+            ))
+            self.assertEqual(ctrl.active_scene, 'ingame')
+            self.assertFalse(ctrl.loading_top.visible)
+            self.assertTrue(ctrl.ingame_tab.visible)
+            self.assertTrue(ctrl.ingame_matchup.visible)
+            self.assertGreater(ctrl.ingame_tab.last_image.width, 1000)
+            self.assertGreater(ctrl.ingame_matchup.last_image.width, 280)
+
+            # 5) Esc key immediately dismisses preview and deletes ranked_preview.json
+            self.assertFalse(ctrl.tick(
+                settings=settings, state={'state': 'offline'}, state_fresh=True,
+                now=1008.0, key_state=lambda vk: 0x8000 if vk == 0x1B else 0,
+            ))
+            self.assertFalse(ctrl.active)
+            self.assertFalse(ctrl.ingame_tab.visible)
+            self.assertFalse(ctrl.ingame_matchup.visible)
+            self.assertFalse(p.exists())
+            ctrl.close()
+            self.assertIsNone(ctrl.ingame_tab)
+
+    def test_overlay_main_wires_ranked_preview_and_closes_in_finally(self):
+        src = (ROOT / 'src' / 'overlay.py').read_text(encoding='utf-8')
+        self.assertIn('mvp/vision/ranked_preview.py', build_standalone.RANKED_ADDITIONS)
+        tree = ast.parse(src)
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+        try_nodes = [n for n in ast.walk(main_fn) if isinstance(n, ast.Try) and n.finalbody]
+        self.assertTrue(try_nodes)
+        finally_calls = {
+            (n.func.value.id, n.func.attr)
+            for t in try_nodes
+            for n in ast.walk(ast.Module(body=t.finalbody, type_ignores=[]))
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+        }
+        self.assertIn(('ranked_preview', 'close'), finally_calls)
+
+
+class DesktopBackendRankedStatusAndLedgerClearTests(unittest.TestCase):
+    def test_ranked_data_status_reads_1624_snapshots_and_clear_ledger_invalidates_cache(self):
+        puuid = '11111111-2222-3333-4444-555555555555'
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'ranked_ledger.db'
+            # Empty / missing DB state
+            status = desktop_backend.ranked_data_status(db_path=db)
+            self.assertTrue(status['ready'])
+            self.assertTrue(status['counter']['exists'])
+            self.assertEqual(status['counter']['patch'], '16.24')
+            self.assertGreaterEqual(status['counter']['champions'], 160)
+            self.assertGreater(status['counter']['consensus'], 0)
+            self.assertTrue(status['runes']['exists'])
+            self.assertGreaterEqual(status['runes']['champions'], 160)
+            self.assertGreater(status['runes']['pages'], 500)
+            self.assertGreater(status['runes']['icons'], 50)
+            self.assertTrue(status['insights']['exists'])
+            self.assertGreater(status['insights']['soloKills'], 1000)
+            self.assertGreater(status['insights']['itemPrices'], 100)
+            self.assertFalse(status['ledger']['exists'])
+            self.assertEqual(status['ledger']['games'], 0)
+
+            # Safe clear when DB does not exist yet
+            res_empty = desktop_backend.clear_ranked_ledger(db_path=db)
+            self.assertTrue(res_empty['ready'])
+            self.assertFalse(res_empty['existed'])
+            self.assertEqual(res_empty['cleared'], 0)
+
+            # Populate 3 rows, verify status & service cache, then clear and verify cache refresh
+            store = rl.RankedLedgerStore(db)
+            recs = [
+                {
+                    'game_id': 7000 + i, 'puuid': puuid, 'queue_id': 420,
+                    'game_creation': 1710000000000 + i * 1000, 'game_duration': 1800,
+                    'patch': '16.24', 'my_champion_id': 122, 'my_lane': 'top',
+                    'enemy_champion_id': 114, 'win': 0,
+                    'gold_diff_14': -550.0, 'cs_diff_14': -12.0, 'xp_diff_14': -220.0,
+                    'kills_14': 0, 'deaths_14': 2, 'assists_14': 0, 'enemy_deaths_14': 0,
+                    'lane_score_14': rl.compute_lane_score_14(-550.0, -12.0, -220.0),
+                    'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+                }
+                for i in range(3)
+            ]
+            self.assertEqual(store.upsert_records(recs), 3)
+
+            svc = rl.RankedLedgerService(store=store)
+            svc.set_local_puuid(puuid)
+            self.assertEqual(len(svc.cached_window_rows()), 3)
+
+            status_filled = desktop_backend.ranked_data_status(db_path=db)
+            self.assertTrue(status_filled['ledger']['exists'])
+            self.assertEqual(status_filled['ledger']['games'], 3)
+
+            res_clear = desktop_backend.clear_ranked_ledger(db_path=db)
+            self.assertTrue(res_clear['ready'])
+            self.assertTrue(res_clear['existed'])
+            self.assertEqual(res_clear['cleared'], 3)
+            self.assertEqual(res_clear['games'], 0)
+            self.assertTrue(db.is_file(), 'Clearing ledger must delete rows safely without unlinking the DB file')
+
+            # Service cache automatically picks up the cleared DB outside live match
+            self.assertEqual(svc.cached_window_rows(), [])
+            svc.close()
+
+
+if __name__ == '__main__':
+    unittest.main()
