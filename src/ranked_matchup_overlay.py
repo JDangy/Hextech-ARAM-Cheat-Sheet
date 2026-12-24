@@ -28,6 +28,8 @@ import ranked_ui_style as hx
 # Logical card dimensions at 1080p (scale = 1.0).
 CARD_WIDTH = 362
 CARD_HEIGHT = 266
+BOT_DUO_CARD_WIDTH = 398
+BOT_DUO_CARD_HEIGHT = 486
 
 # Restrained Hextech palette tokens
 HEX_MY_COLOR = hx.SEM_TEAL               # #2BC4B3 restrained Hextech teal for local player
@@ -159,6 +161,31 @@ def _draw_feathered_ribbon(
     image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (int(x0), int(y0)))
 
 
+def _draw_left_accent_wash(
+    image: Image.Image,
+    x0: int,
+    y0: int,
+    width: int,
+    height: int,
+    rgb: tuple[int, int, int] = (212, 174, 96),
+    max_alpha: int = 28,
+) -> None:
+    """Subtle left-anchored highlight bar + fading warm wash (zero hard inner box)."""
+    w = max(8, int(width))
+    h = max(6, int(height))
+    u = np.linspace(0.0, 1.0, w, dtype=np.float32)
+    fade = np.maximum(0.0, 1.0 - (u ** 0.72))
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[:, :, 0] = rgb[0]
+    arr[:, :, 1] = rgb[1]
+    arr[:, :, 2] = rgb[2]
+    arr[:, :, 3] = np.rint(np.clip(fade * max_alpha, 0, 255)).astype(np.uint8)[None, :]
+    image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (int(x0), int(y0)))
+    draw = ImageDraw.Draw(image)
+    bar_w = max(2, round(width * 0.006))
+    draw.rectangle((x0, y0 + 2, x0 + bar_w, y0 + h - 3), fill=(*hx.GOLD_BRIGHT, 235))
+
+
 def compute_matchup_card_anchor(
     viewport_width: int,
     viewport_height: int,
@@ -170,10 +197,483 @@ def compute_matchup_card_anchor(
     cw, ch = int(card_size[0]), int(card_size[1])
     margin_r = max(12, round(vw * 0.026))
     x = max(8, vw - cw - margin_r)
-    preferred_y = round(vh * 0.24)
-    max_y = max(8, round(vh * 0.66) - ch)
+    if ch > round(vh * 0.30):
+        # Taller bot-duo panoramic card sits slightly higher while keeping >= 28% bottom clearance for minimap.
+        preferred_y = round(vh * 0.16)
+        max_y = max(12, round(vh * 0.69) - ch)
+    else:
+        preferred_y = round(vh * 0.24)
+        max_y = max(8, round(vh * 0.66) - ch)
     y = max(12, min(preferred_y, max_y))
     return int(x), int(y)
+
+
+def _draw_duo_lane_section(
+    img: Image.Image,
+    matchup: dict[str, Any] | None,
+    *,
+    fallback_ally_id: int | None,
+    fallback_enemy_id: int | None,
+    lane_badge: str,
+    is_my_lane: bool,
+    top_y: int,
+    section_h: int,
+    w: int,
+    pad: int,
+    scale: float,
+) -> None:
+    """Render one compact lane matchup section (ADC vs ADC or Support vs Support) inside the bot-duo card."""
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    if is_my_lane:
+        _draw_left_accent_wash(img, max(4, px(5)), top_y + px(2), w - px(14), section_h - px(4))
+
+    draw = ImageDraw.Draw(img)
+    cx = w // 2
+    m = matchup if isinstance(matchup, dict) else {}
+    ally_id = m.get('myChampionId') or fallback_ally_id
+    enemy_id = m.get('enemyChampionId') or fallback_enemy_id
+
+    avatar_sz = max(22, px(30))
+    ring_w = max(2, round(1.6 * scale))
+    name_sz = max(10, px(12.4))
+    sub_sz = max(8, px(9.2))
+    lane_sz = max(9, px(9.8))
+    label_sz = max(8, px(9.6))
+    metric_num_sz = max(12, px(16.2))
+    metric_tag_sz = max(9, px(10.2))
+    curve_num_sz = max(9, px(10.5))
+
+    # 1. Sub-header: Ally portrait + name | VS + lane plaque | Enemy name + portrait
+    head_y = top_y + px(5)
+    hx.composite_metallic_circle(
+        img, pad, head_y, avatar_sz, _circle_portrait(ally_id, avatar_sz),
+        preset='self' if is_my_lane else 'ally', ring_width=ring_w,
+        fallback_text='?' if not ally_id else '', fallback_color=HEX_MUTED,
+    )
+    en_ax = w - pad - avatar_sz
+    hx.composite_metallic_circle(
+        img, en_ax, head_y, avatar_sz, _circle_portrait(enemy_id, avatar_sz),
+        preset='enemy', ring_width=ring_w,
+        fallback_text='?' if not enemy_id else '', fallback_color=HEX_MUTED,
+    )
+    draw = ImageDraw.Draw(img)
+
+    pill_w = max(px(30), round(hx.measure_mixed(lane_badge, lane_sz, bold=True) + px(12)))
+    center_half = max(px(18), pill_w // 2 + px(6))
+
+    ally_name_raw = (str(m.get('myChampionName') or '').strip() or _champion_name(ally_id)) if ally_id else '未匹配'
+    ally_nx = pad + avatar_sz + px(8)
+    ally_avail_w = max(px(42), (cx - center_half) - ally_nx)
+    ally_name, ally_nsz = _fit_header_name(ally_name_raw, ally_avail_w, name_sz)
+    hx.draw_mixed_text(
+        draw, ally_nx, head_y + px(9), ally_name, ally_nsz, HEX_IVORY,
+        bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    hx.draw_mixed_text(
+        draw, ally_nx, head_y + px(23), '本机' if is_my_lane else '我方', sub_sz,
+        HEX_GOLD if is_my_lane else HEX_MY_COLOR, bold=True,
+    )
+
+    enemy_name_raw = (str(m.get('enemyChampionName') or '').strip() or _champion_name(enemy_id)) if enemy_id else '未匹配'
+    enemy_nx = en_ax - px(8)
+    enemy_avail_w = max(px(42), enemy_nx - (cx + center_half))
+    enemy_name, enemy_nsz = _fit_header_name(enemy_name_raw, enemy_avail_w, name_sz)
+    hx.draw_mixed_text(
+        draw, enemy_nx, head_y + px(9), enemy_name, enemy_nsz, HEX_IVORY,
+        bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    hx.draw_mixed_text(
+        draw, enemy_nx, head_y + px(23), '敌方' if enemy_id else '暂无对位', sub_sz,
+        HEX_ENEMY_COLOR if enemy_id else HEX_MUTED, bold=True, align='right',
+    )
+
+    hx.draw_mixed_text(
+        draw, cx, head_y + px(6), 'VS', max(9, px(10.5)), HEX_GOLD,
+        bold=True, numeric_ascii=True, align='center',
+    )
+    pill_h = px(15)
+    px0 = cx - pill_w // 2
+    py0 = head_y + px(15)
+    lane_plaque = hx.render_chamfer_plaque(
+        pill_w, pill_h, max(2, px(2.8)),
+        fill_top=(14, 26, 38), fill_bot=(7, 15, 24), fill_alpha=240,
+        border_top=hx.GOLD_BRIGHT if is_my_lane else hx.GOLD_ANTIQUE,
+        border_mid=hx.GOLD_MAIN if is_my_lane else (150, 122, 68),
+        border_bot=hx.GOLD_SHADOW,
+        border_alpha=230, border_width=1, inner_groove=False, top_sheen=False,
+    )
+    img.alpha_composite(lane_plaque, (px0, py0))
+    draw = ImageDraw.Draw(img)
+    hx.draw_mixed_text(draw, cx, py0 + pill_h / 2.0, lane_badge, lane_sz, HEX_GOLD, bold=True, align='center')
+
+    # 2. Compact De-nested Dual Metrics (Solo-Kill Power | Dual-Source Matchup Delta)
+    metrics_y = head_y + avatar_sz + px(8)
+    metrics_h = px(32)
+    hx.draw_tapered_divider(
+        img, cx, metrics_y + px(2), cx, metrics_y + metrics_h - px(2),
+        color=hx.GOLD_ANTIQUE, max_alpha=125, diamond=False,
+    )
+    draw = ImageDraw.Draw(img)
+
+    solo_rate = m.get('soloKillRate')
+    solo_games = int(m.get('soloKillGames') or 0)
+    delta = m.get('matchupDelta')
+
+    l_cx = pad + (cx - pad) / 2.0
+    sk_title = f'对线单杀 · {solo_games}场' if solo_games > 0 else '对线单杀'
+    hx.draw_mixed_text(draw, l_cx, metrics_y + px(5), sk_title, label_sz, HEX_MUTED, align='center')
+    if isinstance(solo_rate, (int, float)):
+        sr = float(solo_rate)
+        if sr >= 0.515:
+            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '占优', HEX_POS
+        elif sr <= 0.485:
+            sk_num, sk_tag, sk_col = f'{(1.0 - sr) * 100:.1f}%', '敌压', HEX_NEG
+        else:
+            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '均势', HEX_IVORY
+        num_w = hx.measure_mixed(sk_num, metric_num_sz, bold=True, numeric_ascii=True)
+        tag_w = hx.measure_mixed(sk_tag, metric_tag_sz, bold=True)
+        gap_nt = px(4)
+        sx = l_cx - (num_w + gap_nt + tag_w) / 2.0
+        hx.draw_mixed_text(
+            draw, sx, metrics_y + px(22), sk_num, metric_num_sz, sk_col,
+            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        hx.draw_mixed_text(draw, sx + num_w + gap_nt, metrics_y + px(24), sk_tag, metric_tag_sz, sk_col, bold=True)
+    else:
+        hx.draw_mixed_text(draw, l_cx, metrics_y + px(22), '暂无样本', max(9, px(11.2)), HEX_MUTED,
+                           bold=True, align='center')
+
+    r_cx = cx + (w - pad - cx) / 2.0
+    hx.draw_mixed_text(draw, r_cx, metrics_y + px(5), '双源克制差', label_sz, HEX_MUTED, align='center')
+    if isinstance(delta, (int, float)):
+        d_pct = float(delta) * 100.0
+        d_num = f'{d_pct:+.1f}%' if abs(d_pct) >= 0.05 else '+0.0%'
+        if d_pct >= 0.8:
+            d_tag, d_col = '优势', HEX_POS
+        elif d_pct <= -0.8:
+            d_tag, d_col = '略劣', HEX_NEG
+        else:
+            d_tag, d_col = '均势', HEX_IVORY
+        num_w = hx.measure_mixed(d_num, metric_num_sz, bold=True, numeric_ascii=True)
+        tag_w = hx.measure_mixed(d_tag, metric_tag_sz, bold=True)
+        gap_nt = px(4)
+        sx = r_cx - (num_w + gap_nt + tag_w) / 2.0
+        hx.draw_mixed_text(
+            draw, sx, metrics_y + px(22), d_num, metric_num_sz, d_col,
+            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        hx.draw_mixed_text(draw, sx + num_w + gap_nt, metrics_y + px(24), d_tag, metric_tag_sz, d_col, bold=True)
+    else:
+        hx.draw_mixed_text(draw, r_cx, metrics_y + px(22), '暂无数据', max(9, px(11.2)), HEX_MUTED,
+                           bold=True, align='center')
+
+    # 3. Compact 3-Segment Playtime Winrate Curve (<25m / 25-35m / 35m+)
+    my_curve = m.get('myCurve') or {}
+    en_curve = m.get('enemyCurve') or {}
+    rows_spec = (('early', '<25m'), ('mid', '25-35m'), ('late', '35m+'))
+    row_start_y = metrics_y + metrics_h + px(7)
+    row_step = px(20.5)
+    lbl_w = px(48)
+    val_w = px(94)
+    bar_x0 = pad + lbl_w
+    bar_x1 = w - pad - val_w - px(8)
+    bar_span = max(30, bar_x1 - bar_x0)
+    bar_h = max(3, px(3.5))
+    mid_tick_x = bar_x0 + round(bar_span * _curve_ratio_to_bar_frac(0.50))
+
+    for idx, (bkey, blabel) in enumerate(rows_spec):
+        ry = round(row_start_y + idx * row_step)
+        row_cy = ry + px(5)
+        hx.draw_mixed_text(draw, pad, row_cy, blabel, curve_num_sz, HEX_IVORY, bold=True, numeric_ascii=True)
+
+        my_wr = my_curve.get(bkey)
+        en_wr = en_curve.get(bkey)
+        my_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and my_wr >= en_wr + 0.005
+        en_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and en_wr >= my_wr + 0.005
+
+        by1 = ry + px(1)
+        hx.draw_luminous_bar(
+            img, bar_x0, by1, bar_x1, by1 + bar_h,
+            _curve_ratio_to_bar_frac(my_wr) if isinstance(my_wr, (int, float)) else 0.0,
+            track_color=HEX_TRACK_BG,
+            bar_left=HEX_MY_BAR_LEFT if not en_leads else HEX_MY_BAR_DIM_L,
+            bar_right=HEX_MY_BAR_RIGHT if not en_leads else HEX_MY_BAR_DIM_R,
+            tip_glow=HEX_MY_TIP if not en_leads else (122, 186, 180),
+        )
+        by2 = by1 + bar_h + px(2.5)
+        hx.draw_luminous_bar(
+            img, bar_x0, by2, bar_x1, by2 + bar_h,
+            _curve_ratio_to_bar_frac(en_wr) if isinstance(en_wr, (int, float)) else 0.0,
+            track_color=HEX_TRACK_BG,
+            bar_left=HEX_ENEMY_BAR_LEFT if not my_leads else HEX_ENEMY_BAR_DIM_L,
+            bar_right=HEX_ENEMY_BAR_RIGHT if not my_leads else HEX_ENEMY_BAR_DIM_R,
+            tip_glow=HEX_ENEMY_TIP if not my_leads else (188, 134, 130),
+        )
+        draw = ImageDraw.Draw(img)
+        draw.line((mid_tick_x, by1 - 1, mid_tick_x, by2 + bar_h + 1), fill=HEX_MID_TICK, width=1)
+
+        my_s = f'{my_wr * 100:.1f}%' if isinstance(my_wr, (int, float)) else '—'
+        en_s = f'{en_wr * 100:.1f}%' if isinstance(en_wr, (int, float)) else '—'
+        vx = w - pad - val_w
+        m_adv = hx.draw_mixed_text(
+            draw, vx, row_cy, my_s, curve_num_sz, HEX_POS if my_leads else HEX_IVORY,
+            bold=True, numeric_ascii=True,
+        )
+        s_adv = hx.draw_mixed_text(
+            draw, vx + m_adv + px(3), row_cy, '/', curve_num_sz, HEX_MUTED,
+            bold=False, numeric_ascii=True,
+        )
+        hx.draw_mixed_text(
+            draw, vx + m_adv + px(6) + s_adv, row_cy, en_s, curve_num_sz,
+            HEX_NEG if en_leads else HEX_MUTED, bold=True, numeric_ascii=True,
+        )
+
+
+def _draw_bot_synergy_row(
+    img: Image.Image,
+    side_label: str,
+    side_color: tuple[int, int, int, int],
+    ring_preset: str,
+    adc_id: int | None,
+    sup_id: int | None,
+    synergy: dict[str, Any] | None,
+    *,
+    y_top: int,
+    row_h: int,
+    w: int,
+    pad: int,
+    scale: float,
+) -> None:
+    """Render one compact bot-duo synergy comparison row (Ally or Enemy)."""
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    draw = ImageDraw.Draw(img)
+    cy = y_top + row_h / 2.0
+    lbl_sz = max(9, px(10.2))
+    main_sz = max(10, px(11.4))
+    sub_sz = max(8, px(9.3))
+    delta_sz = max(10, px(11.4))
+
+    hx.draw_mixed_text(draw, pad, cy, side_label, lbl_sz, side_color, bold=True)
+    av_sz = max(16, px(22))
+    av_y = y_top + (row_h - av_sz) // 2
+    av1_x = pad + px(28)
+    av2_x = av1_x + av_sz + px(4)
+    ring_w = max(1, round(1.4 * scale))
+
+    hx.composite_metallic_circle(
+        img, av1_x, av_y, av_sz, _circle_portrait(adc_id, av_sz),
+        preset=ring_preset, ring_width=ring_w,
+        fallback_text='?' if not adc_id else '', fallback_color=HEX_MUTED,
+    )
+    hx.composite_metallic_circle(
+        img, av2_x, av_y, av_sz, _circle_portrait(sup_id, av_sz),
+        preset=ring_preset, ring_width=ring_w,
+        fallback_text='?' if not sup_id else '', fallback_color=HEX_MUTED,
+    )
+    draw = ImageDraw.Draw(img)
+
+    info_x = av2_x + av_sz + px(10)
+    if not isinstance(synergy, dict) or synergy.get('winRate') is None:
+        hx.draw_mixed_text(draw, info_x, cy, '暂无组合样本', max(9, px(10.8)), HEX_MUTED, bold=False)
+        return
+
+    wr = float(synergy['winRate']) * 100.0
+    games = int(synergy.get('games') or 0)
+    adc_wr = synergy.get('adcBaseWr')
+    sup_wr = synergy.get('supBaseWr')
+    delta_pt = float(synergy.get('synergyDelta') or 0.0) * 100.0
+    tone = str(synergy.get('tone') or 'neutral')
+    tag = str(synergy.get('label') or '配合均衡')
+
+    if tone == 'pos':
+        d_col = HEX_POS
+    elif tone == 'neg':
+        d_col = HEX_NEG
+    else:
+        d_col = HEX_IVORY
+
+    wr_txt = f'组合 {wr:.1f}%'
+    wr_adv = hx.draw_mixed_text(
+        draw, info_x, y_top + px(10), wr_txt, main_sz, HEX_IVORY,
+        bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    if games > 0:
+        hx.draw_mixed_text(
+            draw, info_x + wr_adv + px(4), y_top + px(10.5), f'({games}场)', sub_sz, HEX_MUTED,
+            bold=False, numeric_ascii=True,
+        )
+
+    if isinstance(adc_wr, (int, float)) and isinstance(sup_wr, (int, float)):
+        base_txt = f'单 {float(adc_wr) * 100:.1f}% / {float(sup_wr) * 100:.1f}%'
+    else:
+        base_txt = '单英雄基准缺失'
+    hx.draw_mixed_text(draw, info_x, y_top + px(24), base_txt, sub_sz, hx.TEXT_SECONDARY, numeric_ascii=True)
+
+    delta_txt = f'{delta_pt:+.1f}pt {tag}'
+    hx.draw_mixed_text(
+        draw, w - pad, cy, delta_txt, delta_sz, d_col,
+        bold=True, numeric_ascii=True, align='right',
+        stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+
+
+def _render_bot_duo_card(
+    card_data: dict[str, Any],
+    viewport_width: int,
+    viewport_height: int,
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """Render the panoramic Bot-Duo `~` matchup card (ADC matchup + Support matchup + Duo synergies)."""
+    scale = max(0.70, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
+
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    w = px(BOT_DUO_CARD_WIDTH)
+    h = px(BOT_DUO_CARD_HEIGHT)
+    cut = max(6, px(8.5))
+
+    img = hx.render_chamfer_plaque(
+        w,
+        h,
+        cut,
+        fill_top=hx.OBSIDIAN_TOP,
+        fill_bot=hx.OBSIDIAN_BOT,
+        fill_alpha=246,
+        border_top=hx.GOLD_SPECULAR,
+        border_mid=hx.GOLD_MAIN,
+        border_bot=hx.GOLD_SHADOW,
+        border_alpha=252,
+        border_width=max(1, px(1.2)),
+        inner_groove=True,
+        top_sheen=True,
+        diamond_top=True,
+        diamond_bottom=True,
+    ).copy()
+    draw = ImageDraw.Draw(img)
+
+    pad = px(15)
+    cx = w // 2
+    title_sz = max(10, px(13.0))
+    hint_sz = max(8, px(9.2))
+    label_sz = max(9, px(10.2))
+
+    # 1. Top Title Bar
+    title_cy = px(20)
+    title_txt = str(card_data.get('laneLabel') or '下路双人路对位')
+    tw = hx.draw_serif_display(
+        draw, cx, title_cy, title_txt, title_sz, HEX_GOLD,
+        align='center', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    flank = tw / 2.0 + px(10)
+    for sign in (-1.0, 1.0):
+        hx.draw_hex_diamond(draw, cx + sign * flank, title_cy, max(1.6, 2.0 * scale), (*hx.GOLD_MAIN, 215))
+
+    my_lane = str(card_data.get('myLane') or '')
+    role_badge = '本机·下路' if my_lane == 'bottom' else ('本机·辅助' if my_lane == 'utility' else '')
+    if role_badge:
+        hx.draw_mixed_text(draw, w - pad, title_cy, role_badge, hint_sz, HEX_MY_COLOR, bold=True, align='right')
+
+    sep0_y = px(37)
+    hx.draw_tapered_divider(
+        img, pad, sep0_y, w - pad, sep0_y,
+        color=hx.GOLD_ANTIQUE, max_alpha=185, diamond=False,
+    )
+
+    # 2. Section A — ADC vs ADC
+    sec_h = px(152)
+    sec_a_top = sep0_y + px(4)
+    _draw_duo_lane_section(
+        img,
+        card_data.get('adcMatchup'),
+        fallback_ally_id=card_data.get('allyAdcId'),
+        fallback_enemy_id=card_data.get('enemyAdcId'),
+        lane_badge='下路',
+        is_my_lane=(my_lane == 'bottom'),
+        top_y=sec_a_top,
+        section_h=sec_h,
+        w=w,
+        pad=pad,
+        scale=scale,
+    )
+
+    sep1_y = sec_a_top + sec_h + px(3)
+    hx.draw_tapered_divider(
+        img, pad, sep1_y, w - pad, sep1_y,
+        color=hx.GOLD_ANTIQUE, max_alpha=180, diamond=True, diamond_radius=max(1.8, 2.2 * scale),
+    )
+
+    # 3. Section B — Support vs Support
+    sec_b_top = sep1_y + px(4)
+    _draw_duo_lane_section(
+        img,
+        card_data.get('supportMatchup'),
+        fallback_ally_id=card_data.get('allySupportId'),
+        fallback_enemy_id=card_data.get('enemySupportId'),
+        lane_badge='辅助',
+        is_my_lane=(my_lane == 'utility'),
+        top_y=sec_b_top,
+        section_h=sec_h,
+        w=w,
+        pad=pad,
+        scale=scale,
+    )
+
+    sep2_y = sec_b_top + sec_h + px(3)
+    hx.draw_tapered_divider(
+        img, pad, sep2_y, w - pad, sep2_y,
+        color=hx.GOLD_ANTIQUE, max_alpha=180, diamond=True, diamond_radius=max(1.8, 2.2 * scale),
+    )
+
+    # 4. Section C — Bot Duo Synergy Comparison
+    syn_head_y = sep2_y + px(11)
+    draw = ImageDraw.Draw(img)
+    hx.draw_mixed_text(draw, pad, syn_head_y, '下路组合配合度', label_sz, HEX_GOLD, bold=True)
+    hx.draw_mixed_text(draw, w - pad, syn_head_y, '对比单英雄胜率基准', hint_sz, HEX_MUTED, align='right')
+
+    syn_row_h = px(34)
+    row1_y = syn_head_y + px(10)
+    _draw_bot_synergy_row(
+        img, '我方', HEX_MY_COLOR, 'ally',
+        card_data.get('allyAdcId'), card_data.get('allySupportId'),
+        card_data.get('allySynergy'),
+        y_top=row1_y, row_h=syn_row_h, w=w, pad=pad, scale=scale,
+    )
+
+    mid_syn_y = row1_y + syn_row_h + px(2)
+    hx.draw_tapered_divider(
+        img, pad + px(28), mid_syn_y, w - pad, mid_syn_y,
+        color=(136, 120, 84), max_alpha=80, diamond=False,
+    )
+
+    row2_y = mid_syn_y + px(2)
+    _draw_bot_synergy_row(
+        img, '敌方', HEX_ENEMY_COLOR, 'enemy',
+        card_data.get('enemyAdcId'), card_data.get('enemySupportId'),
+        card_data.get('enemySynergy'),
+        y_top=row2_y, row_h=syn_row_h, w=w, pad=pad, scale=scale,
+    )
+
+    # 5. Footer: compact legend + release hint
+    draw = ImageDraw.Draw(img)
+    foot_y = h - px(11)
+    dr = max(2.0, 2.3 * scale)
+    hx.draw_hex_diamond(draw, pad + dr, foot_y, dr, HEX_MY_COLOR)
+    w_my = hx.draw_mixed_text(draw, pad + px(8), foot_y, '我方', hint_sz, HEX_MUTED)
+    en_dx = pad + px(16) + w_my
+    hx.draw_hex_diamond(draw, en_dx + dr, foot_y, dr, HEX_ENEMY_COLOR)
+    hx.draw_mixed_text(draw, en_dx + px(8), foot_y, '敌方', hint_sz, HEX_MUTED)
+
+    hx.draw_mixed_text(
+        draw, w - pad, foot_y, '松开 ~ 隐藏', hint_sz, (138, 134, 122, 210),
+        bold=False, align='right',
+    )
+
+    anchor = compute_matchup_card_anchor(viewport_width, viewport_height, (w, h))
+    return img, anchor
 
 
 def render_matchup_card(
@@ -181,13 +681,19 @@ def render_matchup_card(
     viewport_width: int,
     viewport_height: int,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render the in-game Ranked `~` 1v1 matchup & power-spike card (de-nested Hextech craft).
+    """Render the in-game Ranked `~` matchup card (`solo` 1v1 or `bot_duo` panoramic card).
 
     Returns `(image, (anchor_x, anchor_y))` relative to the game viewport, or `None`.
     """
-    if not isinstance(card_data, dict) or not card_data.get('myChampionId'):
+    if not isinstance(card_data, dict):
         return None
     if viewport_width < 640 or viewport_height < 480:
+        return None
+    if card_data.get('kind') == 'bot_duo':
+        if not (card_data.get('myChampionId') or card_data.get('allyAdcId') or card_data.get('allySupportId')):
+            return None
+        return _render_bot_duo_card(card_data, viewport_width, viewport_height)
+    if not card_data.get('myChampionId'):
         return None
 
     scale = max(0.70, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
@@ -498,6 +1004,8 @@ def render_matchup_card(
 
 
 __all__ = [
+    'BOT_DUO_CARD_HEIGHT',
+    'BOT_DUO_CARD_WIDTH',
     'CARD_HEIGHT',
     'CARD_WIDTH',
     'compute_matchup_card_anchor',

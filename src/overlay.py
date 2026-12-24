@@ -338,6 +338,7 @@ class Shower:
         self.ranked_bp_rune_hover = None
         self.ranked_bp_manual_lanes = {}
         self.ranked_bp_final_lanes = None
+        self.ranked_loading_roster_cache = None
         self.ranked_bp_open_menu = None
         self.ranked_bp_hover_item = None
         self.ranked_bp_hover_btn = None
@@ -1533,15 +1534,21 @@ class Shower:
             _my_c = counters.get('myTeam') or []
             _their_c = counters.get('theirTeam') or []
             _self_slot = next((s for s in _my_c if isinstance(s, dict) and s.get('isSelf') and s.get('locked')), None)
+            _ally_lanes = {
+                int(s['championId']): s['lane']
+                for s in _my_c
+                if isinstance(s, dict) and s.get('locked') and s.get('championId') and s.get('lane')
+            }
             _enemy_lanes = {
                 int(s['championId']): s['lane']
                 for s in _their_c
                 if isinstance(s, dict) and s.get('locked') and s.get('championId') and s.get('lane')
             }
-            if _self_slot or _enemy_lanes:
+            if _self_slot or _ally_lanes or _enemy_lanes:
                 self.ranked_bp_final_lanes = {
                     'myChampionId': int(_self_slot['championId']) if (_self_slot and _self_slot.get('championId')) else None,
                     'myLane': _self_slot.get('lane') if _self_slot else None,
+                    'allyLanes': _ally_lanes,
                     'enemyLanes': _enemy_lanes,
                 }
 
@@ -1676,21 +1683,47 @@ class Shower:
                                          counters.get('theirTeam') or [],
                                          force=force, focused=focused, analysis=comp_analysis)
 
+    def _resolve_match_lanes(self, state, match_snap, live_pl):
+        from ranked_insights import resolve_authoritative_match_lanes
+
+        hero_id = state.get('heroId') if isinstance(state, dict) else None
+        bp_lanes = getattr(self, 'ranked_bp_final_lanes', None)
+        if isinstance(bp_lanes, dict) and hero_id and bp_lanes.get('myChampionId') not in (None, hero_id):
+            bp_lanes = None
+        loading_roster = (state.get('loadingRoster') if isinstance(state, dict) else None) or getattr(
+            self, 'ranked_loading_roster_cache', None
+        )
+        return resolve_authoritative_match_lanes(
+            hero_id,
+            live_playerlist=live_pl,
+            match_snapshot=match_snap,
+            loading_roster=loading_roster,
+            bp_lanes=bp_lanes,
+        )
+
     def refresh_ranked_loading(self, owner, ev, *, force=False):
+        from ranked_insights import apply_authoritative_lanes_to_teams
         from ranked_stats_views import render_loading_ranked_row
 
         if not _is_ranked_event(ev) or not getattr(self.settings, 'ranked_stats_enabled', True):
             self.clear_ranked_loading()
             return
+        if isinstance(ev.get('loadingRoster'), dict):
+            self.ranked_loading_roster_cache = ev['loadingRoster']
         rect = getattr(owner, 'target_rect', None)
         if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
             self.clear_ranked_loading()
             return
+        svc = self._ranked_stats_service()
         sig = (owner.target_hwnd, ev.get('queueId'), ev.get('heroId'))
-        snapshot = self._ranked_stats_service().request_match(sig, self_champion_id=ev.get('heroId'))
+        snapshot = svc.request_match(sig, self_champion_id=ev.get('heroId'))
         if not snapshot or snapshot.get('phase') != 'match':
             return
-        teams = (snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [])
+        resolved = self._resolve_match_lanes(ev, snapshot, svc.current_live_playerlist())
+        team_one, team_two = apply_authoritative_lanes_to_teams(
+            snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
+        )
+        teams = (team_one, team_two)
         if not any(teams):
             return
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
@@ -1725,6 +1758,7 @@ class Shower:
         self.ranked_loading_key = key
 
     def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True):
+        from ranked_insights import apply_authoritative_lanes_to_teams
         from ranked_stats_views import render_tab_ranked_board
 
         if (not focused or not tab_held or not fresh
@@ -1743,12 +1777,15 @@ class Shower:
         item_gold = svc.request_live_item_gold(min_interval=1.5)
         if not snapshot or snapshot.get('phase') != 'match':
             return
-        team_one = snapshot.get('teamOne') or []
-        team_two = snapshot.get('teamTwo') or []
+        live_pl = svc.current_live_playerlist()
+        resolved = self._resolve_match_lanes(state, snapshot, live_pl)
+        team_one, team_two = apply_authoritative_lanes_to_teams(
+            snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
+        )
         if not team_one and not team_two:
             return
         stats_sig = tuple(
-            tuple((p.get('championId'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
+            tuple((p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
             for side in (team_one, team_two)
         )
         gold_sig = (
@@ -1779,8 +1816,8 @@ class Shower:
             self.ranked_tab_key = key
 
     def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
-        """Show compact 1v1 lane matchup solo-kill & power-spike card ONLY while holding `~` in Ranked."""
-        from ranked_insights import build_matchup_card_data, resolve_ingame_lane_opponent
+        """Show compact solo 1v1 or bot-duo panoramic matchup card ONLY while holding `~` in Ranked."""
+        from ranked_insights import build_ranked_matchup_card
         from ranked_matchup_overlay import render_matchup_card
 
         if (not focused or not tilde_held or not fresh
@@ -1802,22 +1839,22 @@ class Shower:
         if not match_snap or match_snap.get('phase') != 'match':
             match_snap = svc.request_match((owner.target_hwnd, state.get('queueId'), hero_id),
                                            self_champion_id=hero_id)
-        bp_lanes = getattr(self, 'ranked_bp_final_lanes', None)
-        if isinstance(bp_lanes, dict) and bp_lanes.get('myChampionId') not in (None, hero_id):
-            bp_lanes = None
-        resolved = resolve_ingame_lane_opponent(
-            hero_id,
-            live_playerlist=live_pl,
-            bp_lanes=bp_lanes,
-            match_snapshot=match_snap,
-        )
-        enemy_id = resolved.get('enemyChampionId')
-        lane = resolved.get('lane')
-        key = (owner.target_hwnd, tuple(rect), hero_id, enemy_id, lane)
+        resolved = self._resolve_match_lanes(state, match_snap, live_pl)
+        my_lane = resolved.get('myLane')
+        allies_by_lane = resolved.get('alliesByLane') or {}
+        enemies_by_lane = resolved.get('enemiesByLane') or {}
+        if my_lane in ('bottom', 'utility'):
+            key = (
+                owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
+                allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
+                enemies_by_lane.get('bottom'), enemies_by_lane.get('utility'),
+            )
+        else:
+            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane)
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
-        card_data = build_matchup_card_data(hero_id, enemy_id, lane)
+        card_data = build_ranked_matchup_card(hero_id, resolved_lanes=resolved)
         rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1])
         if rendered is None:
             self.hide_ranked_matchup()
@@ -2556,9 +2593,14 @@ def main():
                     guide.identity = None
                     sh.draft_choice = None
                     sh.ranked_bp_final_lanes = None
+                    sh.ranked_loading_roster_cache = None
                     status_badge.ended_at = now
             for event in state_tail.read():
                 policy.update_state(event, now)
+                if isinstance(event.get('loadingRoster'), dict):
+                    sh.ranked_loading_roster_cache = event['loadingRoster']
+                elif event.get('state') in ('offline', 'champ_select'):
+                    sh.ranked_loading_roster_cache = None
                 sh.sync_ranked_ledger_phase(policy.state)
                 if sh.draft_choice:
                     sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)

@@ -889,5 +889,394 @@ class BlindReviewOverlayRegressionsTests(unittest.TestCase):
             sh.ranked_bp_left.show_decoration.assert_not_called()
 
 
+class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
+    def _sample_bot_insights(self):
+        return ri.build_insights_snapshot(
+            {
+                # ADCs: Jinx (222), Lucian (236)
+                222: {
+                    'id': 222, 'primaryLane': 'bottom',
+                    'tags': {'damage': 'ad', 'frontline': False, 'engage': False},
+                    'lanes': {'bottom': {
+                        'curve': {'early': 0.486, 'mid': 0.514, 'late': 0.542},
+                        'soloKills': {'236': {'rate': 0.448, 'games': 210, 'winRate': 0.512}},
+                    }},
+                },
+                236: {
+                    'id': 236, 'primaryLane': 'bottom',
+                    'tags': {'damage': 'ad', 'frontline': False, 'engage': False},
+                    'lanes': {'bottom': {
+                        'curve': {'early': 0.526, 'mid': 0.498, 'late': 0.474},
+                    }},
+                },
+                # Supports: Braum (201), Lulu (117), Thresh (412)
+                201: {
+                    'id': 201, 'primaryLane': 'utility',
+                    'tags': {'damage': 'ap', 'frontline': True, 'engage': True},
+                    'lanes': {'utility': {
+                        'curve': {'early': 0.504, 'mid': 0.518, 'late': 0.524},
+                        'soloKills': {'117': {'rate': 0.538, 'games': 128, 'winRate': 0.522}},
+                    }},
+                },
+                117: {
+                    'id': 117, 'primaryLane': 'utility',
+                    'tags': {'damage': 'ap', 'frontline': False, 'engage': False},
+                    'lanes': {'utility': {
+                        'curve': {'early': 0.494, 'mid': 0.506, 'late': 0.522},
+                    }},
+                },
+                412: {
+                    'id': 412, 'primaryLane': 'utility',
+                    'tags': {'damage': 'ap', 'frontline': True, 'engage': True},
+                    'lanes': {'utility': {
+                        'curve': {'early': 0.515, 'mid': 0.505, 'late': 0.495},
+                    }},
+                },
+                # Solo laners: Darius (122), Pantheon (80)
+                122: {
+                    'id': 122, 'primaryLane': 'top',
+                    'tags': {'damage': 'ad', 'frontline': True, 'engage': False},
+                    'lanes': {'top': {
+                        'curve': {'early': 0.525, 'mid': 0.502, 'late': 0.488},
+                        'soloKills': {'80': {'rate': 0.541, 'games': 160, 'winRate': 0.518}},
+                    }},
+                },
+                80: {
+                    'id': 80, 'primaryLane': 'top',
+                    'tags': {'damage': 'ad', 'frontline': True, 'engage': True},
+                    'lanes': {'top': {
+                        'curve': {'early': 0.540, 'mid': 0.500, 'late': 0.460},
+                    }},
+                },
+            },
+            bot_synergies=ri.merge_bot_synergies(
+                [
+                    {'adcId': 222, 'supportId': 201, 'winRate': 0.5957, 'games': 94},
+                    {'adcId': 236, 'supportId': 117, 'winRate': 0.4780, 'games': 110},
+                    {'adcId': 222, 'supportId': 412, 'winRate': 0.5190, 'games': 559},
+                ],
+                adc_base_wrs={222: 0.5090, 236: 0.5090},
+                sup_base_wrs={201: 0.5150, 117: 0.5080, 412: 0.5050},
+            ),
+        )
+
+    def test_authoritative_loading_and_2999_lanes_override_wrong_bp_guesses(self):
+        """Official gameflow selectedPosition & 2999 position strictly override wrong BP lane guesses."""
+        import game_states
+        import ranked_stats as rs
+
+        # BP guessed wrong: enemy Pantheon (80) was guessed as 'utility', enemy Thresh (412) as 'top',
+        # and local player (122) had stale BP lane 'jungle' after a last-second role swap!
+        wrong_bp = {
+            'myChampionId': 122,
+            'myLane': 'jungle',
+            'allyLanes': {122: 'jungle', 64: 'top', 103: 'middle', 222: 'bottom', 201: 'utility'},
+            'enemyLanes': {80: 'utility', 59: 'jungle', 61: 'middle', 236: 'bottom', 412: 'top'},
+        }
+        # 1. Loading gameflow session reveals official selectedPosition (Pantheon is TOP, Thresh is UTILITY, I am TOP!)
+        gameflow = {
+            'phase': 'GameStart',
+            'gameData': {
+                'queue': {'id': 420, 'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'},
+                'teamOne': [
+                    {'championId': 122, 'selectedPosition': 'TOP', 'riotId': 'Me#KR1'},
+                    {'championId': 64, 'selectedPosition': 'JUNGLE'},
+                    {'championId': 103, 'selectedPosition': 'MIDDLE'},
+                    {'championId': 222, 'selectedPosition': 'BOTTOM'},
+                    {'championId': 201, 'selectedPosition': 'UTILITY'},
+                ],
+                'teamTwo': [
+                    {'championId': 80, 'selectedPosition': 'TOP'},
+                    {'championId': 59, 'selectedPosition': 'JUNGLE'},
+                    {'championId': 61, 'selectedPosition': 'MIDDLE'},
+                    {'championId': 236, 'selectedPosition': 'BOTTOM'},
+                    {'championId': 412, 'selectedPosition': 'UTILITY'},
+                ],
+            },
+        }
+        res_gf = ri.resolve_authoritative_match_lanes(
+            122, gameflow_session=gameflow, bp_lanes=wrong_bp,
+        )
+        self.assertTrue(res_gf['authoritative'])
+        self.assertEqual(res_gf['source'], 'gameflow')
+        self.assertEqual(res_gf['myLane'], 'top')
+        self.assertEqual(res_gf['enemyChampionId'], 80)
+        self.assertEqual(res_gf['enemiesByLane']['top'], 80)
+        self.assertEqual(res_gf['enemiesByLane']['utility'], 412)
+
+        # 2. Live 2999 playerlist overrides even gameflow if players swapped after loading!
+        live_pl = [
+            {'championId': 122, 'team': 'ORDER', 'position': 'TOP', 'riotId': 'Me#KR1'},
+            {'championId': 64, 'team': 'ORDER', 'position': 'JUNGLE'},
+            {'championId': 103, 'team': 'ORDER', 'position': 'MIDDLE'},
+            {'championId': 222, 'team': 'ORDER', 'position': 'BOTTOM'},
+            {'championId': 201, 'team': 'ORDER', 'position': 'UTILITY'},
+            {'championId': 80, 'team': 'CHAOS', 'position': 'MIDDLE'},  # swapped to mid in 2999
+            {'championId': 61, 'team': 'CHAOS', 'position': 'TOP'},     # swapped to top in 2999
+            {'championId': 59, 'team': 'CHAOS', 'position': 'JUNGLE'},
+            {'championId': 236, 'team': 'CHAOS', 'position': 'BOTTOM'},
+            {'championId': 412, 'team': 'CHAOS', 'position': 'UTILITY'},
+        ]
+        res_live = ri.resolve_authoritative_match_lanes(
+            122, live_playerlist=live_pl, gameflow_session=gameflow, bp_lanes=wrong_bp,
+        )
+        self.assertTrue(res_live['authoritative'])
+        self.assertEqual(res_live['source'], 'live_2999')
+        self.assertEqual(res_live['enemiesByLane']['top'], 61)
+        self.assertEqual(res_live['enemiesByLane']['middle'], 80)
+        self.assertEqual(res_live['enemyChampionId'], 61)
+
+        # extract_gameflow_players also prefers live 2999 position over gameflow selectedPosition!
+        extracted = rs.extract_gameflow_players(gameflow, live_playerlist=live_pl, self_champion_id=122)
+        t2_by_cid = {p['championId']: p['position'] for p in extracted['teamTwo']}
+        self.assertEqual(t2_by_cid[61], 'top')
+        self.assertEqual(t2_by_cid[80], 'middle')
+
+        # gameflow_roster attaches allyLanes/enemyLanes when selectedPosition is present
+        roster = game_states.gameflow_roster(
+            gameflow,
+            {'selfChampionId': 122, 'team': [{'championId': cid} for cid in (122, 64, 103, 222, 201)]},
+        )
+        self.assertEqual(roster['allyLanes'][122], 'top')
+        self.assertEqual(roster['enemyLanes'][80], 'top')
+        self.assertEqual(roster['enemyLanes'][412], 'utility')
+
+        # 3. Graceful fallback to BP lanes when official positions are absent (e.g. custom mode)
+        res_fb = ri.resolve_authoritative_match_lanes(122, bp_lanes=wrong_bp)
+        self.assertFalse(res_fb['authoritative'])
+        self.assertEqual(res_fb['source'], 'bp_fallback')
+        self.assertEqual(res_fb['myLane'], 'jungle')
+        self.assertEqual(res_fb['enemyChampionId'], 59)
+
+        # 4. Tab equipment gold + overlay ~ card both synchronize to authoritative lanes!
+        t1_raw = [{'championId': 122, 'position': 'jungle', 'status': 'hidden'},
+                  {'championId': 64, 'position': 'top', 'status': 'hidden'}]
+        t2_raw = [{'championId': 80, 'position': 'utility', 'status': 'hidden'},
+                  {'championId': 412, 'position': 'top', 'status': 'hidden'}]
+        t1_auth, t2_auth = ri.apply_authoritative_lanes_to_teams(t1_raw, t2_raw, res_gf)
+        self.assertEqual(t1_auth[0]['position'], 'top')
+        self.assertEqual(t2_auth[0]['position'], 'top')
+        self.assertEqual(t2_auth[1]['position'], 'utility')
+        # Tab lane-opponent lookup now pairs Darius (top) against Pantheon (top), NOT Thresh!
+        self.assertEqual(stats_ui._find_lane_opponent(t1_auth[0], t2_auth, 0)['championId'], 80)
+
+    def test_bot_synergy_parsing_merging_filtering_and_delta_labels(self):
+        """OP.GG botSynergies parser filters non-complementary lanes & small samples, deduplicates by max games."""
+        adc_payload = {
+            'data': [
+                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 201, 'synergy_position': 'SUPPORT', 'play': 94, 'win': 56},
+                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 412, 'synergy_position': 'SUPPORT', 'play': 559, 'win': 297},
+                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 902, 'synergy_position': 'SUPPORT', 'play': 20, 'win': 14},  # < 30 filtered!
+                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 3, 'synergy_position': 'MID', 'play': 102, 'win': 45},        # MID filtered!
+            ]
+        }
+        sup_payload = {
+            'data': [
+                # Bidirectional duplicate with smaller sample (80 < 94) -> must keep 94!
+                {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 222, 'synergy_position': 'ADC', 'play': 80, 'win': 40},
+                # Unique pair from support side (Lucian + Braum)
+                {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 236, 'synergy_position': 'ADC', 'play': 120, 'win': 56},
+                # Non-ADC partner filtered!
+                {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 64, 'synergy_position': 'JUNGLE', 'play': 200, 'win': 110},
+            ]
+        }
+        rows = (
+            ri.parse_opgg_bot_synergies(222, 'bottom', adc_payload, min_games=30)
+            + ri.parse_opgg_bot_synergies(201, 'utility', sup_payload, min_games=30)
+        )
+        merged = ri.merge_bot_synergies(
+            rows,
+            adc_base_wrs={222: 0.5090, 236: 0.5090},
+            sup_base_wrs={201: 0.5150, 412: 0.5050},
+            min_games=30,
+        )
+        self.assertEqual(set(merged.keys()), {'222:201', '222:412', '236:201'})
+        # Larger bidirectional sample kept (94 vs 80)
+        self.assertEqual(merged['222:201']['games'], 94)
+        self.assertAlmostEqual(merged['222:201']['winRate'], 56 / 94, places=4)
+        self.assertAlmostEqual(merged['222:201']['expectedWr'], 0.5240, places=4)
+        self.assertAlmostEqual(merged['222:201']['synergyDelta'], round(56 / 94 - 0.5240, 4), places=4)
+
+        snap = ri.build_insights_snapshot({}, bot_synergies=merged)
+        pos_syn = ri.lookup_bot_synergy(snap, 222, 201)
+        self.assertEqual(pos_syn['label'], '相得益彰')
+        self.assertEqual(pos_syn['tone'], 'pos')
+
+        neg_syn = ri.lookup_bot_synergy(snap, 236, 201)
+        self.assertEqual(neg_syn['label'], '配合偏弱')
+        self.assertEqual(neg_syn['tone'], 'neg')
+
+        mid_syn = ri.lookup_bot_synergy(snap, 222, 412)
+        # 297/559 = 0.5313, expected = 0.509 + 0.505 - 0.5 = 0.514 -> delta = +0.0173 >= 0.015 -> 相得益彰
+        self.assertEqual(mid_syn['label'], '相得益彰')
+        self.assertIsNone(ri.lookup_bot_synergy(snap, 222, 999))
+
+    def test_bot_duo_card_for_adc_and_support_vs_solo_card_for_top_and_rendering(self):
+        """ADC & Support trigger kind='bot_duo' with both matchups & synergies; Top keeps kind='solo'."""
+        insights = self._sample_bot_insights()
+        counter_snap = {
+            'schemaVersion': 1, 'source': 'dual',
+            'champions': {
+                '236': {'id': 236, 'lanes': {'bottom': {'counters': [{'championId': 222, 'delta': 0.014}]}}},
+                '117': {'id': 117, 'lanes': {'utility': {'counters': [{'championId': 201, 'delta': 0.019}]}}},
+                '80': {'id': 80, 'lanes': {'top': {'counters': [{'championId': 122, 'delta': 0.012}]}}},
+            },
+        }
+        live_pl = [
+            {'championId': 122, 'team': 'ORDER', 'position': 'TOP'},
+            {'championId': 64, 'team': 'ORDER', 'position': 'JUNGLE'},
+            {'championId': 103, 'team': 'ORDER', 'position': 'MIDDLE'},
+            {'championId': 222, 'team': 'ORDER', 'position': 'BOTTOM'},
+            {'championId': 201, 'team': 'ORDER', 'position': 'UTILITY'},
+            {'championId': 80, 'team': 'CHAOS', 'position': 'TOP'},
+            {'championId': 59, 'team': 'CHAOS', 'position': 'JUNGLE'},
+            {'championId': 61, 'team': 'CHAOS', 'position': 'MIDDLE'},
+            {'championId': 236, 'team': 'CHAOS', 'position': 'BOTTOM'},
+            {'championId': 117, 'team': 'CHAOS', 'position': 'UTILITY'},
+        ]
+
+        # 1. Local player is ADC (Jinx 222) -> bot_duo with myLane='bottom'
+        adc_card = ri.build_ranked_matchup_card(
+            222, live_playerlist=live_pl, insights=insights, counter_snapshot=counter_snap,
+        )
+        self.assertEqual(adc_card['kind'], 'bot_duo')
+        self.assertEqual(adc_card['myLane'], 'bottom')
+        self.assertEqual(adc_card['adcMatchup']['myChampionId'], 222)
+        self.assertEqual(adc_card['adcMatchup']['enemyChampionId'], 236)
+        self.assertEqual(adc_card['supportMatchup']['myChampionId'], 201)
+        self.assertEqual(adc_card['supportMatchup']['enemyChampionId'], 117)
+        self.assertEqual(adc_card['allySynergy']['label'], '相得益彰')
+        self.assertEqual(adc_card['enemySynergy']['label'], '配合偏弱')
+
+        # 2. Local player is Support (Braum 201) -> bot_duo with myLane='utility'
+        sup_card = ri.build_ranked_matchup_card(
+            201, live_playerlist=live_pl, insights=insights, counter_snapshot=counter_snap,
+        )
+        self.assertEqual(sup_card['kind'], 'bot_duo')
+        self.assertEqual(sup_card['myLane'], 'utility')
+        self.assertEqual(sup_card['adcMatchup']['myChampionId'], 222)
+        self.assertEqual(sup_card['supportMatchup']['myChampionId'], 201)
+
+        # 3. Local player is Top (Darius 122) -> stays kind='solo' (zero regression!)
+        top_card = ri.build_ranked_matchup_card(
+            122, live_playerlist=live_pl, insights=insights, counter_snapshot=counter_snap,
+        )
+        self.assertEqual(top_card['kind'], 'solo')
+        self.assertEqual(top_card['myChampionId'], 122)
+        self.assertEqual(top_card['enemyChampionId'], 80)
+
+        # 4. Render bot_duo card at 1080p & 2K — non-empty, safe right-side zone, no exceptions
+        for vw, vh in ((1920, 1080), (2560, 1440)):
+            rendered_adc = matchup_ui.render_matchup_card(adc_card, vw, vh)
+            rendered_sup = matchup_ui.render_matchup_card(sup_card, vw, vh)
+            self.assertIsNotNone(rendered_adc)
+            self.assertIsNotNone(rendered_sup)
+            img_a, (ax, ay) = rendered_adc
+            img_s, _ = rendered_sup
+            self.assertGreater(ax, vw // 2)
+            self.assertLessEqual(ay + img_a.height, round(vh * 0.72))
+            # Highlighted local lane differs visually between bottom & utility
+            self.assertNotEqual(img_a.tobytes(), img_s.tobytes())
+
+        # 5. Niche duo missing sample degrades silently to '暂无组合样本' without error
+        niche_card = dict(adc_card, allySynergy=None, enemySynergy=None)
+        captured: list[str] = []
+        orig_draw = matchup_ui.hx.draw_mixed_text
+
+        def _spy_draw(draw, x, cy, text, *args, **kwargs):
+            captured.append(text)
+            return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+        with patch.object(matchup_ui.hx, 'draw_mixed_text', side_effect=_spy_draw):
+            rendered_niche = matchup_ui.render_matchup_card(niche_card, 1920, 1080)
+        self.assertIsNotNone(rendered_niche)
+        self.assertEqual(captured.count('暂无组合样本'), 2)
+
+    def test_overlay_tab_and_matchup_both_switch_to_authoritative_lanes_in_game(self):
+        """End-to-end Shower.refresh_ranked_tab & refresh_ranked_matchup use authoritative 2999 lanes over BP."""
+        insights = self._sample_bot_insights()
+        with patch.dict(sys.modules, _overlay_stubs()):
+            import overlay
+            from playbook_overlay import GamePreferences
+
+            sh = object.__new__(overlay.Shower)
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+            sh.settings = GamePreferences(ranked_stats_enabled=True, ranked_matchup_card_enabled=True)
+            sh.ranked_bp_final_lanes = {
+                'myChampionId': 222,
+                'myLane': 'middle',  # Stale/wrong BP lane!
+                'allyLanes': {222: 'middle', 201: 'top'},
+                'enemyLanes': {236: 'top', 117: 'middle'},
+            }
+            sh.ranked_loading_roster_cache = None
+            sh.ranked_tab_panel = Mock(visible=False, desired=False)
+            sh.ranked_tab_panel.show_decoration.return_value = True
+            sh.ranked_tab_key = None
+            sh.ranked_matchup_panel = Mock(visible=False, desired=False)
+            sh.ranked_matchup_panel.show_decoration.return_value = True
+            sh.ranked_matchup_key = None
+
+            live_pl = [
+                {'championId': 222, 'team': 'ORDER', 'position': 'BOTTOM'},
+                {'championId': 201, 'team': 'ORDER', 'position': 'UTILITY'},
+                {'championId': 236, 'team': 'CHAOS', 'position': 'BOTTOM'},
+                {'championId': 117, 'team': 'CHAOS', 'position': 'UTILITY'},
+            ]
+            match_snap = {
+                'phase': 'match',
+                'queueId': 420,
+                'teamOne': [
+                    {'championId': 222, 'position': 'middle', 'status': 'hidden'},
+                    {'championId': 201, 'position': 'top', 'status': 'hidden'},
+                ],
+                'teamTwo': [
+                    {'championId': 236, 'position': 'top', 'status': 'hidden'},
+                    {'championId': 117, 'position': 'middle', 'status': 'hidden'},
+                ],
+            }
+            svc = Mock()
+            svc.request_match.return_value = match_snap
+            svc.current.return_value = match_snap
+            svc.current_live_playerlist.return_value = live_pl
+            svc.request_live_item_gold.return_value = {
+                'orderTotal': 4000, 'chaosTotal': 3000,
+                'byChampionId': {222: 2600, 201: 1400, 236: 1800, 117: 1200},
+                'byTeamChampion': {('ORDER', 222): 2600, ('ORDER', 201): 1400, ('CHAOS', 236): 1800, ('CHAOS', 117): 1200},
+            }
+            sh.ranked_stats = svc
+            owner = Mock(target_hwnd=10, target_rect=(0, 0, 1920, 1080), mon=mon)
+            state = {'state': 'in_game', 'queueId': 420, 'gameMode': 'CLASSIC', 'heroId': 222}
+
+            # 1. Tab board receives authoritative bottom/utility positions (not stale middle/top)!
+            captured_tab = {}
+            orig_tab = stats_ui.render_tab_ranked_board
+
+            def _spy_tab(t1, t2, *a, **kw):
+                captured_tab['t1'] = t1
+                captured_tab['t2'] = t2
+                return orig_tab(t1, t2, *a, **kw)
+
+            with patch('ranked_stats_views.render_tab_ranked_board', side_effect=_spy_tab):
+                sh.refresh_ranked_tab(owner, state, True, True, fresh=True)
+            self.assertEqual({p['championId']: p['position'] for p in captured_tab['t1']}, {222: 'bottom', 201: 'utility'})
+            self.assertEqual({p['championId']: p['position'] for p in captured_tab['t2']}, {236: 'bottom', 117: 'utility'})
+
+            # 2. `~` matchup card switches from wrong BP 'middle' to authoritative 'bot_duo' (bottom + utility)!
+            captured_card = {}
+            orig_render = matchup_ui.render_matchup_card
+
+            def _spy_card(card, *a, **kw):
+                captured_card['card'] = card
+                return orig_render(card, *a, **kw)
+
+            with patch('ranked_insights.load_insights_snapshot', return_value=insights), \
+                 patch('ranked_matchup_overlay.render_matchup_card', side_effect=_spy_card):
+                sh.refresh_ranked_matchup(owner, state, True, True, fresh=True)
+            self.assertEqual(captured_card['card']['kind'], 'bot_duo')
+            self.assertEqual(captured_card['card']['myLane'], 'bottom')
+            self.assertEqual(captured_card['card']['enemyAdcId'], 236)
+            self.assertEqual(captured_card['card']['enemySupportId'], 117)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -458,10 +458,138 @@ def extract_item_prices(cdragon_items: Any) -> dict[str, int]:
     return dict(sorted(prices.items(), key=lambda kv: int(kv[0])))
 
 
+BOT_SYNERGY_MIN_GAMES = 30
+BOT_SYNERGY_POS_THRESHOLD = 0.015
+BOT_SYNERGY_NEG_THRESHOLD = -0.015
+
+
+def parse_opgg_bot_synergies(
+    champion_id: int,
+    position: str,
+    payload: dict[str, Any] | list[dict[str, Any]] | None,
+    *,
+    min_games: int = BOT_SYNERGY_MIN_GAMES,
+) -> list[dict[str, Any]]:
+    """Parse OP.GG `/api/{region}/champions/ranked/{id}/{adc|support}/synergies`.
+
+    Keeps ONLY complementary bot-lane pairs:
+      - `position == 'bottom'` (`adc`) -> `synergy_position == 'utility'` (`SUPPORT`)
+      - `position == 'utility'` (`support`) -> `synergy_position == 'bottom'` (`ADC`)
+    """
+    cid = _positive_int(champion_id)
+    my_lane = normalize_lane(position)
+    if cid is None or my_lane not in ('bottom', 'utility'):
+        return []
+    want_partner_lane = 'utility' if my_lane == 'bottom' else 'bottom'
+
+    rows: Any = payload
+    if isinstance(payload, dict):
+        data = payload.get('data')
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict) and isinstance(data.get('synergies'), list):
+            rows = data['synergies']
+        elif isinstance(payload.get('synergies'), list):
+            rows = payload['synergies']
+        else:
+            rows = []
+    if not isinstance(rows, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        syn_lane = normalize_lane(row.get('synergy_position') or row.get('synergyPosition'))
+        if syn_lane != want_partner_lane:
+            continue
+        partner_id = _positive_int(
+            row.get('synergy_champion_id') or row.get('synergyChampionId') or row.get('champion_id')
+        )
+        if partner_id is None or partner_id == cid:
+            continue
+        play = _nonneg_int(row.get('play') if 'play' in row else row.get('games'))
+        if play < max(1, int(min_games)):
+            continue
+        win = _nonneg_int(row.get('win'))
+        if 'win' in row and row.get('win') is not None and 0 <= win <= play:
+            wr = win / play
+        else:
+            wr = normalize_rate(row.get('win_rate') if 'win_rate' in row else row.get('winRate'), scale_hint='auto')
+            if wr is None:
+                continue
+        adc_id, sup_id = (cid, partner_id) if my_lane == 'bottom' else (partner_id, cid)
+        out.append({
+            'adcId': adc_id,
+            'supportId': sup_id,
+            'winRate': round(float(wr), 4),
+            'games': play,
+        })
+    return out
+
+
+def merge_bot_synergies(
+    rows: list[dict[str, Any]],
+    adc_base_wrs: dict[int, float],
+    sup_base_wrs: dict[int, float],
+    *,
+    min_games: int = BOT_SYNERGY_MIN_GAMES,
+    source: str = 'opgg',
+) -> dict[str, dict[str, Any]]:
+    """Deduplicate `(adcId, supportId)` pairs (keeping largest sample size) and compute net synergy delta.
+
+    Expected duo winrate from single-champion base winrates in the same cohort:
+        expectedWr   = clamp(W_adc + W_sup - 0.50, 0.05, 0.95)
+        synergyDelta = winRate - expectedWr
+    """
+    best: dict[tuple[int, int], dict[str, Any]] = {}
+    floor = max(1, int(min_games))
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        adc_id = _positive_int(row.get('adcId'))
+        sup_id = _positive_int(row.get('supportId'))
+        if adc_id is None or sup_id is None or adc_id == sup_id:
+            continue
+        games = _nonneg_int(row.get('games'))
+        if games < floor:
+            continue
+        wr = normalize_rate(row.get('winRate'), scale_hint='auto')
+        if wr is None:
+            continue
+        key = (adc_id, sup_id)
+        prev = best.get(key)
+        if prev is None or games > prev['games']:
+            best[key] = {'adcId': adc_id, 'supportId': sup_id, 'winRate': float(wr), 'games': games}
+
+    merged: dict[str, dict[str, Any]] = {}
+    for adc_id, sup_id in sorted(best):
+        item = best[(adc_id, sup_id)]
+        adc_wr = adc_base_wrs.get(adc_id)
+        sup_wr = sup_base_wrs.get(sup_id)
+        w_a = float(adc_wr) if isinstance(adc_wr, (int, float)) and 0.0 < float(adc_wr) < 1.0 else 0.5
+        w_s = float(sup_wr) if isinstance(sup_wr, (int, float)) and 0.0 < float(sup_wr) < 1.0 else 0.5
+        expected_wr = max(0.05, min(0.95, w_a + w_s - 0.5))
+        delta = item['winRate'] - expected_wr
+        merged[f'{adc_id}:{sup_id}'] = {
+            'adcId': adc_id,
+            'supportId': sup_id,
+            'winRate': round(item['winRate'], 4),
+            'adcBaseWr': round(w_a, 4),
+            'supBaseWr': round(w_s, 4),
+            'expectedWr': round(expected_wr, 4),
+            'synergyDelta': round(delta, 4),
+            'games': item['games'],
+            'source': source,
+        }
+    return merged
+
+
 def build_insights_snapshot(
     champions: dict[int, dict[str, Any]],
     *,
     item_prices: dict[str, int] | None = None,
+    bot_synergies: dict[str, dict[str, Any]] | None = None,
     patch: str = '',
     generated_at: str | None = None,
 ) -> dict[str, Any]:
@@ -496,7 +624,16 @@ def build_insights_snapshot(
             row_out['primaryLane'] = entry['primaryLane']
         champs_out[str(cid)] = row_out
 
-    return {
+    synergies_out: dict[str, dict[str, Any]] = {}
+    if isinstance(bot_synergies, dict):
+        def _syn_sort_key(kv: tuple[str, Any]) -> tuple[int, int]:
+            parts = str(kv[0]).split(':')
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                return (int(parts[0]), int(parts[1]))
+            return (0, 0)
+        synergies_out = dict(sorted(bot_synergies.items(), key=_syn_sort_key))
+
+    out: dict[str, Any] = {
         'schemaVersion': SCHEMA_VERSION,
         'source': 'dual',
         'patch': patch,
@@ -504,6 +641,9 @@ def build_insights_snapshot(
         'itemPrices': dict(sorted((item_prices or {}).items(), key=lambda kv: int(kv[0]))),
         'champions': champs_out,
     }
+    if synergies_out or bot_synergies is not None:
+        out['botSynergies'] = synergies_out
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -930,102 +1070,552 @@ def _matchup_conclusion(
     return text, tone
 
 
+def lookup_bot_synergy(
+    insights: dict[str, Any] | None,
+    adc_id: int | None,
+    sup_id: int | None,
+) -> dict[str, Any] | None:
+    """Lookup bot-lane ADC + Support duo winrate vs single-champion baseline & net synergy delta.
+
+    Qualitative assessment:
+      - `synergyDelta >= +0.015` (+1.5pt): `相得益彰` (`tone='pos'`)
+      - `synergyDelta <= -0.015` (-1.5pt): `配合偏弱` (`tone='neg'`)
+      - otherwise:                         `配合均衡` (`tone='neutral'`)
+    """
+    a_id = _positive_int(adc_id)
+    s_id = _positive_int(sup_id)
+    if a_id is None or s_id is None or a_id == s_id:
+        return None
+    snap = insights if insights is not None else load_insights_snapshot()
+    raw = ((snap or {}).get('botSynergies') or {}).get(f'{a_id}:{s_id}')
+    if not isinstance(raw, dict):
+        return None
+    win_rate = normalize_rate(raw.get('winRate'), scale_hint='auto')
+    if win_rate is None:
+        return None
+    adc_wr = normalize_rate(raw.get('adcBaseWr'), scale_hint='auto')
+    sup_wr = normalize_rate(raw.get('supBaseWr'), scale_hint='auto')
+    exp_wr = normalize_rate(raw.get('expectedWr'), scale_hint='auto')
+    if exp_wr is None and adc_wr is not None and sup_wr is not None:
+        exp_wr = max(0.05, min(0.95, adc_wr + sup_wr - 0.5))
+    delta_raw = raw.get('synergyDelta')
+    if isinstance(delta_raw, (int, float)) and not isinstance(delta_raw, bool) and math.isfinite(float(delta_raw)):
+        delta = round(float(delta_raw), 4)
+    elif exp_wr is not None:
+        delta = round(win_rate - exp_wr, 4)
+    else:
+        delta = 0.0
+
+    if delta >= BOT_SYNERGY_POS_THRESHOLD:
+        label, tone = '相得益彰', 'pos'
+    elif delta <= BOT_SYNERGY_NEG_THRESHOLD:
+        label, tone = '配合偏弱', 'neg'
+    else:
+        label, tone = '配合均衡', 'neutral'
+
+    return {
+        'adcId': a_id,
+        'supportId': s_id,
+        'winRate': round(win_rate, 4),
+        'adcBaseWr': round(adc_wr, 4) if adc_wr is not None else None,
+        'supBaseWr': round(sup_wr, 4) if sup_wr is not None else None,
+        'expectedWr': round(exp_wr, 4) if exp_wr is not None else None,
+        'synergyDelta': delta,
+        'games': _nonneg_int(raw.get('games')),
+        'source': str(raw.get('source') or 'opgg'),
+        'label': label,
+        'tone': tone,
+    }
+
+
+def _row_identities(row: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    for key in ('puuid', 'riotId', 'summonerName'):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            ids.add(val.strip().casefold())
+    gn, tl = row.get('riotIdGameName'), row.get('riotIdTagLine')
+    if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
+        ids.add(f'{gn.strip()}#{tl.strip()}'.casefold())
+    return ids
+
+
+def resolve_authoritative_match_lanes(
+    my_champion_id: int | None,
+    *,
+    live_playerlist: list[dict[str, Any]] | None = None,
+    gameflow_session: dict[str, Any] | None = None,
+    match_snapshot: dict[str, Any] | None = None,
+    loading_roster: dict[str, Any] | None = None,
+    bp_lanes: dict[str, Any] | None = None,
+    self_puuid: str | None = None,
+    insights: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Re-confirm all 10 players' canonical lanes from official Loading/In-Game sources.
+
+    Strict authority hierarchy (official loading/in-game positions ALWAYS override BP guesses):
+      1. Live Client 2999 `playerlist[].position` (`TOP`/`JUNGLE`/`MIDDLE`/`BOTTOM`/`UTILITY`)
+      2. Official Gameflow `/lol-gameflow/v1/session` `selectedPosition`/`assignedPosition`,
+         `match_snapshot` official `position`, and `loading_roster` official `allyLanes`/`enemyLanes`
+      3. BP lane cache (`bp_lanes`) ONLY for players/lanes missing from official sources
+      4. `loading_roster['cardRows']` 5-column fallback when still unresolved
+    """
+    my_id = _positive_int(my_champion_id)
+    snap = insights if insights is not None else load_insights_snapshot()
+    norm_self_puuid = self_puuid.strip().casefold() if isinstance(self_puuid, str) and self_puuid.strip() else None
+
+    try:
+        from game_states import _champion_key
+    except Exception:
+        _champion_key = None
+
+    def _cid_of(row: dict[str, Any]) -> int | None:
+        cid = _positive_int(row.get('championId'))
+        if cid is not None:
+            return cid
+        if _champion_key is not None:
+            return _positive_int(_champion_key(row)[2])
+        return None
+
+    # 1. Parse Live Client 2999 playerlist (highest authority).
+    live_rows: list[dict[str, Any]] = []
+    live_my_team: str | None = None
+    if isinstance(live_playerlist, list):
+        for row in live_playerlist:
+            if not isinstance(row, dict):
+                continue
+            cid = _cid_of(row)
+            if cid is None:
+                continue
+            team = str(row.get('team') or '').upper()
+            if team not in ('ORDER', 'CHAOS'):
+                team = ''
+            pos = normalize_lane(row.get('position'))
+            idents = _row_identities(row)
+            live_rows.append({'cid': cid, 'team': team, 'pos': pos, 'idents': idents})
+            if live_my_team is None and team:
+                if (norm_self_puuid and norm_self_puuid in idents) or (my_id is not None and cid == my_id):
+                    live_my_team = team
+
+    # 2. Parse Gameflow session teamOne/teamTwo (official loading/gameflow authority).
+    gf_sides: dict[str, list[dict[str, Any]]] = {'teamOne': [], 'teamTwo': []}
+    gf_ally_side: str | None = None
+    if isinstance(gameflow_session, dict):
+        gd = gameflow_session.get('gameData') if isinstance(gameflow_session.get('gameData'), dict) else {}
+        for side_name in ('teamOne', 'teamTwo'):
+            for row in (gd.get(side_name) or ())[:5]:
+                if not isinstance(row, dict):
+                    continue
+                cid = _cid_of(row)
+                if cid is None:
+                    continue
+                pos = normalize_lane(row.get('selectedPosition') or row.get('assignedPosition'))
+                idents = _row_identities(row)
+                is_self = bool(
+                    (norm_self_puuid and norm_self_puuid in idents)
+                    or (row.get('isSelf') is True)
+                )
+                gf_sides[side_name].append({'cid': cid, 'pos': pos, 'idents': idents, 'isSelf': is_self})
+                if is_self:
+                    gf_ally_side = side_name
+        if gf_ally_side is None and my_id is not None:
+            in_1 = any(r['cid'] == my_id for r in gf_sides['teamOne'])
+            in_2 = any(r['cid'] == my_id for r in gf_sides['teamTwo'])
+            if in_1 and not in_2:
+                gf_ally_side = 'teamOne'
+            elif in_2 and not in_1:
+                gf_ally_side = 'teamTwo'
+
+    # 3. Parse match_snapshot teamOne/teamTwo (populated by RankedStatsService from gameflow + 2999).
+    snap_sides: dict[str, list[dict[str, Any]]] = {'teamOne': [], 'teamTwo': []}
+    snap_ally_side: str | None = None
+    if isinstance(match_snapshot, dict):
+        for side_name in ('teamOne', 'teamTwo'):
+            for row in (match_snapshot.get(side_name) or ())[:5]:
+                if not isinstance(row, dict):
+                    continue
+                cid = _cid_of(row)
+                if cid is None:
+                    continue
+                pos = normalize_lane(row.get('position'))
+                idents = _row_identities(row)
+                is_self = bool(
+                    row.get('isSelf') is True
+                    or (norm_self_puuid and norm_self_puuid in idents)
+                )
+                snap_sides[side_name].append({
+                    'cid': cid,
+                    'pos': pos,
+                    'idents': idents,
+                    'isSelf': is_self,
+                    'positionSource': row.get('positionSource'),
+                })
+                if is_self:
+                    snap_ally_side = side_name
+        if snap_ally_side is None and my_id is not None:
+            in_1 = any(r['cid'] == my_id for r in snap_sides['teamOne'])
+            in_2 = any(r['cid'] == my_id for r in snap_sides['teamTwo'])
+            if in_1 and not in_2:
+                snap_ally_side = 'teamOne'
+            elif in_2 and not in_1:
+                snap_ally_side = 'teamTwo'
+
+    # Map ORDER <-> teamOne, CHAOS <-> teamTwo consistently.
+    ally_team_key: str | None = None
+    if live_my_team == 'ORDER':
+        ally_team_key = 'teamOne'
+    elif live_my_team == 'CHAOS':
+        ally_team_key = 'teamTwo'
+    elif gf_ally_side in ('teamOne', 'teamTwo'):
+        ally_team_key = gf_ally_side
+    elif snap_ally_side in ('teamOne', 'teamTwo'):
+        ally_team_key = snap_ally_side
+    enemy_team_key = ('teamTwo' if ally_team_key == 'teamOne' else 'teamOne') if ally_team_key else None
+
+    ally_champs: list[int] = []
+    enemy_champs: list[int] = []
+
+    def _add_unique(target: list[int], cid: int) -> None:
+        if cid not in target:
+            target.append(cid)
+
+    # Collect authoritative lane assignments per side: cid -> lane
+    official_ally: dict[int, str] = {}
+    official_enemy: dict[int, str] = {}
+    team_one_official: dict[int, str] = {}
+    team_two_official: dict[int, str] = {}
+    used_live = False
+    used_gameflow = False
+
+    # Priority 2a: Gameflow session positions
+    for side_name, rows in gf_sides.items():
+        side_map = team_one_official if side_name == 'teamOne' else team_two_official
+        is_ally = (side_name == ally_team_key) if ally_team_key else None
+        for r in rows:
+            cid, pos = r['cid'], r['pos']
+            if is_ally is True:
+                _add_unique(ally_champs, cid)
+            elif is_ally is False:
+                _add_unique(enemy_champs, cid)
+            if pos:
+                side_map[cid] = pos
+                used_gameflow = True
+                if is_ally is True:
+                    official_ally[cid] = pos
+                elif is_ally is False:
+                    official_enemy[cid] = pos
+
+    # Priority 2b: match_snapshot positions (complements gameflow; respects live_2999 if present)
+    for side_name, rows in snap_sides.items():
+        side_map = team_one_official if side_name == 'teamOne' else team_two_official
+        is_ally = (side_name == ally_team_key) if ally_team_key else None
+        for r in rows:
+            cid, pos = r['cid'], r['pos']
+            if is_ally is True:
+                _add_unique(ally_champs, cid)
+            elif is_ally is False:
+                _add_unique(enemy_champs, cid)
+            if pos:
+                if r.get('positionSource') == 'live_2999' or cid not in side_map:
+                    side_map[cid] = pos
+                    if r.get('positionSource') == 'live_2999':
+                        used_live = True
+                    else:
+                        used_gameflow = True
+                    if is_ally is True:
+                        official_ally[cid] = pos
+                    elif is_ally is False:
+                        official_enemy[cid] = pos
+
+    # Priority 2c: loading_roster explicit official allyLanes / enemyLanes
+    if isinstance(loading_roster, dict):
+        for raw_cid in loading_roster.get('allies') or ():
+            cid = _positive_int(raw_cid)
+            if cid:
+                _add_unique(ally_champs, cid)
+        for raw_cid in loading_roster.get('enemies') or ():
+            cid = _positive_int(raw_cid)
+            if cid:
+                _add_unique(enemy_champs, cid)
+        r_src = str(loading_roster.get('laneSource') or '')
+        for raw_cid, raw_lane in (loading_roster.get('allyLanes') or {}).items():
+            cid = _positive_int(raw_cid)
+            lane = normalize_lane(raw_lane)
+            if cid and lane:
+                _add_unique(ally_champs, cid)
+                if cid not in official_ally or r_src == 'live_2999':
+                    official_ally[cid] = lane
+                    if ally_team_key == 'teamOne':
+                        team_one_official[cid] = lane
+                    elif ally_team_key == 'teamTwo':
+                        team_two_official[cid] = lane
+                    if r_src == 'live_2999':
+                        used_live = True
+                    else:
+                        used_gameflow = True
+        for raw_cid, raw_lane in (loading_roster.get('enemyLanes') or {}).items():
+            cid = _positive_int(raw_cid)
+            lane = normalize_lane(raw_lane)
+            if cid and lane:
+                _add_unique(enemy_champs, cid)
+                if cid not in official_enemy or r_src == 'live_2999':
+                    official_enemy[cid] = lane
+                    if enemy_team_key == 'teamOne':
+                        team_one_official[cid] = lane
+                    elif enemy_team_key == 'teamTwo':
+                        team_two_official[cid] = lane
+                    if r_src == 'live_2999':
+                        used_live = True
+                    else:
+                        used_gameflow = True
+
+    # Priority 1: Live Client 2999 playerlist `position` (AUTHORITATIVE OVERRIDE over gameflow/loading/BP).
+    live_my_lane: str | None = None
+    for r in live_rows:
+        cid, team, pos = r['cid'], r['team'], r['pos']
+        if team == 'ORDER' and pos:
+            team_one_official[cid] = pos
+            used_live = True
+        elif team == 'CHAOS' and pos:
+            team_two_official[cid] = pos
+            used_live = True
+        if live_my_team and team:
+            if team == live_my_team:
+                _add_unique(ally_champs, cid)
+                if pos:
+                    official_ally[cid] = pos
+                    used_live = True
+                if (norm_self_puuid and norm_self_puuid in r['idents']) or (my_id is not None and cid == my_id):
+                    if pos:
+                        live_my_lane = pos
+            else:
+                _add_unique(enemy_champs, cid)
+                if pos:
+                    official_enemy[cid] = pos
+                    used_live = True
+
+    # Ensure my_id is always tracked in ally_champs.
+    if my_id is not None:
+        _add_unique(ally_champs, my_id)
+
+    # Start final maps from authoritative official lanes.
+    ally_by_champ: dict[int, str] = dict(official_ally)
+    enemy_by_champ: dict[int, str] = dict(official_enemy)
+    team_one_by_champ: dict[int, str] = dict(team_one_official)
+    team_two_by_champ: dict[int, str] = dict(team_two_official)
+
+    def _claimed_lanes(mapping: dict[int, str]) -> set[str]:
+        return set(mapping.values())
+
+    used_bp = False
+
+    # Priority 3: Graceful fallback to BP lanes ONLY when official lane is missing for a champion
+    # AND that lane was not already claimed by another official player on the same team!
+    if isinstance(bp_lanes, dict):
+        bp_my_cid = _positive_int(bp_lanes.get('myChampionId'))
+        bp_my_lane = normalize_lane(bp_lanes.get('myLane'))
+        if my_id is not None and my_id not in ally_by_champ and bp_my_lane:
+            if bp_my_cid in (None, my_id) and bp_my_lane not in _claimed_lanes(ally_by_champ):
+                ally_by_champ[my_id] = bp_my_lane
+                used_bp = True
+        for raw_cid, raw_lane in (bp_lanes.get('allyLanes') or {}).items():
+            cid = _positive_int(raw_cid)
+            lane = normalize_lane(raw_lane)
+            if cid and lane and cid not in ally_by_champ and lane not in _claimed_lanes(ally_by_champ):
+                _add_unique(ally_champs, cid)
+                ally_by_champ[cid] = lane
+                used_bp = True
+        for raw_cid, raw_lane in (bp_lanes.get('enemyLanes') or {}).items():
+            cid = _positive_int(raw_cid)
+            lane = normalize_lane(raw_lane)
+            if cid and lane and cid not in enemy_by_champ and lane not in _claimed_lanes(enemy_by_champ):
+                _add_unique(enemy_champs, cid)
+                enemy_by_champ[cid] = lane
+                used_bp = True
+
+    # Priority 4: loading_roster['cardRows'] 5-column canonical order fallback (when official & BP lacked lanes).
+    if isinstance(loading_roster, dict) and 'localCardRow' not in loading_roster:
+        card_rows = loading_roster.get('cardRows')
+        if isinstance(card_rows, list) and len(card_rows) == 2:
+            parsed_rows = [
+                [_positive_int(c) for c in row] if isinstance(row, list) and len(row) == 5 else []
+                for row in card_rows
+            ]
+            if all(len(r) == 5 and all(c is not None for c in r) and len(set(r)) == 5 for r in parsed_rows):
+                r0, r1 = parsed_rows[0], parsed_rows[1]
+                # Determine which cardRow corresponds to allies vs enemies.
+                ally_row_idx: int | None = None
+                if ally_team_key == 'teamOne':
+                    ally_row_idx = 0
+                elif ally_team_key == 'teamTwo':
+                    ally_row_idx = 1
+                elif my_id is not None:
+                    if my_id in r0 and my_id not in r1:
+                        ally_row_idx = 0
+                    elif my_id in r1 and my_id not in r0:
+                        ally_row_idx = 1
+                if ally_row_idx is not None:
+                    a_row = parsed_rows[ally_row_idx]
+                    e_row = parsed_rows[1 - ally_row_idx]
+                    for idx, cid in enumerate(a_row):
+                        lane = CANONICAL_LANES[idx]
+                        _add_unique(ally_champs, cid)
+                        if cid not in ally_by_champ and lane not in _claimed_lanes(ally_by_champ):
+                            ally_by_champ[cid] = lane
+                    for idx, cid in enumerate(e_row):
+                        lane = CANONICAL_LANES[idx]
+                        _add_unique(enemy_champs, cid)
+                        if cid not in enemy_by_champ and lane not in _claimed_lanes(enemy_by_champ):
+                            enemy_by_champ[cid] = lane
+
+    # Sync teamOne/teamTwo maps with resolved ally/enemy maps so Tab panel gets complete lanes too.
+    if ally_team_key == 'teamOne':
+        for cid, ln in ally_by_champ.items():
+            team_one_by_champ.setdefault(cid, ln)
+        for cid, ln in enemy_by_champ.items():
+            team_two_by_champ.setdefault(cid, ln)
+    elif ally_team_key == 'teamTwo':
+        for cid, ln in ally_by_champ.items():
+            team_two_by_champ.setdefault(cid, ln)
+        for cid, ln in enemy_by_champ.items():
+            team_one_by_champ.setdefault(cid, ln)
+
+    # Resolve local player's final lane.
+    my_lane = live_my_lane or (ally_by_champ.get(my_id) if my_id is not None else None)
+    if not my_lane and my_id is not None:
+        entry = ((snap or {}).get('champions') or {}).get(str(my_id)) or {}
+        my_lane = normalize_lane(entry.get('primaryLane'))
+        if my_lane and my_id not in ally_by_champ and my_lane not in _claimed_lanes(ally_by_champ):
+            ally_by_champ[my_id] = my_lane
+
+    # Build lane -> championId maps (prioritizing official assignments on any duplicate lane).
+    def _invert_by_lane(by_champ: dict[int, str], official: dict[int, str]) -> dict[str, int]:
+        out_map: dict[str, int] = {}
+        for cid, ln in official.items():
+            if ln in CANONICAL_LANES and ln not in out_map:
+                out_map[ln] = cid
+        for cid, ln in by_champ.items():
+            if ln in CANONICAL_LANES and ln not in out_map:
+                out_map[ln] = cid
+        return out_map
+
+    allies_by_lane = _invert_by_lane(ally_by_champ, official_ally)
+    enemies_by_lane = _invert_by_lane(enemy_by_champ, official_enemy)
+    # Guarantee my_id sits in allies_by_lane[my_lane] when my_lane is known.
+    if my_id is not None and my_lane in CANONICAL_LANES:
+        allies_by_lane[my_lane] = my_id
+
+    enemy_id = enemies_by_lane.get(my_lane) if my_lane else None
+
+    if used_live:
+        source = 'live_2999'
+    elif used_gameflow:
+        source = 'gameflow'
+    elif used_bp:
+        source = 'bp_fallback'
+    else:
+        source = 'none'
+
+    return {
+        'source': source,
+        'authoritative': bool(used_live or used_gameflow),
+        'myChampionId': my_id,
+        'myLane': my_lane,
+        'myTeam': ally_team_key,
+        'alliesByLane': allies_by_lane,
+        'enemiesByLane': enemies_by_lane,
+        'allyLanesByChamp': ally_by_champ,
+        'enemyLanesByChamp': enemy_by_champ,
+        'teamOneLanesByChamp': team_one_by_champ,
+        'teamTwoLanesByChamp': team_two_by_champ,
+        'allyChampions': ally_champs,
+        'enemyChampions': enemy_champs,
+        'enemyChampionId': enemy_id,
+        'matched': enemy_id is not None,
+    }
+
+
+def apply_authoritative_lanes_to_teams(
+    team_one: list[dict[str, Any]],
+    team_two: list[dict[str, Any]],
+    resolved: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return shallow copies of teamOne/teamTwo with each player's `position` updated to authoritative lanes."""
+    if not isinstance(resolved, dict):
+        return list(team_one or ()), list(team_two or ())
+    t1_map = resolved.get('teamOneLanesByChamp') or {}
+    t2_map = resolved.get('teamTwoLanesByChamp') or {}
+
+    def _patch(rows: list[dict[str, Any]], lmap: dict[int, str]) -> list[dict[str, Any]]:
+        patched: list[dict[str, Any]] = []
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            cid = _positive_int(row.get('championId'))
+            lane = lmap.get(cid) if cid is not None else None
+            if lane and row.get('position') != lane:
+                patched.append({**row, 'position': lane})
+            else:
+                patched.append(row)
+        return patched
+
+    return _patch(team_one, t1_map), _patch(team_two, t2_map)
+
+
 def resolve_ingame_lane_opponent(
     my_champion_id: int | None,
     *,
     live_playerlist: list[dict[str, Any]] | None = None,
+    gameflow_session: dict[str, Any] | None = None,
     bp_lanes: dict[str, Any] | None = None,
     match_snapshot: dict[str, Any] | None = None,
+    loading_roster: dict[str, Any] | None = None,
+    self_puuid: str | None = None,
     insights: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Identify local player's lane and opposing lane champion from BP state + 2999 playerlist.
+    """Identify local player's lane and opposing lane champion.
 
     Priority:
-      1. Exact lane from BP manual/final lanes (`bp_lanes`) + `liveclientdata/playerlist` `position`.
-      2. Match enemy with same lane (`position` or BP inferred lane).
-      3. Graceful fallback: match enemy with highest solo-kill/counter overlap in my lane,
-         or return `matched=False` with my hero & curve intact.
+      1. Authoritative official lanes from 2999 `liveclientdata/playerlist` & gameflow `selectedPosition`
+         (strictly overrides BP lane guesses!).
+      2. BP lane cache (`bp_lanes`) ONLY when official lanes are missing.
+      3. Graceful fallback: match enemy with strongest solo-kill sample or matching `primaryLane`.
     """
     my_id = _positive_int(my_champion_id)
     if my_id is None:
         return {'matched': False, 'myChampionId': None, 'enemyChampionId': None, 'lane': None}
 
     snap = insights if insights is not None else load_insights_snapshot()
-    my_lane: str | None = None
-    enemies: list[tuple[int, str | None]] = []
+    resolved = resolve_authoritative_match_lanes(
+        my_id,
+        live_playerlist=live_playerlist,
+        gameflow_session=gameflow_session,
+        match_snapshot=match_snapshot,
+        loading_roster=loading_roster,
+        bp_lanes=bp_lanes,
+        self_puuid=self_puuid,
+        insights=snap,
+    )
+    my_lane = resolved.get('myLane')
+    enemy_id = resolved.get('enemyChampionId')
+    if enemy_id is not None:
+        return {
+            'matched': True,
+            'myChampionId': my_id,
+            'enemyChampionId': enemy_id,
+            'lane': my_lane,
+            'source': resolved.get('source'),
+            'authoritative': resolved.get('authoritative'),
+            'alliesByLane': resolved.get('alliesByLane'),
+            'enemiesByLane': resolved.get('enemiesByLane'),
+        }
 
-    # 1. Extract from liveclientdata/playerlist if provided.
-    if isinstance(live_playerlist, list) and live_playerlist:
-        from game_states import _champion_key
-        my_team: str | None = None
-        parsed_rows: list[tuple[int, str | None, str | None]] = []
-        for row in live_playerlist:
-            if not isinstance(row, dict):
-                continue
-            cid = _positive_int(row.get('championId')) or _champion_key(row)[2]
-            if not cid:
-                continue
-            team = row.get('team')
-            pos = normalize_lane(row.get('position'))
-            parsed_rows.append((cid, team, pos))
-            if cid == my_id and my_team is None:
-                my_team = team
-                if pos:
-                    my_lane = pos
-        if my_team is not None:
-            for cid, team, pos in parsed_rows:
-                if team and team != my_team:
-                    enemies.append((cid, pos))
-
-    # 2. Merge BP final/manual lanes (manual BP override takes priority when present).
-    bp_enemy_lanes: dict[int, str] = {}
-    if isinstance(bp_lanes, dict):
-        if bp_lanes.get('myLane'):
-            my_lane = normalize_lane(bp_lanes['myLane']) or my_lane
-        for raw_cid, raw_lane in (bp_lanes.get('enemyLanes') or {}).items():
-            ecid = _positive_int(raw_cid)
-            elane = normalize_lane(raw_lane)
-            if ecid and elane:
-                bp_enemy_lanes[ecid] = elane
-
-    # 3. Supplement enemy list from match_snapshot if live_playerlist wasn't available.
-    if not enemies and isinstance(match_snapshot, dict):
-        t1 = match_snapshot.get('teamOne') or []
-        t2 = match_snapshot.get('teamTwo') or []
-        in_t1 = any(_positive_int(p.get('championId')) == my_id for p in t1 if isinstance(p, dict))
-        in_t2 = any(_positive_int(p.get('championId')) == my_id for p in t2 if isinstance(p, dict))
-        ally_side, enemy_side = (t1, t2) if in_t1 else ((t2, t1) if in_t2 else ([], []))
-        for p in ally_side:
-            if isinstance(p, dict) and _positive_int(p.get('championId')) == my_id and not my_lane:
-                my_lane = normalize_lane(p.get('position'))
-        for p in enemy_side:
-            if isinstance(p, dict):
-                ecid = _positive_int(p.get('championId'))
-                if ecid:
-                    enemies.append((ecid, normalize_lane(p.get('position'))))
-
-    if not enemies and bp_enemy_lanes:
-        enemies = [(ecid, elane) for ecid, elane in bp_enemy_lanes.items()]
-
-    # Apply BP manual/final enemy lane overrides over live API empty/missing positions.
-    merged_enemies: list[tuple[int, str | None]] = []
-    for ecid, live_pos in enemies:
-        merged_enemies.append((ecid, bp_enemy_lanes.get(ecid) or live_pos))
-
-    if not my_lane:
-        entry = ((snap or {}).get('champions') or {}).get(str(my_id)) or {}
-        my_lane = normalize_lane(entry.get('primaryLane'))
-
-    # Direct same-lane match.
-    if my_lane:
-        for ecid, epos in merged_enemies:
-            if epos == my_lane:
-                return {'matched': True, 'myChampionId': my_id, 'enemyChampionId': ecid, 'lane': my_lane}
+    enemies = list(resolved.get('enemyChampions') or ())
 
     # Fallback: pick enemy with strongest direct solo-kill matchup sample in my_lane.
     best_enemy: int | None = None
     best_score = -1
-    for ecid, _ in merged_enemies:
+    for ecid in enemies:
         sk = get_solo_kill_insight(my_id, ecid, my_lane, snapshot=snap)
         if sk is not None:
             score = sk.get('games', 0) + (500 if sk.get('lane') == my_lane else 0)
@@ -1033,16 +1623,43 @@ def resolve_ingame_lane_opponent(
                 best_score = score
                 best_enemy = ecid
     if best_enemy is not None:
-        return {'matched': True, 'myChampionId': my_id, 'enemyChampionId': best_enemy, 'lane': my_lane}
+        return {
+            'matched': True,
+            'myChampionId': my_id,
+            'enemyChampionId': best_enemy,
+            'lane': my_lane,
+            'source': resolved.get('source'),
+            'authoritative': resolved.get('authoritative'),
+            'alliesByLane': resolved.get('alliesByLane'),
+            'enemiesByLane': resolved.get('enemiesByLane'),
+        }
 
     # Final fallback: if enemies exist, pick enemy whose primaryLane matches my_lane.
     if my_lane:
         champs = (snap or {}).get('champions') or {}
-        for ecid, _ in merged_enemies:
+        for ecid in enemies:
             if (champs.get(str(ecid)) or {}).get('primaryLane') == my_lane:
-                return {'matched': True, 'myChampionId': my_id, 'enemyChampionId': ecid, 'lane': my_lane}
+                return {
+                    'matched': True,
+                    'myChampionId': my_id,
+                    'enemyChampionId': ecid,
+                    'lane': my_lane,
+                    'source': resolved.get('source'),
+                    'authoritative': resolved.get('authoritative'),
+                    'alliesByLane': resolved.get('alliesByLane'),
+                    'enemiesByLane': resolved.get('enemiesByLane'),
+                }
 
-    return {'matched': False, 'myChampionId': my_id, 'enemyChampionId': None, 'lane': my_lane}
+    return {
+        'matched': False,
+        'myChampionId': my_id,
+        'enemyChampionId': None,
+        'lane': my_lane,
+        'source': resolved.get('source'),
+        'authoritative': resolved.get('authoritative'),
+        'alliesByLane': resolved.get('alliesByLane'),
+        'enemiesByLane': resolved.get('enemiesByLane'),
+    }
 
 
 def build_matchup_card_data(
@@ -1077,6 +1694,7 @@ def build_matchup_card_data(
     conclusion, tone = _matchup_conclusion(solo_rate, delta, my_curve, enemy_curve)
 
     return {
+        'kind': 'solo',
         'matched': en_id is not None,
         'myChampionId': my_id,
         'enemyChampionId': en_id,
@@ -1090,6 +1708,111 @@ def build_matchup_card_data(
         'conclusion': conclusion if en_id else '未匹配同路对位英雄',
         'tone': tone if en_id else 'neutral',
     }
+
+
+def build_ranked_matchup_card(
+    my_champion_id: int | None,
+    *,
+    resolved_lanes: dict[str, Any] | None = None,
+    live_playerlist: list[dict[str, Any]] | None = None,
+    gameflow_session: dict[str, Any] | None = None,
+    match_snapshot: dict[str, Any] | None = None,
+    loading_roster: dict[str, Any] | None = None,
+    bp_lanes: dict[str, Any] | None = None,
+    self_puuid: str | None = None,
+    insights: dict[str, Any] | None = None,
+    counter_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build the authoritative in-game `~` matchup card payload.
+
+    - When local player's confirmed lane is `bottom` or `utility`, builds `kind='bot_duo'`
+      containing BOTH `adcMatchup` (bottom vs bottom) AND `supportMatchup` (utility vs utility),
+      plus `allySynergy` and `enemySynergy` (or `None` when no duo sample exists).
+    - When local player's confirmed lane is `top`, `jungle`, or `middle`, preserves `kind='solo'`
+      compact 1v1 matchup card with zero regression.
+    """
+    my_id = _positive_int(my_champion_id)
+    if my_id is None:
+        return None
+    snap = insights if insights is not None else load_insights_snapshot()
+    resolved = (
+        resolved_lanes
+        if isinstance(resolved_lanes, dict)
+        else resolve_authoritative_match_lanes(
+            my_id,
+            live_playerlist=live_playerlist,
+            gameflow_session=gameflow_session,
+            match_snapshot=match_snapshot,
+            loading_roster=loading_roster,
+            bp_lanes=bp_lanes,
+            self_puuid=self_puuid,
+            insights=snap,
+        )
+    )
+    my_lane = normalize_lane(resolved.get('myLane'))
+    allies_by_lane = resolved.get('alliesByLane') or {}
+    enemies_by_lane = resolved.get('enemiesByLane') or {}
+
+    if my_lane in ('bottom', 'utility'):
+        ally_adc = _positive_int(allies_by_lane.get('bottom')) or (my_id if my_lane == 'bottom' else None)
+        ally_sup = _positive_int(allies_by_lane.get('utility')) or (my_id if my_lane == 'utility' else None)
+        enemy_adc = _positive_int(enemies_by_lane.get('bottom'))
+        enemy_sup = _positive_int(enemies_by_lane.get('utility'))
+
+        adc_matchup = (
+            build_matchup_card_data(ally_adc, enemy_adc, 'bottom', insights=snap, counter_snapshot=counter_snapshot)
+            if ally_adc is not None else None
+        )
+        sup_matchup = (
+            build_matchup_card_data(ally_sup, enemy_sup, 'utility', insights=snap, counter_snapshot=counter_snapshot)
+            if ally_sup is not None else None
+        )
+        ally_synergy = lookup_bot_synergy(snap, ally_adc, ally_sup) if (ally_adc and ally_sup) else None
+        enemy_synergy = lookup_bot_synergy(snap, enemy_adc, enemy_sup) if (enemy_adc and enemy_sup) else None
+
+        return {
+            'kind': 'bot_duo',
+            'myChampionId': my_id,
+            'myLane': my_lane,
+            'lane': my_lane,
+            'laneLabel': '下路双人路对位',
+            'laneSource': resolved.get('source'),
+            'authoritativeLanes': bool(resolved.get('authoritative')),
+            'allyAdcId': ally_adc,
+            'allySupportId': ally_sup,
+            'enemyAdcId': enemy_adc,
+            'enemySupportId': enemy_sup,
+            'adcMatchup': adc_matchup,
+            'supportMatchup': sup_matchup,
+            'allySynergy': ally_synergy,
+            'enemySynergy': enemy_synergy,
+            'enemyChampionId': enemy_adc if my_lane == 'bottom' else enemy_sup,
+            'matched': bool(
+                (adc_matchup and adc_matchup.get('matched'))
+                or (sup_matchup and sup_matchup.get('matched'))
+            ),
+        }
+
+    # Solo lanes (`top` / `jungle` / `middle` / fallback): preserve original compact 1v1 card!
+    enemy_id = _positive_int(resolved.get('enemyChampionId'))
+    if enemy_id is None:
+        fallback = resolve_ingame_lane_opponent(
+            my_id,
+            live_playerlist=live_playerlist,
+            gameflow_session=gameflow_session,
+            match_snapshot=match_snapshot,
+            loading_roster=loading_roster,
+            bp_lanes=bp_lanes,
+            self_puuid=self_puuid,
+            insights=snap,
+        )
+        enemy_id = _positive_int(fallback.get('enemyChampionId'))
+        my_lane = normalize_lane(fallback.get('lane')) or my_lane
+    card = build_matchup_card_data(my_id, enemy_id, my_lane, insights=snap, counter_snapshot=counter_snapshot)
+    if card is not None:
+        card['laneSource'] = resolved.get('source')
+        card['authoritativeLanes'] = bool(resolved.get('authoritative'))
+    return card
 
 
 # ---------------------------------------------------------------------------

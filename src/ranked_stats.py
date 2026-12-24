@@ -442,27 +442,52 @@ def extract_gameflow_players(
     self_puuid: str | None = None,
     self_champion_id: int | None = None,
 ) -> dict[str, Any]:
-    """Extract all 10 players from `/lol-gameflow/v1/session` (+ optional 2999 playerlist)."""
+    """Extract all 10 players from `/lol-gameflow/v1/session` (+ optional 2999 playerlist).
+
+    Authoritative lane priority per player:
+      1. Live 2999 `playerlist[].position` (matched by riotId/summonerName or (team, championId))
+      2. Gameflow `selectedPosition` / `assignedPosition`
+    """
     meta = queue_metadata(session)
     if not isinstance(session, dict):
         return {'queueId': None, 'isRanked': False, 'teamOne': [], 'teamTwo': [], 'players': []}
     game_data = session.get('gameData') if isinstance(session.get('gameData'), dict) else {}
 
-    # Index liveclientdata/playerlist by championName/riotId if available for supplemental championId/side.
+    # Index liveclientdata/playerlist by riotId/summonerName and (team, championId) for exact lane matching.
     live_by_riot: dict[str, dict[str, Any]] = {}
+    live_by_team_champ: dict[tuple[str, int], dict[str, Any]] = {}
+    live_champ_counts: dict[int, int] = {}
+    live_by_champ: dict[int, dict[str, Any]] = {}
     if isinstance(live_playerlist, list):
+        try:
+            from game_states import _champion_key
+        except Exception:
+            _champion_key = None
         for p in live_playerlist:
             if not isinstance(p, dict):
                 continue
             for key in ('riotId', 'summonerName'):
                 val = p.get(key)
-                if isinstance(val, str) and val:
-                    live_by_riot[val.casefold()] = p
+                if isinstance(val, str) and val.strip():
+                    live_by_riot[val.strip().casefold()] = p
+            gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
+            if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
+                live_by_riot[f'{gn.strip()}#{tl.strip()}'.casefold()] = p
+            cid_live = p.get('championId') if type(p.get('championId')) is int and p['championId'] > 0 else None
+            if cid_live is None and _champion_key is not None:
+                cid_live = _champion_key(p)[2]
+            if type(cid_live) is int and cid_live > 0:
+                team_u = str(p.get('team') or '').upper()
+                if team_u in ('ORDER', 'CHAOS'):
+                    live_by_team_champ[(team_u, cid_live)] = p
+                live_champ_counts[cid_live] = live_champ_counts.get(cid_live, 0) + 1
+                live_by_champ[cid_live] = p
 
     def _parse_side(raw_team: Any, side_name: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         if not isinstance(raw_team, list):
             return rows
+        expected_live_team = 'ORDER' if side_name == 'teamOne' else 'CHAOS'
         for idx, member in enumerate(raw_team[:5]):
             if not isinstance(member, dict):
                 continue
@@ -471,13 +496,26 @@ def extract_gameflow_players(
             summoner_id = sid if type(sid) is int and sid > 0 else None
             cid = member.get('championId')
             champ_id = cid if type(cid) is int and cid > 0 else None
-            riot_id = member.get('riotId') or member.get('summonerName') or ''
-            live_match = live_by_riot.get(riot_id.casefold()) if isinstance(riot_id, str) and riot_id else None
+            riot_candidates = []
+            for key in ('riotId', 'summonerName'):
+                val = member.get(key)
+                if isinstance(val, str) and val.strip():
+                    riot_candidates.append(val.strip().casefold())
+            gn, tl = member.get('riotIdGameName'), member.get('riotIdTagLine')
+            if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
+                riot_candidates.append(f'{gn.strip()}#{tl.strip()}'.casefold())
+            live_match = next((live_by_riot[rk] for rk in riot_candidates if rk in live_by_riot), None)
+            if live_match is None and champ_id is not None:
+                live_match = live_by_team_champ.get((expected_live_team, champ_id))
+            if live_match is None and champ_id is not None and live_champ_counts.get(champ_id) == 1:
+                live_match = live_by_champ.get(champ_id)
             is_self = bool(
                 (self_puuid and puuid == self_puuid)
                 or (self_champion_id and champ_id == self_champion_id and not self_puuid)
             )
-            position = normalize_lane(member.get('selectedPosition') or member.get('assignedPosition'))
+            live_pos = normalize_lane(live_match.get('position')) if isinstance(live_match, dict) else None
+            gf_pos = normalize_lane(member.get('selectedPosition') or member.get('assignedPosition'))
+            position = live_pos or gf_pos
             rows.append({
                 'slot': idx,
                 'side': side_name,
@@ -485,6 +523,7 @@ def extract_gameflow_players(
                 'summonerId': summoner_id,
                 'championId': champ_id,
                 'position': position,
+                'positionSource': 'live_2999' if live_pos else ('gameflow' if gf_pos else None),
                 'isSelf': is_self,
                 'liveMatched': live_match is not None,
             })
@@ -945,6 +984,8 @@ class LocalRankedClient:
                     )
                 if p.get('position') and 'position' not in item:
                     item['position'] = p['position']
+                if p.get('positionSource') and 'positionSource' not in item:
+                    item['positionSource'] = p['positionSource']
                 results[idx] = item
         return [r for r in results if r is not None]
 

@@ -779,6 +779,30 @@ def lcu_phase(min_gap=2.0, timeout=1.0):
     return _pt_cache['phase']
 
 
+def _extract_official_member_lanes(members):
+    """Extract `{championId: canonical_lane}` from official gameflow/live member rows."""
+    if not isinstance(members, list):
+        return {}
+    try:
+        from ranked_counter_data import normalize_lane
+    except Exception:
+        return {}
+    lanes = {}
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        cid = member.get('championId')
+        if type(cid) is not int or cid <= 0:
+            cid = _champion_key(member)[2]
+        if type(cid) is not int or cid <= 0:
+            continue
+        raw_pos = member.get('position') or member.get('selectedPosition') or member.get('assignedPosition')
+        lane = normalize_lane(raw_pos)
+        if lane:
+            lanes[cid] = lane
+    return lanes
+
+
 def gameflow_roster(session, draft):
     """Use gameflow's disclosed champion IDs only after matching the confirmed draft side."""
     if not isinstance(session, dict) or session.get('phase') not in ('GameStart','InProgress') or not draft:
@@ -788,14 +812,24 @@ def gameflow_roster(session, draft):
     if not own or own not in expected:
         return None
     data = session.get('gameData') or {}
-    teams = [[player.get('championId') for player in (data.get(key) or ())[:5]]
-             for key in ('teamOne','teamTwo')]
+    raw_teams = [list((data.get(key) or ())[:5]) for key in ('teamOne', 'teamTwo')]
+    teams = [[player.get('championId') if isinstance(player, dict) else None for player in raw_team]
+             for raw_team in raw_teams]
     if any(len(team) != 5 or any(type(cid) is not int or cid <= 0 for cid in team) for team in teams):
         return None
     candidates = [i for i, team in enumerate(teams) if expected.issubset(team)]
     if len(candidates) == 1:
         index, = candidates
-        return {'allies':teams[index], 'enemies':teams[1-index]}
+        out = {'allies': teams[index], 'enemies': teams[1 - index]}
+        ally_lanes = _extract_official_member_lanes(raw_teams[index])
+        enemy_lanes = _extract_official_member_lanes(raw_teams[1 - index])
+        if ally_lanes:
+            out['allyLanes'] = ally_lanes
+        if enemy_lanes:
+            out['enemyLanes'] = enemy_lanes
+        if ally_lanes or enemy_lanes:
+            out['laneSource'] = 'gameflow'
+        return out
     return None
 
 
@@ -949,12 +983,14 @@ def _loading_roster(players, me, *, own_first=False):
     if own_team not in ('ORDER', 'CHAOS'):
         return None
     teams = {'allies': [], 'enemies': []}
+    ally_members, enemy_members = [], []
     for player in players:
         team = player.get('team')
         if team in ('ORDER', 'CHAOS'):
             side = 'allies' if team == own_team else 'enemies'
             if len(teams[side]) < 5:
                 teams[side].append(_champion_key(player)[2])
+                (ally_members if side == 'allies' else enemy_members).append(player)
     # Live Client groups the physical loading rows by ORDER (top) and CHAOS
     # (bottom). Keep that order separate from the sidebars' local-player sides.
     # LCU's gameflow roster exposes membership before the cards have a column order.
@@ -976,6 +1012,14 @@ def _loading_roster(players, me, *, own_first=False):
     if columns:
         sides = ('allies', 'enemies') if own_team == 'ORDER' else ('enemies', 'allies')
         teams['cardRows'] = [columns.get(side, [None] * 5) for side in sides]
+    ally_lanes = _extract_official_member_lanes(ally_members)
+    enemy_lanes = _extract_official_member_lanes(enemy_members)
+    if ally_lanes:
+        teams['allyLanes'] = ally_lanes
+    if enemy_lanes:
+        teams['enemyLanes'] = enemy_lanes
+    if ally_lanes or enemy_lanes:
+        teams['laneSource'] = 'live_2999'
     return teams
 
 
@@ -1128,6 +1172,13 @@ class StateMachine:
                     self._loading_column_conflicts.clear()
                     current_rows = [_fill_one_loading_slot(row, prior_teams) for row in current_rows]
                 roster['cardRows'] = current_rows
+                for lane_key in ('allyLanes', 'enemyLanes'):
+                    merged_lanes = dict(previous.get(lane_key) or {})
+                    merged_lanes.update(roster.get(lane_key) or {})
+                    if merged_lanes:
+                        roster[lane_key] = merged_lanes
+                if not roster.get('laneSource') and previous.get('laneSource'):
+                    roster['laneSource'] = previous['laneSource']
                 self.loading_roster = roster
             elif roster and not previous_rows:
                 self.loading_roster = roster

@@ -46,15 +46,19 @@ from ranked_counter_sync import (
     write_snapshot_atomic,
 )
 from ranked_insights import (
+    BOT_SYNERGY_MIN_GAMES,
     build_insights_snapshot,
     classify_champion_tags,
     extract_item_prices,
     fuse_time_curves,
+    merge_bot_synergies,
+    parse_opgg_bot_synergies,
     parse_opgg_game_lengths,
     parse_qq101_insights,
 )
 
 OPGG_CHAMPION_LANE_URL = 'https://lol-api-champion.op.gg/api/{region}/champions/ranked/{id}/{position}'
+OPGG_CHAMPION_SYNERGIES_URL = 'https://lol-api-champion.op.gg/api/{region}/champions/ranked/{id}/{position}/synergies'
 CDRAGON_BASE = 'https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/'
 CDRAGON_CHAMPION_URL = CDRAGON_BASE + 'v1/champions/{id}.json'
 CDRAGON_ITEMS_URL = CDRAGON_BASE + 'v1/items.json'
@@ -66,12 +70,13 @@ def sync_ranked_insights(
     tier: str = DEFAULT_OPGG_TIER,
     champion_ids: list[int] | None = None,
     min_solo_games: int = 10,
+    min_synergy_games: int = BOT_SYNERGY_MIN_GAMES,
     workers: int = 4,
     delay: float = 0.08,
     cache_dir: Path | None = None,
     fetcher: PoliteHttpFetcher | None = None,
 ) -> dict[str, Any]:
-    """Sync dual-source ranked insights (soloKills, playtime curves, comp tags, itemPrices)."""
+    """Sync dual-source ranked insights (soloKills, playtime curves, comp tags, itemPrices, botSynergies)."""
     http = fetcher or PoliteHttpFetcher(delay=delay, cache_dir=cache_dir)
     max_workers = max(1, min(workers, 4))
     query = f'?tier={urllib.parse.quote(tier)}' if tier else ''
@@ -192,7 +197,64 @@ def sync_ranked_insights(
             if curve:
                 op_curves[key] = curve
 
-    # 6. Merge QQ 101 + OP.GG curves + soloKills + CDragon comp tags for every champion.
+    # 6. Fetch OP.GG bot-lane ADC & SUPPORT duo synergies + compute net synergy delta vs single-hero WRs.
+    adc_base_wrs: dict[int, float] = {}
+    sup_base_wrs: dict[int, float] = {}
+    synergy_tasks: list[tuple[int, str]] = []
+    seen_syn_tasks: set[tuple[int, str]] = set()
+
+    for cid, ov_entry in overview.items():
+        ov_lanes = (ov_entry or {}).get('lanes') or {}
+        base_wr = ov_entry.get('baseWinRate')
+        b_wr = (ov_lanes.get('bottom') or {}).get('winRate')
+        u_wr = (ov_lanes.get('utility') or {}).get('winRate')
+        if isinstance(b_wr, (int, float)):
+            adc_base_wrs[cid] = float(b_wr)
+        elif isinstance(base_wr, (int, float)):
+            adc_base_wrs[cid] = float(base_wr)
+        if isinstance(u_wr, (int, float)):
+            sup_base_wrs[cid] = float(u_wr)
+        elif isinstance(base_wr, (int, float)):
+            sup_base_wrs[cid] = float(base_wr)
+
+    for cid in target_ids:
+        ov_lanes = (overview.get(cid) or {}).get('lanes') or {}
+        cnt_lanes = (counter_champs.get(str(cid)) or {}).get('lanes') or {}
+        for lane in ('bottom', 'utility'):
+            if (lane in ov_lanes or (not ov_lanes and lane in cnt_lanes)) and (cid, lane) not in seen_syn_tasks:
+                seen_syn_tasks.add((cid, lane))
+                synergy_tasks.append((cid, lane))
+
+    raw_synergy_rows: list[dict[str, Any]] = []
+
+    def _one_synergy(cid: int, lane: str) -> list[dict[str, Any]]:
+        op_pos = LANE_TO_OPGG[lane]
+        url = OPGG_CHAMPION_SYNERGIES_URL.format(
+            region=urllib.parse.quote(region),
+            id=cid,
+            position=op_pos,
+        ) + query
+        text = http.get_text(url, cache_key=f'opgg_{region}_{tier}_{cid}_{op_pos}_synergies.json')
+        if not text:
+            return []
+        try:
+            return parse_opgg_bot_synergies(cid, lane, json.loads(text), min_games=min_synergy_games)
+        except (ValueError, KeyError, TypeError):
+            return []
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for fut in as_completed([pool.submit(_one_synergy, cid, lane) for cid, lane in synergy_tasks]):
+            raw_synergy_rows.extend(fut.result())
+
+    bot_synergies = merge_bot_synergies(
+        raw_synergy_rows,
+        adc_base_wrs,
+        sup_base_wrs,
+        min_games=min_synergy_games,
+        source='opgg',
+    )
+
+    # 7. Merge QQ 101 + OP.GG curves + soloKills + CDragon comp tags for every champion.
     champions_merged: dict[int, dict[str, Any]] = {}
     for cid in target_ids:
         qq_lanes = (qq_by_champ.get(cid) or {}).get('lanes') or {}
@@ -227,6 +289,7 @@ def sync_ranked_insights(
     return build_insights_snapshot(
         champions_merged,
         item_prices=item_prices,
+        bot_synergies=bot_synergies,
         patch=patch or str(counter_snap.get('patch') or ''),
     )
 
@@ -236,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--region', default=DEFAULT_OPGG_REGION, help='OP.GG region (default: kr)')
     parser.add_argument('--tier', default=DEFAULT_OPGG_TIER, help='OP.GG tier (default: emerald_plus)')
     parser.add_argument('--min-solo-games', type=int, default=10, help='Minimum matchup games for solo-kill rate')
+    parser.add_argument('--min-synergy-games', type=int, default=BOT_SYNERGY_MIN_GAMES,
+                        help='Minimum games for bot duo synergy pair (default: 30)')
     parser.add_argument('--workers', type=int, default=4, help='Polite concurrency cap (1..4)')
     parser.add_argument('--delay', type=float, default=0.06, help='Polite delay between HTTP requests')
     parser.add_argument('--cache-dir', type=Path, default=None, help='Resumable checkpoint cache directory')
@@ -250,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         tier=args.tier,
         champion_ids=champ_ids,
         min_solo_games=args.min_solo_games,
+        min_synergy_games=args.min_synergy_games,
         workers=args.workers,
         delay=args.delay,
         cache_dir=args.cache_dir,
@@ -262,9 +328,11 @@ def main(argv: list[str] | None = None) -> int:
     solo_pairs = sum(
         len(l.get('soloKills') or {}) for c in champs.values() for l in (c.get('lanes') or {}).values()
     )
+    bot_syn_count = len(snapshot.get('botSynergies') or {})
     print(
         f"Wrote ranked insights snapshot: {len(champs)} champions, {curve_lanes} curves, "
-        f"{solo_pairs} soloKill pairs, {len(snapshot.get('itemPrices') or {})} item prices, "
+        f"{solo_pairs} soloKill pairs, {bot_syn_count} botSynergies, "
+        f"{len(snapshot.get('itemPrices') or {})} item prices, "
         f"{args.out.stat().st_size / 1024:.1f} KB -> {args.out}",
         flush=True,
     )
