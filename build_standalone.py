@@ -23,6 +23,7 @@ MARKER = b'RuneBundle-Zstd-v1'
 SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
 RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
 RANKED_ADDITIONS = frozenset({
+    'mvp/vision/ranked_ui_style.py',
     'mvp/vision/ranked_counter_data.py',
     'mvp/vision/ranked_counter.py',
     'mvp/vision/ranked_stats.py',

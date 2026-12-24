@@ -1,65 +1,77 @@
-"""Minimalist top-outside BP comp health & power-spike micro-pills for Ranked BP.
+"""Minimalist top-outside BP comp health & power-spike plaques for Ranked BP.
 
 Visual & UX contract:
   - Anchored horizontally centered outside the TOP edge of LeagueClientUx.
   - Purely click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`), zero focus stealing.
+  - Sharp 45-degree chamfered Hextech bronze-gold metallic plaques (replacing rounded web pills),
+    obsidian vertical gradients, recessed inner grooves, and native Beaufort/Spiegel mixed typography.
   - Ultra-restrained: completely hidden (returns None) when no hard comp warning or clear
-    power-spike advantage triggers. At most 3 narrow Hextech micro-pills (~26px tall @ 720p).
+    power-spike advantage triggers. At most 3 narrow Hextech plaques (~27px tall @ 720p).
   - Smoothly clamps downward inside monitor work area when the client sits near the top edge.
 """
 from __future__ import annotations
 
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 from ranked_rune_overlay import monitor_work_area
+import ranked_ui_style as hx
 
 # Logical dimensions at scale=1.0 (client height = 720px).
-PILL_HEIGHT = 26
-PILL_GAP = 7
+PILL_HEIGHT = 27
+PILL_GAP = 10
 OUTER_TOP_GAP = 6
 SCREEN_MARGIN = 4
 
-# Hextech palette tokens per pill tone
-_TONE_STYLES: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]] = {
-    # tone: (fill, border, text, accent_glyph)
+# Restrained Hextech metallic plaque styles per tone:
+# (fill_top, fill_bot, border_top, border_mid, border_bot, text_rgba, accent_rgba)
+_TONE_STYLES: dict[str, tuple[
+    tuple[int, int, int],
+    tuple[int, int, int],
+    tuple[int, int, int],
+    tuple[int, int, int],
+    tuple[int, int, int],
+    tuple[int, int, int, int],
+    tuple[int, int, int, int],
+]] = {
     'warn': (
-        (30, 20, 17, 242),
-        (216, 156, 70, 248),
-        (248, 214, 138, 255),
-        (244, 184, 78, 255),
+        (24, 19, 14),
+        (10, 10, 12),
+        (242, 224, 178),
+        (200, 155, 60),
+        (78, 56, 22),
+        (236, 210, 146, 255),
+        (223, 180, 92, 255),
     ),
     'early': (
-        (9, 34, 42, 242),
-        (24, 198, 184, 248),
-        (142, 244, 234, 255),
-        (24, 214, 198, 255),
+        (8, 26, 36),
+        (4, 12, 20),
+        (158, 234, 224),
+        (43, 196, 179),
+        (20, 82, 80),
+        (178, 236, 228, 255),
+        (43, 196, 179, 255),
     ),
     'mid': (
-        (12, 30, 44, 242),
-        (178, 148, 86, 248),
-        (238, 218, 166, 255),
-        (214, 180, 108, 255),
+        (11, 24, 38),
+        (5, 12, 22),
+        (232, 214, 172),
+        (182, 148, 86),
+        (68, 52, 24),
+        (234, 218, 176, 255),
+        (208, 174, 106, 255),
     ),
     'late': (
-        (26, 23, 16, 244),
-        (216, 180, 104, 252),
-        (246, 226, 168, 255),
-        (236, 198, 114, 255),
+        (20, 20, 18),
+        (8, 11, 16),
+        (244, 230, 190),
+        (204, 164, 80),
+        (74, 54, 22),
+        (240, 222, 172, 255),
+        (223, 192, 122, 255),
     ),
 }
-
-
-@lru_cache(maxsize=32)
-def _font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
-    name = 'msyhbd.ttc' if bold else 'msyh.ttc'
-    try:
-        return ImageFont.truetype(str(Path('C:/Windows/Fonts') / name), max(9, int(size)))
-    except OSError:
-        return ImageFont.load_default()
 
 
 def _draw_warn_icon(
@@ -71,19 +83,18 @@ def _draw_warn_icon(
 ) -> None:
     """Draw a crisp geometric warning triangle with an inner exclamation stem."""
     half_w = size * 0.56
-    top_y = cy - size * 0.50
+    top_y = cy - size * 0.48
     bot_y = cy + size * 0.48
     pts = [(cx, top_y), (cx + half_w, bot_y), (cx - half_w, bot_y)]
-    draw.polygon(pts, outline=color, fill=(color[0], color[1], color[2], 38))
+    draw.polygon(pts, fill=(color[0], color[1], color[2], 32))
     draw.line([pts[0], pts[1], pts[2], pts[0]], fill=color, width=max(1, round(size * 0.14)))
-    # Exclamation bar + dot
     draw.line(
-        [(cx, top_y + size * 0.30), (cx, bot_y - size * 0.30)],
+        [(cx, top_y + size * 0.28), (cx, bot_y - size * 0.30)],
         fill=color,
         width=max(1, round(size * 0.15)),
     )
     dot_r = max(0.8, size * 0.08)
-    draw.ellipse((cx - dot_r, bot_y - size * 0.18 - dot_r, cx + dot_r, bot_y - size * 0.18 + dot_r), fill=color)
+    draw.ellipse((cx - dot_r, bot_y - size * 0.17 - dot_r, cx + dot_r, bot_y - size * 0.17 + dot_r), fill=color)
 
 
 def _draw_spike_pip(
@@ -94,18 +105,15 @@ def _draw_spike_pip(
     color: tuple[int, int, int, int],
     tone: str,
 ) -> None:
-    """Draw a subtle geometric Hextech diamond or chevron pip for power-spike pills."""
+    """Draw a subtle geometric Hextech diamond or chevron pip for power-spike plaques."""
     r = size * 0.38
     if tone == 'early':
-        # Crisp upward-right energy chevron
-        pts = [(cx - r, cy + r * 0.35), (cx, cy - r * 0.65), (cx + r, cy + r * 0.35)]
-        draw.line(pts, fill=color, width=max(1, round(size * 0.18)), joint='curve')
-        pts2 = [(cx - r * 0.65, cy + r * 0.85), (cx, cy + r * 0.15), (cx + r * 0.65, cy + r * 0.85)]
-        draw.line(pts2, fill=(color[0], color[1], color[2], 180), width=max(1, round(size * 0.14)), joint='curve')
+        pts = [(cx - r, cy + r * 0.30), (cx, cy - r * 0.65), (cx + r, cy + r * 0.30)]
+        draw.line(pts, fill=color, width=max(1, round(size * 0.17)), joint='curve')
+        pts2 = [(cx - r * 0.65, cy + r * 0.80), (cx, cy + r * 0.12), (cx + r * 0.65, cy + r * 0.80)]
+        draw.line(pts2, fill=(color[0], color[1], color[2], 175), width=max(1, round(size * 0.13)), joint='curve')
     else:
-        # Hextech diamond emblem
-        pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
-        draw.polygon(pts, fill=color)
+        hx.draw_hex_diamond(draw, cx, cy, r, color)
 
 
 def compute_comp_bar_geometry(
@@ -167,7 +175,7 @@ def render_bp_comp_pills(
     *,
     scale: float = 1.0,
 ) -> Image.Image | None:
-    """Render 1~3 compact Hextech micro-pills for BP comp warnings & power-spike summary.
+    """Render 1~3 sharp 45-degree chamfered Hextech bronze-gold plaques for BP comp & spike hints.
 
     Returns `None` when there are no active pills (zero draw overhead when quiet).
     """
@@ -178,20 +186,20 @@ def render_bp_comp_pills(
         return None
 
     s = max(0.45, min(float(scale), 2.5))
-    pill_h = max(18, round(PILL_HEIGHT * s))
-    gap = max(4, round(PILL_GAP * s))
-    pad_l = max(7, round(9 * s))
-    pad_r = max(7, round(10 * s))
-    icon_sz = max(9, round(11 * s))
-    icon_gap = max(4, round(5 * s))
-    font = _font(max(9, round(11.5 * s)), bold=True)
+    pill_h = max(19, round(PILL_HEIGHT * s))
+    gap = max(6, round(PILL_GAP * s))
+    pad_l = max(8, round(10.5 * s))
+    pad_r = max(8, round(11.0 * s))
+    icon_sz = max(9, round(10.8 * s))
+    icon_gap = max(4, round(5.5 * s))
+    font_sz = max(9, round(11.2 * s))
+    cut = max(4, round(5.5 * s))
 
-    probe = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     measured: list[tuple[dict[str, Any], str, int]] = []
     for pill in pills:
         raw_txt = str(pill.get('text') or '').strip()
         display_txt = raw_txt.lstrip('⚠').strip() if raw_txt.startswith('⚠') else raw_txt
-        tw = probe.textlength(display_txt, font=font)
+        tw = hx.measure_mixed(display_txt, font_sz, bold=True, numeric_ascii=True)
         pw = int(round(pad_l + icon_sz + icon_gap + tw + pad_r))
         measured.append((pill, display_txt, pw))
 
@@ -200,33 +208,55 @@ def render_bp_comp_pills(
         return None
 
     image = Image.new('RGBA', (total_w, pill_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    radius = max(5, pill_h // 2)
-    border_w = max(1, round(1.15 * s))
     cy = pill_h / 2.0
 
     cursor_x = 0
-    for pill, display_txt, pw in measured:
+    for idx, (pill, display_txt, pw) in enumerate(measured):
         tone = str(pill.get('tone') or 'warn')
-        fill, border, txt_col, accent = _TONE_STYLES.get(tone, _TONE_STYLES['warn'])
-        draw.rounded_rectangle(
-            (cursor_x, 0, cursor_x + pw - 1, pill_h - 1),
-            radius=radius,
-            fill=fill,
-            outline=border,
-            width=border_w,
+        f_top, f_bot, b_top, b_mid, b_bot, txt_col, accent = _TONE_STYLES.get(tone, _TONE_STYLES['warn'])
+        plaque = hx.render_chamfer_plaque(
+            pw,
+            pill_h,
+            cut,
+            fill_top=f_top,
+            fill_bot=f_bot,
+            fill_alpha=244,
+            border_top=b_top,
+            border_mid=b_mid,
+            border_bot=b_bot,
+            border_alpha=248,
+            border_width=max(1, round(1.1 * s)),
+            inner_groove=True,
+            top_sheen=True,
         )
-        icon_cx = cursor_x + pad_l + icon_sz * 0.5
+        image.alpha_composite(plaque, (cursor_x, 0))
+        draw = ImageDraw.Draw(image)
+
+        icon_cx = cursor_x + pad_l + icon_sz * 0.48
         if tone == 'warn':
             _draw_warn_icon(draw, icon_cx, cy, icon_sz, accent)
         else:
             _draw_spike_pip(draw, icon_cx, cy, icon_sz, accent, tone)
 
         tx = cursor_x + pad_l + icon_sz + icon_gap
-        bbox = draw.textbbox((0, 0), display_txt, font=font)
-        th = bbox[3] - bbox[1]
-        ty = (pill_h - th) / 2.0 - bbox[1]
-        draw.text((tx, ty), display_txt, font=font, fill=txt_col)
+        hx.draw_mixed_text(
+            draw,
+            tx,
+            cy,
+            display_txt,
+            font_sz,
+            txt_col,
+            bold=True,
+            numeric_ascii=True,
+            stroke_width=1,
+            stroke_fill=hx.TEXT_SHADOW,
+        )
+
+        # Delicate bronze micro-diamond separator between adjacent plaques
+        if idx < len(measured) - 1:
+            sep_x = cursor_x + pw + gap / 2.0
+            hx.draw_hex_diamond(draw, sep_x, cy, max(1.6, 2.0 * s), (*hx.GOLD_ANTIQUE, 185))
+
         cursor_x += pw + gap
 
     return image

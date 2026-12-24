@@ -2,14 +2,16 @@
 
 Visual contract:
   - Flush outside LeagueClientUx left & right edges, vertically aligned to the 5 pick slots.
-  - Deep blue Hextech surface (#09141b), dark gold hairline border, circular portraits,
-    compact net winrate delta (+3.4%), and a compact lane selector trigger on every locked slot.
+  - 45-degree chamfered Hextech obsidian gradient plaques with 1px vertical metallic gold
+    hairline borders, recessed dark inner grooves, 4x supersampled metallic embossed circular
+    portraits, Beaufort numeric deltas (+3.4%), and a compact chamfered lane trigger button
+    on every locked slot with guaranteed breathing clearance above the 3rd portrait.
   - Three low-noise button states:
-      * Auto/default lane: Hextech dark-gold hairline border (`上▾`)
-      * Enemy flex pick (unpinned): warm amber-gold cue (`辅?▾`)
-      * Manual user lock: Hextech cyan-teal highlight (`#0ac8b9`) with subtle cyan dot
-  - Non-activating Hextech dropdown popup with 6 items (`自动 (X)` + 5 lanes), hover highlight,
-    active checkmark, unavailable-lane dimming, and automatic upward/downward monitor clamping.
+      * Auto/default lane: Hextech antique brass border (`上▾`)
+      * Enemy flex pick (unpinned): restrained warm amber-gold cue (`辅?▾`)
+      * Manual user lock: restrained Hextech teal (`#2BC4B3`) with miniature teal diamond
+  - Non-activating chamfered Hextech dropdown popup with 6 items (`自动 (X)` + 5 lanes),
+    hover highlight, active checkmark, unavailable-lane dimming, and automatic monitor clamping.
   - Main strip surface remains strictly click-through; ONLY the compact lane buttons and open
     dropdown menu rows expose non-activating hotspot hit regions.
 """
@@ -24,6 +26,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 import panel_design as data
 from ranked_counter_data import CANONICAL_LANES, LANE_FULL_LABELS_ZH, LANE_LABELS_ZH
 from ranked_stats_views import format_compact_summary, tier_color
+import ranked_ui_style as hx
 
 # Client vertical slot layout matching draft_attached.py (861px reference viewport).
 REF_VIEWPORT_HEIGHT = 861.0
@@ -38,89 +41,84 @@ OUTER_GAP = 4
 SCREEN_MARGIN = 4
 
 # Dropdown popup logical dimensions at scale=1.0.
-DROPDOWN_WIDTH = 116
+DROPDOWN_WIDTH = 118
 DROPDOWN_ROW_HEIGHT = 24
-DROPDOWN_PAD_X = 4
+DROPDOWN_PAD_X = 5
 DROPDOWN_PAD_Y = 5
-DROPDOWN_DIVIDER_GAP = 7
+DROPDOWN_DIVIDER_GAP = 8
 
-# Hextech color tokens
-HEX_CARD_BG = (9, 20, 27, 238)
-HEX_CARD_BG_SELF = (16, 26, 30, 244)
-HEX_OUTER_BORDER = (120, 90, 40, 235)
-HEX_SELF_BORDER = (200, 170, 110, 255)
-HEX_CONSENSUS_RING = (216, 180, 104, 255)   # Bright Hextech dark-gold rim for dual-source consensus
-HEX_FALLBACK_RING = (95, 112, 123, 225)     # Softer secondary rim for single-source fallback
-HEX_AVATAR_BG = (6, 14, 20, 255)
+# Restrained Hextech metallic color tokens
+HEX_CARD_BG = (7, 15, 28, 240)
+HEX_CARD_BG_SELF = (15, 21, 24, 246)
+HEX_OUTER_BORDER = (168, 134, 72, 242)
+HEX_SELF_BORDER = (208, 168, 86, 255)
+HEX_CONSENSUS_RING = (200, 155, 60, 255)     # Antique Hextech gold mid-band for dual-source consensus
+HEX_FALLBACK_RING = (118, 108, 90, 255)      # Matte iron-bronze mid-band for single-source fallback
+HEX_AVATAR_BG = (4, 10, 18, 255)
 
 # Lane selector trigger button tokens (3 low-noise states + hover/open feedback)
-HEX_BADGE_BG = (12, 26, 36, 248)
-HEX_BADGE_BORDER = (146, 117, 63, 248)
-HEX_BADGE_TEXT = (228, 203, 148, 255)
-HEX_BADGE_HOVER_BG = (20, 41, 55, 252)
-HEX_BADGE_HOVER_BORDER = (202, 168, 102, 255)
+HEX_BADGE_BG = (8, 18, 30, 248)
+HEX_BADGE_BORDER = (168, 134, 72, 255)
+HEX_BADGE_TEXT = (224, 204, 160, 255)
+HEX_BADGE_HOVER_BG = (16, 32, 46, 252)
+HEX_BADGE_HOVER_BORDER = (212, 178, 110, 255)
 
-HEX_FLEX_BG = (34, 27, 17, 250)
-HEX_FLEX_BORDER = (224, 168, 72, 255)
-HEX_FLEX_TEXT = (248, 210, 120, 255)
-HEX_FLEX_HOVER_BG = (48, 38, 22, 252)
+HEX_FLEX_BG = (28, 22, 15, 250)
+HEX_FLEX_BORDER = (218, 174, 86, 255)
+HEX_FLEX_TEXT = (240, 212, 144, 255)
+HEX_FLEX_HOVER_BG = (40, 31, 19, 252)
 
-HEX_MANUAL_BG = (10, 39, 45, 252)
-HEX_MANUAL_BORDER = (10, 200, 185, 255)      # #0ac8b9 Hextech cyan-teal
-HEX_MANUAL_TEXT = (114, 244, 233, 255)
-HEX_MANUAL_HOVER_BG = (14, 52, 60, 254)
-HEX_MANUAL_CARD_BORDER = (34, 148, 140, 240)
+HEX_MANUAL_BG = (8, 30, 36, 252)
+HEX_MANUAL_BORDER = (43, 196, 179, 255)      # #2BC4B3 restrained Hextech teal
+HEX_MANUAL_TEXT = (146, 232, 222, 255)
+HEX_MANUAL_HOVER_BG = (12, 42, 49, 254)
+HEX_MANUAL_CARD_BORDER = (43, 168, 156, 245)
 
 # Dropdown popup tokens
-HEX_DD_BG = (8, 19, 27, 252)
-HEX_DD_BORDER = (182, 146, 82, 255)
-HEX_DD_INNER_BORDER = (86, 68, 38, 145)
-HEX_DD_DIVIDER = (128, 100, 50, 130)
-HEX_DD_HOVER_BG = (25, 51, 67, 252)
-HEX_DD_HOVER_BORDER = (176, 144, 84, 190)
-HEX_DD_ACTIVE_AUTO_BG = (24, 36, 42, 248)
-HEX_DD_ACTIVE_AUTO_ACCENT = (216, 180, 104, 255)
-HEX_DD_ACTIVE_MANUAL_BG = (11, 44, 50, 250)
-HEX_DD_ACTIVE_MANUAL_ACCENT = (10, 200, 185, 255)
-HEX_DD_TEXT = (238, 229, 208, 255)
-HEX_DD_SUBTEXT = (176, 164, 134, 255)
-HEX_DD_DISABLED_TEXT = (122, 131, 138, 220)
-HEX_DD_NODATA_TEXT = (134, 142, 148, 215)
+HEX_DD_BG = (6, 14, 25, 252)
+HEX_DD_BORDER = (200, 155, 60, 255)
+HEX_DD_INNER_BORDER = (74, 55, 23, 155)
+HEX_DD_DIVIDER = (156, 126, 70, 165)
+HEX_DD_HOVER_BG = (19, 39, 54, 250)
+HEX_DD_HOVER_BORDER = (188, 154, 92, 138)
+HEX_DD_ACTIVE_AUTO_BG = (20, 30, 38, 248)
+HEX_DD_ACTIVE_AUTO_ACCENT = (223, 192, 122, 255)
+HEX_DD_ACTIVE_MANUAL_BG = (9, 36, 42, 250)
+HEX_DD_ACTIVE_MANUAL_ACCENT = (43, 196, 179, 255)
+HEX_DD_TEXT = (240, 230, 210, 255)
+HEX_DD_SUBTEXT = (181, 170, 146, 255)
+HEX_DD_DISABLED_TEXT = (120, 126, 132, 215)
+HEX_DD_NODATA_TEXT = (134, 138, 142, 210)
 
-HEX_DELTA_POS = (137, 228, 201, 255)
-HEX_DELTA_STRONG = (98, 255, 130, 255)
-HEX_DELTA_NEG = (245, 151, 143, 255)
-HEX_DELTA_MUTED = (187, 181, 164, 255)
-HEX_IVORY = (240, 230, 210, 255)
-HEX_MUTED = (168, 164, 150, 255)
+HEX_DELTA_POS = hx.SEM_POS
+HEX_DELTA_STRONG = hx.SEM_POS_STRONG
+HEX_DELTA_NEG = hx.SEM_NEG
+HEX_DELTA_MUTED = hx.TEXT_MUTED
+HEX_IVORY = hx.TEXT_IVORY
+HEX_MUTED = hx.TEXT_MUTED
 
 # Personal 14m matchup ledger micro-tag tokens (disadvantage / advantage / even)
 HEX_LEDGER_TAG_STYLES = {
     'disadvantage': (
-        (46, 18, 22, 236),
-        (214, 98, 90, 228),
-        (252, 168, 158, 255),
+        (28, 14, 19, 212),
+        (192, 92, 88, 232),
+        (232, 152, 146, 255),
     ),
     'advantage': (
-        (10, 38, 36, 236),
-        (24, 198, 184, 228),
-        (126, 244, 228, 255),
+        (9, 28, 31, 212),
+        (43, 196, 179, 232),
+        (134, 224, 212, 255),
     ),
     'even': (
-        (20, 30, 38, 232),
-        (138, 124, 92, 206),
-        (218, 212, 196, 255),
+        (14, 23, 33, 210),
+        (146, 126, 88, 214),
+        (216, 206, 186, 255),
     ),
 }
 
 
-@lru_cache(maxsize=64)
 def _font(size: int, bold: bool = False, numeric: bool = False) -> ImageFont.FreeTypeFont:
-    name = ('consolab.ttf' if bold else 'consola.ttf') if numeric else ('msyhbd.ttc' if bold else 'msyh.ttc')
-    try:
-        return ImageFont.truetype(str(Path('C:/Windows/Fonts') / name), max(9, int(size)))
-    except OSError:
-        return ImageFont.load_default()
+    return hx.hex_font(size, bold=bold, numeric=numeric, text='0' if numeric else '中')
 
 
 def _circle_portrait(champion_id: int, size: int) -> Image.Image | None:
@@ -142,9 +140,9 @@ def _circle_portrait_at(champion_id: int, size: int, path: str) -> Image.Image |
             face = ImageOps.fit(rgba, (size, size), method=Image.Resampling.LANCZOS)
     except (OSError, ValueError):
         return None
-    mask = Image.new('L', (size * 2, size * 2), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size * 2 - 1, size * 2 - 1), fill=255)
-    mask = mask.resize((size, size), Image.Resampling.LANCZOS)
+    mask = Image.new('L', (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    mask = mask.resize((size, size), Image.Resampling.BOX)
     face.putalpha(ImageChops.multiply(face.getchannel('A'), mask))
     return face
 
@@ -159,7 +157,7 @@ def _draw_chevron(
     *,
     upward: bool = False,
 ) -> None:
-    """Draw a razor-sharp geometric Hextech dropdown triangle (no font-glyph fallback risk)."""
+    """Draw a razor-sharp geometric Hextech dropdown triangle."""
     if upward:
         pts = [(cx - half_w, cy + half_h), (cx + half_w, cy + half_h), (cx, cy - half_h)]
     else:
@@ -251,7 +249,6 @@ def compute_strip_geometry(
     gap = max(2, round(OUTER_GAP * scale))
     margin = SCREEN_MARGIN
 
-    # Ensure strip height fits within monitor height.
     max_h = max(100, (mb - mt) - 2 * margin)
     strip_h = min(strip_h, max_h)
     raw_y = ct + strip_top_rel
@@ -286,7 +283,6 @@ def compute_strip_geometry(
             x = mr - margin - width
             mode = 'clamped-compact'
 
-    # Final hard clamp against monitor boundaries.
     x = max(ml, min(x, mr - width))
     clamped_y = max(mt, min(clamped_y, mb - strip_h))
     compact = mode != 'outer'
@@ -341,12 +337,9 @@ def render_bp_counter_strip(
 ) -> Image.Image | tuple[Image.Image, dict[str, tuple[int, int, int, int]]] | None:
     """Render one vertical outer strip (left or right) aligned with the 5 pick slots.
 
-    Every locked slot receives a compact Hextech lane dropdown button in the top-right corner
-    of its card (3 low-noise visual states: auto dark-gold, enemy flex warm-amber, manual cyan-teal).
-    Unlocked/hovered slots stay blank and produce no hotspots.
-
-    Returns an RGBA Pillow Image sized `(geometry['width'], geometry['height'])` by default,
-    or `(image, hotspots)` when `return_hotspots=True`, or `None` if nothing is visible.
+    Every locked slot receives a chamfered Hextech lane dropdown button in the top-right corner
+    of its card (3 low-noise visual states: auto antique-gold, enemy flex warm-amber, manual teal),
+    with explicit vertical breathing clearance above the 3rd circular portrait.
     """
     width = int(geometry['width'])
     height = int(geometry['height'])
@@ -356,7 +349,6 @@ def render_bp_counter_strip(
     action_side = 'myTeam' if side == 'left' else 'theirTeam'
     bands = geometry['slotBands']
 
-    # Check if there is anything to paint on this side.
     has_content = False
     for idx in range(SLOT_COUNT):
         slot = slots[idx] if idx < len(slots) else None
@@ -374,13 +366,15 @@ def render_bp_counter_strip(
     draw = ImageDraw.Draw(image)
     hotspots: dict[str, tuple[int, int, int, int]] = {}
 
-    delta_font = _font(max(9, round((10 if compact else 10.5) * scale)), bold=True, numeric=True)
-    badge_font = _font(max(9, round(9.5 * scale)), bold=True)
+    delta_sz = max(9, round((10.0 if compact else 10.8) * scale))
+    delta_font = _font(delta_sz, bold=True, numeric=True)
+    badge_sz = max(9, round(9.3 * scale))
     mono_font = _font(max(9, round(10 * scale)), bold=True)
-    stats_font = _font(max(9, round(9.5 * scale)), bold=True)
+    stats_sz = max(9, round(9.3 * scale))
 
-    pad_x = max(4, round((5 if compact else 7) * scale))
-    pad_y = max(2, round(3 * scale))
+    pad_x = max(5, round((5.5 if compact else 7.5) * scale))
+    pad_y = max(2, round(3.0 * scale))
+    card_cut = max(4, round(5.5 * scale))
 
     for idx in range(SLOT_COUNT):
         if idx >= len(bands):
@@ -396,30 +390,46 @@ def render_bp_counter_strip(
         if not is_locked and stats is None:
             continue
 
-        card_top = top_y + max(2, round(3 * scale))
-        card_bot = bot_y - max(2, round(3 * scale))
-        if card_bot - card_top < 24:
+        card_top = top_y + max(2, round(2.5 * scale))
+        card_bot = bot_y - max(2, round(2.5 * scale))
+        card_h = card_bot - card_top
+        if card_h < 24:
             continue
 
         is_self = bool(slot and slot.get('isSelf'))
         is_manual = bool(is_locked and slot and slot.get('isManualLane'))
-        bg = HEX_CARD_BG_SELF if is_self else HEX_CARD_BG
-        if is_manual:
-            border = HEX_MANUAL_CARD_BORDER
-        elif is_self:
-            border = HEX_SELF_BORDER
-        else:
-            border = HEX_OUTER_BORDER
-        radius = max(3, round(5 * scale))
-        draw.rounded_rectangle(
-            (0, card_top, width - 1, card_bot - 1),
-            radius=radius,
-            fill=bg,
-            outline=border,
-            width=max(1, round(scale)),
-        )
 
-        # Compact top header row: optional teammate stats on left + lane trigger button on right.
+        if is_manual:
+            b_top, b_mid, b_bot = (138, 224, 214), HEX_MANUAL_CARD_BORDER[:3], (20, 74, 72)
+            f_top, f_bot = (8, 22, 34), (4, 11, 20)
+        elif is_self:
+            b_top, b_mid, b_bot = hx.GOLD_SPECULAR, HEX_SELF_BORDER[:3], hx.GOLD_SHADOW
+            f_top, f_bot = hx.OBSIDIAN_SELF_TOP, hx.OBSIDIAN_SELF_BOT
+        else:
+            b_top, b_mid, b_bot = (224, 202, 154), HEX_OUTER_BORDER[:3], (68, 52, 24)
+            f_top, f_bot = hx.OBSIDIAN_TOP, hx.OBSIDIAN_BOT
+
+        plaque = hx.render_chamfer_plaque(
+            width,
+            card_h,
+            card_cut,
+            fill_top=f_top,
+            fill_bot=f_bot,
+            fill_alpha=242 if not is_self else 246,
+            border_top=b_top,
+            border_mid=b_mid,
+            border_bot=b_bot,
+            border_alpha=248 if is_self else 238,
+            border_width=max(1, round(scale)),
+            inner_groove=True,
+            top_sheen=True,
+            diamond_top=False,
+            diamond_bottom=False,
+        )
+        image.alpha_composite(plaque, (0, card_top))
+        draw = ImageDraw.Draw(image)
+
+        # Compact top header row: optional teammate stats on left + chamfered lane trigger button on right.
         btn_rect: tuple[int, int, int, int] | None = None
         header_bottom = card_top + pad_y
         if is_locked and slot is not None:
@@ -430,56 +440,69 @@ def render_bp_counter_strip(
             btn_label = f'{base_lbl}?' if btn_state == 'flex' else base_lbl
 
             if btn_state == 'manual':
-                btn_fill = HEX_MANUAL_HOVER_BG if (is_open or is_hover) else HEX_MANUAL_BG
-                btn_border = HEX_MANUAL_BORDER
+                bf_top = (14, 46, 54) if (is_open or is_hover) else (9, 32, 38)
+                bf_bot = (8, 28, 34) if (is_open or is_hover) else (5, 20, 25)
+                bb_top, bb_mid, bb_bot = (154, 236, 226), HEX_MANUAL_BORDER[:3], (18, 90, 86)
+                bb_alpha = HEX_MANUAL_BORDER[3]
                 btn_text = HEX_MANUAL_TEXT
             elif btn_state == 'flex':
-                btn_fill = HEX_FLEX_HOVER_BG if (is_open or is_hover) else HEX_FLEX_BG
-                btn_border = HEX_FLEX_BORDER
+                bf_top = (44, 34, 20) if (is_open or is_hover) else (30, 23, 15)
+                bf_bot = (24, 18, 11) if (is_open or is_hover) else (16, 13, 9)
+                bb_top, bb_mid, bb_bot = (246, 224, 168), HEX_FLEX_BORDER[:3], (86, 62, 24)
+                bb_alpha = HEX_FLEX_BORDER[3]
                 btn_text = HEX_FLEX_TEXT
             else:
-                btn_fill = HEX_BADGE_HOVER_BG if (is_open or is_hover) else HEX_BADGE_BG
-                btn_border = HEX_BADGE_HOVER_BORDER if (is_open or is_hover) else HEX_BADGE_BORDER
+                bf_top = (18, 36, 50) if (is_open or is_hover) else (11, 23, 36)
+                bf_bot = (10, 21, 32) if (is_open or is_hover) else (6, 14, 24)
+                mid_col = HEX_BADGE_HOVER_BORDER if (is_open or is_hover) else HEX_BADGE_BORDER
+                bb_top, bb_mid, bb_bot = (232, 214, 170), mid_col[:3], (68, 52, 24)
+                bb_alpha = mid_col[3]
                 btn_text = HEX_IVORY if (is_open or is_hover) else HEX_BADGE_TEXT
 
-            dot_r = max(2, round(2.1 * scale)) if btn_state == 'manual' else 0
-            dot_span = (dot_r * 2 + max(2, round(3 * scale))) if dot_r else 0
-            label_w = draw.textlength(btn_label, font=badge_font)
-            chev_hw = max(2.2, 2.7 * scale)
-            chev_hh = max(1.8, 2.0 * scale)
-            inner_pad = max(4, round(5 * scale))
-            gap_tc = max(3, round(3.5 * scale))
+            dot_r = max(2.0, 2.2 * scale) if btn_state == 'manual' else 0.0
+            dot_span = (dot_r * 2.0 + max(2.5, 3.0 * scale)) if dot_r else 0.0
+            label_w = hx.measure_mixed(btn_label, badge_sz, bold=True, numeric_ascii=True)
+            chev_hw = max(2.1, 2.5 * scale)
+            chev_hh = max(1.6, 1.9 * scale)
+            inner_pad = max(4, round(4.8 * scale))
+            gap_tc = max(3, round(3.2 * scale))
 
             bw = max(round(26 * scale), round(inner_pad * 2 + dot_span + label_w + gap_tc + chev_hw * 2))
-            bh = max(14, round(15.5 * scale))
-            bx1 = width - max(3, round(4 * scale))
+            bh = max(13, round(14.5 * scale))
+            bx1 = width - max(4, round(5 * scale))
             bx0 = max(pad_x, bx1 - bw)
             by0 = card_top + max(2, round(2.5 * scale))
             by1 = min(card_bot - 2, by0 + bh)
             btn_rect = (int(bx0), int(by0), int(bx1), int(by1))
             hotspots[f'lane-btn:{action_side}:{idx}'] = btn_rect
 
-            draw.rounded_rectangle(
-                (bx0, by0, bx1 - 1, by1 - 1),
-                radius=max(2, round(3 * scale)),
-                fill=btn_fill,
-                outline=btn_border,
-                width=max(1, round(1.1 * scale)),
+            btn_plaque = hx.render_chamfer_plaque(
+                int(bx1 - bx0),
+                int(by1 - by0),
+                max(2, round(3 * scale)),
+                fill_top=bf_top,
+                fill_bot=bf_bot,
+                fill_alpha=248,
+                border_top=bb_top,
+                border_mid=bb_mid,
+                border_bot=bb_bot,
+                border_alpha=bb_alpha,
+                border_width=1,
+                inner_groove=False,
+                top_sheen=True,
             )
+            image.alpha_composite(btn_plaque, (int(bx0), int(by0)))
+            draw = ImageDraw.Draw(image)
 
             cursor_x = bx0 + inner_pad
             mid_y = (by0 + by1) / 2.0
             if dot_r:
-                draw.ellipse(
-                    (cursor_x, mid_y - dot_r, cursor_x + dot_r * 2, mid_y + dot_r),
-                    fill=HEX_MANUAL_BORDER,
-                )
+                hx.draw_hex_diamond(draw, cursor_x + dot_r, mid_y, dot_r, HEX_MANUAL_BORDER)
                 cursor_x += dot_span
-            ty = _text_visual_top(by0, by1 - by0, btn_label, badge_font, draw)
-            draw.text((cursor_x, ty), btn_label, font=badge_font, fill=btn_text)
+            hx.draw_mixed_text(draw, cursor_x, mid_y, btn_label, badge_sz, btn_text, bold=True, numeric_ascii=True)
             chev_cx = bx1 - inner_pad - chev_hw
             _draw_chevron(draw, chev_cx, mid_y + (0.4 if not is_open else -0.3), chev_hw, chev_hh, btn_text, upward=is_open)
-            header_bottom = max(header_bottom, by1 + max(1, round(2 * scale)))
+            header_bottom = max(header_bottom, by1)
 
         # Optional Flex 440 teammate ranked stats header strip (non-anonymous only).
         if stats is not None:
@@ -490,106 +513,118 @@ def render_bp_counter_strip(
                 kda = stats.get('kda')
                 extra = f' · {streak}' if streak else (f' · KDA {kda:.1f}' if kda is not None else '')
                 text_line = headline + extra
-            right_limit = (btn_rect[0] - max(3, round(4 * scale))) if btn_rect is not None else (width - pad_x)
+            right_limit = (btn_rect[0] - max(4, round(5 * scale))) if btn_rect is not None else (width - pad_x)
             avail_w = max(12, right_limit - pad_x)
-            while len(text_line) > 2 and draw.textlength(text_line, font=stats_font) > avail_w:
-                text_line = text_line[:-2] + '…'
-            stats_top = card_top + max(2, round(3 * scale))
-            if btn_rect is not None:
-                stats_y = _text_visual_top(btn_rect[1], btn_rect[3] - btn_rect[1], text_line, stats_font, draw)
-            else:
-                stats_y = stats_top
-            draw.text((pad_x, stats_y), text_line, font=stats_font, fill=tier_color(stats))
-            header_bottom = max(header_bottom, stats_top + max(13, round(15 * scale)))
+            text_line = hx.fit_mixed_text(text_line, avail_w, stats_sz, bold=True, numeric_ascii=True)
+            stats_cy = ((btn_rect[1] + btn_rect[3]) / 2.0) if btn_rect is not None else (card_top + max(8, round(9 * scale)))
+            hx.draw_mixed_text(draw, pad_x, stats_cy, text_line, stats_sz, tier_color(stats), bold=True, numeric_ascii=True)
+            header_bottom = max(header_bottom, round(stats_cy + stats_sz * 0.55))
 
         personal_matchup = slot.get('personalMatchup') if (is_locked and isinstance(slot, dict)) else None
         has_personal_tag = isinstance(personal_matchup, dict) and bool(personal_matchup.get('tag'))
-        footer_h = max(12, round(13.5 * scale)) if has_personal_tag else 0
-        footer_gap = max(1, round(2 * scale)) if has_personal_tag else 0
+        footer_h = max(11, round(11.8 * scale)) if has_personal_tag else 0
+        footer_gap = max(2, round(2.5 * scale)) if has_personal_tag else 0
 
         if counters:
-            # Draw 3 circular portraits + compact net counter delta (+3.4%) evenly spaced below header.
-            content_top = header_bottom
-            content_bot = card_bot - pad_y - footer_h - footer_gap
-            avail_h = max(18, content_bot - content_top)
-            delta_h = max(9, round((10.5 if has_personal_tag else 12) * scale))
-            gap_ad = max(1, round((1.2 if has_personal_tag else 2.0) * scale))
-            max_avatar_from_h = max(14, avail_h - delta_h - gap_ad)
-            col_w = (width - 2 * pad_x) / 3.0
-            max_avatar_from_w = max(14, int(col_w - max(4, round(6 * scale))))
-            cap_avatar = round(((30 if has_personal_tag else 38) if not compact else (26 if has_personal_tag else 32)) * scale)
-            avatar_sz = min(max_avatar_from_h, max_avatar_from_w, cap_avatar)
-            avatar_sz = max(14, avatar_sz)
+            # Explicit breathing clearance below the lane button so button NEVER kisses/touches the 3rd portrait ring!
+            header_clearance = max(4, round((3.5 if has_personal_tag else 4.5) * scale))
+            content_top = header_bottom + header_clearance
+            content_bot = card_bot - (footer_h + footer_gap + max(2, round(2 * scale)) if has_personal_tag else max(3, round(3 * scale)))
+            avail_h = max(16, content_bot - content_top)
 
-            block_h = avatar_sz + gap_ad + delta_h
-            start_y = content_top + max(0, (avail_h - block_h) // 2)
+            ring_w = max(1, round((1.5 if has_personal_tag else 1.8) * scale))
+            ring_top_pad = ring_w + 1
+            delta_h = max(9, round((9.5 if has_personal_tag else 11.2) * scale))
+            gap_ad = max(1, round((1.5 if has_personal_tag else 2.2) * scale))
+
+            max_avatar_from_h = max(14, int(avail_h - ring_top_pad - gap_ad - delta_h))
+            col_w = (width - 2 * pad_x) / 3.0
+            max_avatar_from_w = max(14, int(col_w - max(5, round(6.5 * scale))))
+            cap_avatar = round(((23 if has_personal_tag else 32) if not compact else (20 if has_personal_tag else 28)) * scale)
+            avatar_sz = max(14, min(max_avatar_from_h, max_avatar_from_w, cap_avatar))
+
+            block_h = ring_top_pad + avatar_sz + gap_ad + delta_h
+            start_y = content_top + ring_top_pad + max(0, (avail_h - block_h) // 2)
+            # Hard safety floor: outer metallic ring top MUST stay >= 3px below btn_rect bottom!
+            if btn_rect is not None:
+                min_ay = btn_rect[3] + max(3, round(3.5 * scale)) + ring_w
+                if start_y < min_ay:
+                    start_y = min_ay
 
             for c_idx, item in enumerate(counters[:3]):
                 cx = pad_x + (c_idx + 0.5) * col_w
-                ax = round(cx - avatar_sz / 2)
+                ax = round(cx - avatar_sz / 2.0)
                 ay = round(start_y)
                 consensus = bool(item.get('consensus'))
-                ring_color = HEX_CONSENSUS_RING if consensus else HEX_FALLBACK_RING
-                ring_width = max(2, round(1.8 * scale)) if consensus else max(1, round(1.0 * scale))
-
-                draw.ellipse(
-                    (ax - ring_width, ay - ring_width, ax + avatar_sz + ring_width - 1, ay + avatar_sz + ring_width - 1),
-                    fill=HEX_AVATAR_BG,
-                    outline=ring_color,
-                    width=ring_width,
-                )
+                preset = 'consensus' if consensus else 'fallback'
+                r_w = ring_w if consensus else max(1, round(1.2 * scale))
 
                 cid = int(item['championId'])
                 portrait = _circle_portrait(cid, avatar_sz)
-                if portrait is not None:
-                    image.alpha_composite(portrait, (ax, ay))
-                else:
-                    mono = _champion_monogram(cid)
-                    mw = draw.textlength(mono, font=mono_font)
-                    draw.text((ax + (avatar_sz - mw) / 2, ay + (avatar_sz - round(11 * scale)) / 2),
-                              mono, font=mono_font, fill=HEX_IVORY)
-
-                draw.ellipse(
-                    (ax - ring_width, ay - ring_width, ax + avatar_sz + ring_width - 1, ay + avatar_sz + ring_width - 1),
-                    outline=ring_color,
-                    width=ring_width,
+                hx.composite_metallic_circle(
+                    image,
+                    ax,
+                    ay,
+                    avatar_sz,
+                    portrait,
+                    preset=preset,
+                    ring_width=r_w,
+                    fallback_text=_champion_monogram(cid),
+                    fallback_font=mono_font,
+                    fallback_color=HEX_IVORY,
                 )
+                draw = ImageDraw.Draw(image)
 
                 delta_txt = format_delta_pct(item.get('delta'))
-                dw = draw.textlength(delta_txt, font=delta_font)
-                dy = ay + avatar_sz + gap_ad
-                draw.text(
-                    (cx - dw / 2, dy),
+                delta_cy = ay + avatar_sz + gap_ad + delta_h * 0.5
+                hx.draw_mixed_text(
+                    draw,
+                    cx,
+                    delta_cy,
                     delta_txt,
-                    font=delta_font,
-                    fill=_delta_color(item.get('delta')),
+                    delta_sz if not has_personal_tag else max(8, round(delta_sz * 0.90)),
+                    _delta_color(item.get('delta')),
+                    bold=True,
+                    numeric_ascii=True,
+                    align='center',
                     stroke_width=1,
-                    stroke_fill=(4, 10, 14, 220),
+                    stroke_fill=hx.TEXT_SHADOW,
                 )
 
         if has_personal_tag:
+            # Integrate 14m personal matchup smoothly into the recessed dark bottom trough of the chamfered slot.
             tone = str(personal_matchup.get('tone') or 'even')
             tag_fill, tag_border, tag_text_col = HEX_LEDGER_TAG_STYLES.get(tone, HEX_LEDGER_TAG_STYLES['even'])
-            tag_font = _font(max(8, round((8.8 if compact else 9.3) * scale)), bold=True)
+            tag_sz = max(8, round((8.5 if compact else 9.0) * scale))
             tag_txt = str(personal_matchup['tag']).strip()
-            tx0 = max(3, pad_x - 1)
-            tx1 = width - max(3, pad_x - 1)
+            inset_x = max(3, round(card_cut * 0.72))
+            tx0 = inset_x
+            tx1 = width - inset_x
             ty1 = card_bot - max(2, round(2.5 * scale))
             ty0 = max(header_bottom + 1, ty1 - footer_h)
-            draw.rounded_rectangle(
-                (tx0, ty0, tx1 - 1, ty1 - 1),
-                radius=max(2, round(3 * scale)),
+
+            # Recessed bottom groove fill + crisp accent top hairline (no harsh floating pill box!)
+            draw.polygon(
+                hx.chamfer_polygon(tx0, ty0, tx1 - 1, ty1 - 1, max(1.5, round(2.0 * scale))),
                 fill=tag_fill,
-                outline=tag_border,
-                width=1,
             )
+            draw.line((tx0 + 2, ty0, tx1 - 3, ty0), fill=tag_border, width=1)
+            # Subtle center accent diamond on the trough hairline
+            hx.draw_hex_diamond(draw, (tx0 + tx1) / 2.0, float(ty0), max(1.5, 1.8 * scale), tag_border)
+
             avail_tag_w = max(12, (tx1 - tx0) - max(4, round(6 * scale)))
-            while len(tag_txt) > 3 and draw.textlength(tag_txt, font=tag_font) > avail_tag_w:
-                tag_txt = tag_txt[:-2] + '…'
-            tw = draw.textlength(tag_txt, font=tag_font)
-            t_x = tx0 + (tx1 - tx0 - tw) / 2.0
-            t_y = _text_visual_top(ty0, ty1 - ty0, tag_txt, tag_font, draw)
-            draw.text((t_x, t_y), tag_txt, font=tag_font, fill=tag_text_col)
+            tag_txt = hx.fit_mixed_text(tag_txt, avail_tag_w, tag_sz, bold=True, numeric_ascii=True)
+            hx.draw_mixed_text(
+                draw,
+                (tx0 + tx1) / 2.0,
+                (ty0 + ty1) / 2.0 + 0.5,
+                tag_txt,
+                tag_sz,
+                tag_text_col,
+                bold=True,
+                numeric_ascii=True,
+                align='center',
+            )
 
     if return_hotspots:
         return image, hotspots
@@ -603,10 +638,10 @@ def render_bp_counter_strip(
 def dropdown_dimensions(scale: float) -> tuple[int, int]:
     """Return physical pixel `(width, height)` for the 6-item Hextech lane dropdown."""
     s = max(0.45, min(float(scale), 2.5))
-    menu_w = max(86, round(DROPDOWN_WIDTH * s))
+    menu_w = max(88, round(DROPDOWN_WIDTH * s))
     row_h = max(18, round(DROPDOWN_ROW_HEIGHT * s))
     pad_y = max(3, round(DROPDOWN_PAD_Y * s))
-    div_gap = max(5, round(DROPDOWN_DIVIDER_GAP * s))
+    div_gap = max(6, round(DROPDOWN_DIVIDER_GAP * s))
     menu_h = pad_y * 2 + row_h * 6 + div_gap
     return int(menu_w), int(menu_h)
 
@@ -640,7 +675,6 @@ def compute_dropdown_geometry(
     gap = max(2, round(3 * scale))
     margin = SCREEN_MARGIN
 
-    # Right-align popup with trigger button's right edge so it hugs the strip cleanly.
     raw_x = btn_r - menu_w
     x = max(ml + margin, min(raw_x, mr - margin - menu_w))
 
@@ -660,7 +694,6 @@ def compute_dropdown_geometry(
         raw_y = btn_b + gap
 
     y = max(mt + margin, min(raw_y, mb - margin - menu_h))
-    # Final hard clamp against exact monitor bounds.
     x = max(ml, min(x, mr - menu_w))
     y = max(mt, min(y, mb - menu_h))
 
@@ -702,21 +735,13 @@ def render_lane_dropdown(
     *,
     hover_key: str | None = None,
 ) -> tuple[Image.Image, dict[str, tuple[int, int, int, int]], list[dict[str, Any]]]:
-    """Render the 6-item native Hextech lane selector dropdown popup.
-
-    Items:
-      0. `自动 (X)` — clears manual override and reverts to automatic inference
-      1..5. `上单`, `打野`, `中单`, `下路`, `辅助`
-    Lanes absent from `slot['availableLanes']` (when provided) are dimmed and marked `无数据`.
-
-    Returns `(image, hotspots, row_meta)`.
-    """
+    """Render the 6-item 45-degree chamfered Hextech lane selector dropdown popup."""
     s = max(0.45, min(float(scale), 2.5))
     menu_w, menu_h = dropdown_dimensions(s)
     row_h = max(18, round(DROPDOWN_ROW_HEIGHT * s))
-    pad_x = max(3, round(DROPDOWN_PAD_X * s))
+    pad_x = max(4, round(DROPDOWN_PAD_X * s))
     pad_y = max(3, round(DROPDOWN_PAD_Y * s))
-    div_gap = max(5, round(DROPDOWN_DIVIDER_GAP * s))
+    div_gap = max(6, round(DROPDOWN_DIVIDER_GAP * s))
 
     is_manual = bool(slot.get('isManualLane'))
     active_lane = slot.get('lane')
@@ -724,29 +749,31 @@ def render_lane_dropdown(
     avail_raw = slot.get('availableLanes')
     available_set: set[str] | None = set(avail_raw) if isinstance(avail_raw, (list, tuple, set, frozenset)) else None
 
-    image = Image.new('RGBA', (menu_w, menu_h), (0, 0, 0, 0))
+    cut = max(4, round(5.5 * s))
+    image = hx.render_chamfer_plaque(
+        menu_w,
+        menu_h,
+        cut,
+        fill_top=(9, 20, 35),
+        fill_bot=(4, 10, 19),
+        fill_alpha=250,
+        border_top=hx.GOLD_SPECULAR,
+        border_mid=HEX_DD_BORDER[:3],
+        border_bot=hx.GOLD_SHADOW,
+        border_alpha=255,
+        border_width=max(1, round(1.2 * s)),
+        inner_groove=True,
+        top_sheen=True,
+        diamond_top=True,
+        diamond_bottom=False,
+    ).copy()
     draw = ImageDraw.Draw(image)
 
-    radius = max(3, round(4 * s))
-    # Outer Hextech deep-blue card + dark gold frame + delicate inner bevel.
-    draw.rounded_rectangle(
-        (0, 0, menu_w - 1, menu_h - 1),
-        radius=radius,
-        fill=HEX_DD_BG,
-        outline=HEX_DD_BORDER,
-        width=max(1, round(1.3 * s)),
-    )
-    if menu_w > 6 and menu_h > 6:
-        draw.rounded_rectangle(
-            (2, 2, menu_w - 3, menu_h - 3),
-            radius=max(2, radius - 1),
-            outline=HEX_DD_INNER_BORDER,
-            width=1,
-        )
+    # Subtle top metallic gleam bar just below upper edge
+    hx.draw_tapered_divider(image, cut + 4, 2, menu_w - cut - 5, 2, color=hx.GOLD_SPECULAR, max_alpha=110, diamond=False)
 
-    item_font = _font(max(9, round(11 * s)), bold=False)
-    item_bold_font = _font(max(9, round(11 * s)), bold=True)
-    sub_font = _font(max(8, round(9.5 * s)), bold=False)
+    item_sz = max(9, round(11.0 * s))
+    sub_sz = max(8, round(9.4 * s))
 
     items: list[dict[str, Any]] = [
         {
@@ -772,19 +799,26 @@ def render_lane_dropdown(
     hotspots: dict[str, tuple[int, int, int, int]] = {}
     row_meta: list[dict[str, Any]] = []
     cur_y = pad_y
-    row_radius = max(2, round(3 * s))
-    accent_w = max(2, round(2.5 * s))
-    text_left = pad_x + max(6, round(8 * s))
+    row_cut = max(2, round(2.5 * s))
+    accent_w = max(2, round(2.2 * s))
+    text_left = pad_x + max(7, round(8.5 * s))
     right_margin = pad_x + max(5, round(6 * s))
 
     for idx, item in enumerate(items):
         if idx == 1:
             div_y = cur_y + div_gap // 2
-            draw.line(
-                (pad_x + 3, div_y, menu_w - pad_x - 4, div_y),
-                fill=HEX_DD_DIVIDER,
-                width=1,
+            hx.draw_tapered_divider(
+                image,
+                pad_x + 3,
+                div_y,
+                menu_w - pad_x - 4,
+                div_y,
+                color=hx.GOLD_ANTIQUE,
+                max_alpha=175,
+                diamond=True,
+                diamond_radius=max(1.8, 2.0 * s),
             )
+            draw = ImageDraw.Draw(image)
             cur_y += div_gap
 
         ry0 = cur_y
@@ -798,62 +832,63 @@ def render_lane_dropdown(
         is_hover = enabled and hover_key == key
 
         if is_hover:
-            draw.rounded_rectangle(
-                (rx0, ry0, rx1 - 1, ry1 - 1),
-                radius=row_radius,
+            draw.polygon(
+                hx.chamfer_polygon(rx0, ry0 + 1, rx1 - 1, ry1 - 2, row_cut),
                 fill=HEX_DD_HOVER_BG,
                 outline=HEX_DD_HOVER_BORDER,
-                width=1,
             )
         elif is_active:
             fill_active = HEX_DD_ACTIVE_MANUAL_BG if item['isManualActive'] else HEX_DD_ACTIVE_AUTO_BG
-            draw.rounded_rectangle(
-                (rx0, ry0, rx1 - 1, ry1 - 1),
-                radius=row_radius,
+            draw.polygon(
+                hx.chamfer_polygon(rx0, ry0 + 1, rx1 - 1, ry1 - 2, row_cut),
                 fill=fill_active,
             )
 
         if is_active:
             accent = HEX_DD_ACTIVE_MANUAL_ACCENT if item['isManualActive'] else HEX_DD_ACTIVE_AUTO_ACCENT
-            draw.rounded_rectangle(
-                (rx0, ry0 + max(2, round(3 * s)), rx0 + accent_w, ry1 - max(2, round(3 * s))),
-                radius=1,
+            draw.rectangle(
+                (rx0 + 1, ry0 + max(3, round(3.5 * s)), rx0 + 1 + accent_w, ry1 - max(3, round(3.5 * s))),
                 fill=accent,
             )
 
         if not enabled:
             lbl_color = HEX_DD_DISABLED_TEXT
-            font_use = item_font
+            bold_use = False
         elif is_active:
             lbl_color = HEX_MANUAL_TEXT if item['isManualActive'] else HEX_DD_ACTIVE_AUTO_ACCENT
-            font_use = item_bold_font
+            bold_use = True
         elif is_hover:
             lbl_color = HEX_IVORY
-            font_use = item_bold_font
+            bold_use = True
         else:
             lbl_color = HEX_DD_TEXT
-            font_use = item_font
+            bold_use = False
 
-        lbl_y = _text_visual_top(ry0, row_h, item['label'], font_use, draw)
-        draw.text((text_left, lbl_y), item['label'], font=font_use, fill=lbl_color)
+        mid_y = (ry0 + ry1) / 2.0
+        lw = hx.draw_mixed_text(draw, text_left, mid_y, item['label'], item_sz, lbl_color, bold=bold_use, numeric_ascii=True)
 
         if key == 'auto' and item['sub']:
-            lw = draw.textlength(item['label'], font=font_use)
             sub_x = text_left + lw + max(3, round(4 * s))
-            sub_y = _text_visual_top(ry0, row_h, item['sub'], sub_font, draw)
             sub_col = HEX_DD_ACTIVE_AUTO_ACCENT if is_active else HEX_DD_SUBTEXT
-            draw.text((sub_x, sub_y), item['sub'], font=sub_font, fill=sub_col)
+            hx.draw_mixed_text(draw, sub_x, mid_y, item['sub'], sub_sz, sub_col, bold=False, numeric_ascii=True)
         elif not enabled and item['sub']:
-            sw = draw.textlength(item['sub'], font=sub_font)
-            sub_y = _text_visual_top(ry0, row_h, item['sub'], sub_font, draw)
-            draw.text((menu_w - right_margin - sw, sub_y), item['sub'], font=sub_font, fill=HEX_DD_NODATA_TEXT)
+            hx.draw_mixed_text(
+                draw,
+                menu_w - right_margin,
+                mid_y,
+                item['sub'],
+                sub_sz,
+                HEX_DD_NODATA_TEXT,
+                bold=False,
+                numeric_ascii=True,
+                align='right',
+            )
 
         if is_active:
-            check_sz = max(7.0, 8.5 * s)
+            check_sz = max(7.0, 8.2 * s)
             check_x = menu_w - right_margin - check_sz
-            check_cy = (ry0 + ry1) / 2.0
             check_col = HEX_DD_ACTIVE_MANUAL_ACCENT if item['isManualActive'] else HEX_DD_ACTIVE_AUTO_ACCENT
-            _draw_checkmark(draw, check_x, check_cy, check_sz, check_col, width=max(1, round(1.7 * s)))
+            _draw_checkmark(draw, check_x, mid_y, check_sz, check_col, width=max(1, round(1.6 * s)))
 
         action_name = f'lane-select:{key}' if enabled else f'lane-disabled:{key}'
         hotspots[action_name] = rect

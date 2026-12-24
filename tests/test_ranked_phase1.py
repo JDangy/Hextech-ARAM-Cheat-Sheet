@@ -583,6 +583,49 @@ class TildeMatchupCardAndMutualExclusionTests(unittest.TestCase):
             sh.refresh_ranked_matchup(owner, {'state': 'in_game', 'gameMode': 'KIWI', 'heroId': 119}, True, True)
             sh.ranked_matchup_panel.hide.assert_called_once()
 
+    def test_matchup_card_prefers_concise_hero_name_and_never_truncates_darius(self):
+        """~ matchup card prefers short champion name (`德莱厄斯`/`凯尔`) and keeps 6-char fallback intact."""
+        import game_states
+
+        # 1. When concise champion-names data is available, Darius (122) resolves to `德莱厄斯` (not 6-char `诺克萨斯之手`)!
+        fake_champs = {
+            'Darius': {'id': 122, 'zh': '德莱厄斯'},
+            'Kayle': {'id': 10, 'zh': '凯尔'},
+        }
+        with patch.object(game_states, 'CHAMPS', fake_champs), \
+             patch('champion_titles.champion_title', side_effect=lambda cid, fb='': '诺克萨斯之手' if cid == 122 else '正义天使'):
+            self.assertEqual(matchup_ui._champion_name(122), '德莱厄斯')
+            self.assertEqual(matchup_ui._champion_name(10), '凯尔')
+            self.assertEqual(matchup_ui._champion_name(888), '烈娜塔')
+            self.assertEqual(matchup_ui._champion_name(136), '龙王')
+
+        # 2. Even when falling back to 6-char epithet `诺克萨斯之手`, `_fit_header_name` & `render_matchup_card`
+        #    render the complete title without `…` ellipsis truncation at 1080p!
+        captured: list[str] = []
+        orig_draw = matchup_ui.hx.draw_mixed_text
+
+        def _spy_draw(draw, x, cy, text, *args, **kwargs):
+            captured.append(text)
+            return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+        card = {
+            'myChampionId': 122, 'enemyChampionId': 10, 'lane': 'top', 'laneLabel': '上单',
+            'soloKillRate': 0.6275, 'soloKillGames': 198, 'matchupDelta': -0.011,
+            'conclusion': '对线强压 · 早推滚雪球', 'tone': 'pos',
+            'myCurve': {'early': 0.512, 'mid': 0.498, 'late': 0.509},
+            'enemyCurve': {'early': 0.447, 'mid': 0.555, 'late': 0.621},
+            'matched': True,
+        }
+        with patch.object(game_states, 'CHAMPS', {}), \
+             patch.object(matchup_ui, '_bundled_champion_names', return_value={}), \
+             patch('champion_titles.champion_title', side_effect=lambda cid, fb='': '诺克萨斯之手' if cid == 122 else '正义天使'), \
+             patch.object(matchup_ui.hx, 'draw_mixed_text', side_effect=_spy_draw):
+            rendered = matchup_ui.render_matchup_card(card, 1920, 1080)
+            self.assertIsNotNone(rendered)
+        self.assertIn('诺克萨斯之手', captured)
+        self.assertIn('正义天使', captured)
+        self.assertFalse(any('…' in txt for txt in captured))
+
 
 class TabVisibleItemGoldAndPreferencesTests(unittest.TestCase):
     def test_item_gold_calculation_stacking_unknowns_and_tab_rendering(self):

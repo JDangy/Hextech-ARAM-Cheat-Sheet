@@ -719,6 +719,105 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
                 sh.hide_draft()
                 self.assertEqual(sh.ranked_bp_manual_lanes, {})
 
+    def test_hextech_v2_craft_style_clearance_feathering_and_whitelist(self):
+        """Route 1 Hextech UI craft guarantees:
+        - build_standalone.py whitelists ranked_ui_style.py
+        - zero consolab.ttf references across ranked UI renderers
+        - explicit clearance between BP lane button and 3rd portrait metallic ring
+        - rune hover tooltip clears the client's 1px bottom border in outer-bottom mode
+        - Tab banner uses frameless alpha-feathered wings (transparent outer corners, solid center)
+        """
+        import io
+        import zipfile
+        import numpy as np
+        sys.path.insert(0, str(ROOT))
+        import build_standalone as bs
+        import ranked_rune_overlay as rune_ui
+        import ranked_ui_style as hx
+
+        # 1. Packaging whitelist accepts mvp/vision/ranked_ui_style.py
+        replacements = bs.sources()
+        self.assertIn('mvp/vision/ranked_ui_style.py', replacements)
+        self.assertTrue(bs.is_ranked_addition('mvp/vision/ranked_ui_style.py'))
+        base_files = [name for name in replacements if not bs.is_ranked_addition(name)]
+        buf = io.BytesIO()
+        manifest = {'files': [{'path': name, 'bytes': 1, 'sha256': '0' * 64} for name in base_files]}
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('manifest.json', json.dumps(manifest))
+            for name in base_files:
+                zf.writestr(name, b'x')
+        buf.seek(0)
+        with zipfile.ZipFile(buf, 'r') as zf:
+            _, additions = bs.check_paths(zf, replacements, seed_sha256='0' * 64)
+            self.assertIn('mvp/vision/ranked_ui_style.py', additions)
+
+        # 2. Zero consolab.ttf font usage in any ranked UI rendering module
+        for rel in (
+            'src/ranked_ui_style.py',
+            'src/ranked_bp_overlay.py',
+            'src/ranked_ban_overlay.py',
+            'src/ranked_comp_overlay.py',
+            'src/ranked_rune_overlay.py',
+            'src/ranked_stats_views.py',
+            'src/ranked_matchup_overlay.py',
+        ):
+            src_lines = [
+                ln for ln in (ROOT / rel).read_text(encoding='utf-8').splitlines()
+                if not ln.lstrip().startswith('#') and 'never using' not in ln.lower() and 'never `' not in ln.lower()
+            ]
+            self.assertNotIn('consolab.ttf', '\n'.join(src_lines), f'consolab.ttf still referenced in {rel}')
+
+        # 3. Chamfered plaque corners are genuinely 45-deg transparent (not solid square)
+        plaque = hx.render_chamfer_plaque(120, 44, 6)
+        self.assertEqual(plaque.getpixel((0, 0))[3], 0)
+        self.assertEqual(plaque.getpixel((119, 0))[3], 0)
+        self.assertEqual(plaque.getpixel((0, 43))[3], 0)
+        self.assertEqual(plaque.getpixel((119, 43))[3], 0)
+        self.assertGreater(plaque.getpixel((60, 22))[3], 220)
+
+        # 4. BP lane button has crisp vertical air gap above 3rd circular portrait ring (zero contact!)
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        client = (320, 180, 1600, 900)
+        geo = bp_ui.compute_strip_geometry(mon, client, 'right')
+        slots = [{
+            'slot': 0, 'championId': 10, 'locked': True, 'isSelf': False,
+            'lane': 'top', 'laneLabel': '上',
+            'counters': [
+                {'championId': 54, 'delta': 0.08, 'consensus': True},
+                {'championId': 164, 'delta': 0.06, 'consensus': True},
+                {'championId': 240, 'delta': 0.04, 'consensus': True},
+            ],
+        }]
+        img, spots = bp_ui.render_bp_counter_strip(slots, geo, return_hotspots=True)
+        bl, bt, br, bb = spots['lane-btn:theirTeam:0']
+        # Row bb+1 directly below the button must stay pure dark obsidian interior (no metallic gold ring pixels!)
+        gap_strip = list(img.crop((bl, bb + 1, br, bb + 3)).getdata())
+        self.assertFalse(any(r > 120 and g > 95 for r, g, b, a in gap_strip),
+                         'Lane button collided with 3rd portrait ring!')
+
+        # 5. Rune hover tooltip clears client bottom border (`cb`) in outer-bottom mode
+        pages = [{
+            'primaryStyleId': 8000, 'subStyleId': 8400,
+            'primaryRunes': [8008, 9101, 9104, 8299], 'secondaryRunes': [8444, 8451],
+            'statShards': [5005, 5008, 5001], 'winRate': 0.52, 'games': 2000, 'consensus': True,
+        }]
+        bar_img, _ = rune_ui.render_rune_bar(pages, active_index=0, scale=1.0)
+        bar_geo = rune_ui.compute_rune_bar_geometry(mon, client, bar_img.size)
+        tip_img = rune_ui.render_rune_hover_tooltip(pages, 0, base_winrate=0.50, scale=1.0)
+        tip_geo = rune_ui.compute_rune_tooltip_geometry(mon, bar_geo, tip_img.size, client)
+        self.assertEqual(bar_geo['mode'], 'outer-bottom')
+        self.assertLessEqual(tip_geo['y'] + tip_geo['height'], client[3] - 5)
+        self.assertLess(tip_geo['y'] + tip_geo['height'], bar_geo['y'])
+
+        # 6. Tab banner has frameless alpha-feathered wings (outer edges dissolve to 0 alpha, center opaque)
+        players = [{'championId': 122, 'position': 'top', 'status': 'ok', 'tierLabel': '翡翠I 62LP',
+                    'primaryRank': {'tier': 'EMERALD', 'games': 60, 'winRate': 0.56}, 'kda': 3.5, 'isSelf': True}]
+        tab_img, _ = stats_ui.render_tab_ranked_board(players, players, 1920, 1080, queue_id=420)
+        alpha = np.asarray(tab_img)[:, :, 3]
+        self.assertLess(int(alpha[tab_img.height // 2, 0]), 20)
+        self.assertLess(int(alpha[tab_img.height // 2, tab_img.width - 1]), 20)
+        self.assertGreater(int(alpha[tab_img.height // 2, tab_img.width // 2]), 200)
+
 
 if __name__ == '__main__':
     unittest.main()
