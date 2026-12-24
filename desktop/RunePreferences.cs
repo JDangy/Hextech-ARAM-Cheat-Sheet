@@ -24,6 +24,18 @@ internal sealed partial class LeagueSkin {
         Text("ConfirmedHero").Text=String.IsNullOrWhiteSpace(hero)?"":"当前英雄   "+hero;
         VisibleIf("ConfirmedHero",!String.IsNullOrWhiteSpace(hero));
     }
+    internal void SetRankedRuntimeDetail(string detail) {
+        Text("RankedRuntimeDetail").Text=detail??"";
+        VisibleIf("RankedRuntimeDetail",!String.IsNullOrWhiteSpace(detail));
+    }
+    internal void SetRankedLiveMonitor(string stage, string lcu, string snapshot, string previewText, bool previewActive) {
+        Text("RankedLiveStage").Text=String.IsNullOrWhiteSpace(stage)?"等待检测…":stage;
+        Text("RankedLiveLcu").Text=String.IsNullOrWhiteSpace(lcu)?"未连接":lcu;
+        Text("RankedLiveSnapshot").Text=String.IsNullOrWhiteSpace(snapshot)?"检测中…":snapshot;
+        var pv=Text("RankedLivePreview");
+        pv.Text=String.IsNullOrWhiteSpace(previewText)?"未开启":previewText;
+        pv.View.Foreground=Brush(previewActive?"#0AC8B9":"#F0E6D2");
+    }
     void InitialisePages() {
         NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
         NavRanked=Button("NavRanked"); NavRankedSettings=Button("NavRankedSettings"); NavRankedPreview=Button("NavRankedPreview");

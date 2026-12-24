@@ -317,6 +317,7 @@ SOFTWARE.
         </StackPanel>
        </Grid>
        <TextBlock x:Name="ConfirmedHero" Margin="22,10,0,0" Foreground="#E8D3A1" Style="{StaticResource SettingsValue}" Visibility="Collapsed"/>
+       <TextBlock x:Name="RankedRuntimeDetail" Margin="22,8,0,0" Foreground="#77D3C6" Style="{StaticResource SettingsCopy}" Visibility="Collapsed"/>
        <Grid Margin="22,36,0,0">
         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
         <StackPanel Grid.Column="0" Margin="0,0,12,0">
@@ -775,6 +776,27 @@ SOFTWARE.
         <Button x:Name="RankedRefreshStatus" Content="刷新状态" Style="{StaticResource SectionAction}" HorizontalAlignment="Right" AutomationProperties.Name="刷新排位快照与本地黑账本状态"/>
        </Grid>
        <TextBlock Text="离线核对内置排位快照与本地黑账本记录，或在不进排位、不开训练营的情况下直接实屏验收浮窗效果。" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+       <DockPanel Margin="0,16,0,10">
+        <TextBlock Text="实时运行状态" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
+       </DockPanel>
+       <UniformGrid Columns="2">
+        <StackPanel Margin="0,0,14,10">
+         <TextBlock Text="当前排位阶段" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedLiveStage" Text="等待检测…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+        </StackPanel>
+        <StackPanel Margin="0,0,0,10">
+         <TextBlock Text="LCU 本地连接" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedLiveLcu" Text="检测中…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+        </StackPanel>
+        <StackPanel Margin="0,0,14,0">
+         <TextBlock Text="排位离线快照" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedLiveSnapshot" Text="检测中…" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+        </StackPanel>
+        <StackPanel>
+         <TextBlock Text="实屏预览状态" Style="{StaticResource SettingsCopy}"/>
+         <TextBlock x:Name="RankedLivePreview" Text="未开启" Style="{StaticResource SettingsValue}" Margin="0,4,0,0"/>
+        </StackPanel>
+       </UniformGrid>
        <DockPanel Margin="0,16,0,10">
         <TextBlock Text="离线快照状态" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
        </DockPanel>

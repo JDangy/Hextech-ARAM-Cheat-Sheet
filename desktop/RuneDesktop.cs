@@ -163,6 +163,9 @@ internal static class Program {
     [DataMember] public double wall;
     [DataMember] public bool lobbyConfirmed;
     [DataMember] public string hero;
+    [DataMember] public int? queueId;
+    [DataMember] public string gameMode;
+    [DataMember] public string lcuPhase;
 }
 [DataContract] internal sealed class DataUpdateStatus {
     [DataMember] public string state;
@@ -272,6 +275,7 @@ internal sealed class AssistantWindow : Form {
     readonly bool preview;
     readonly SkinText title, description;
     bool matchConfirmed, dataUpdateBlocked;
+    int? confirmedQueueId;
     readonly SkinButton primary, settings;
     readonly LeagueSkin skin;
     readonly LeagueTrayMenu trayMenu;
@@ -282,6 +286,7 @@ internal sealed class AssistantWindow : Form {
     int absentSamples;
     bool loadingChoiceSettings;
     bool rankedStatusBusy;
+    string rankedSnapshotQuickLabel;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
     readonly ToolTip tips;
@@ -460,6 +465,8 @@ internal sealed class AssistantWindow : Form {
         };
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
+        rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
+        skin.SetRankedLiveMonitor("等待服务就绪", "检测中…", rankedSnapshotQuickLabel, "未开启", false);
     }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
@@ -716,9 +723,13 @@ internal sealed class AssistantWindow : Form {
         }
         if (value!="ready") {
             matchConfirmed=false;
+            confirmedQueueId=null;
             skin.SetHero(null);
+            skin.SetRankedRuntimeDetail(null);
+            skin.SetRankedLiveMonitor(title.Text, clientPresent ? "客户端已打开" : "未检测到联盟客户端",
+                rankedSnapshotQuickLabel ?? "检测中…", "未开启", false);
         }
-        tray.Text = "海斗小抄 · " + title.Text;
+        tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
     }
     async void PrimaryAction() {
@@ -934,6 +945,76 @@ internal sealed class AssistantWindow : Form {
         if (fresh && (state=="loading" || state=="waiting")) return "加载中";
         return "客户端已打开，未进入对局";
     }
+    static string TrayCaption(string text) {
+        string full = "海斗小抄 · " + (text ?? "");
+        return full.Length <= 60 ? full : full.Substring(0, 59) + "…";
+    }
+    internal static string RankedQueuePrefix(int? queueId) {
+        if (queueId == 420) return "排位单双排 (420)";
+        if (queueId == 440) return "排位灵活组排 (440)";
+        return null;
+    }
+    internal static string RankedPreviewLabel(string scene) {
+        switch (scene) {
+            case "bp": return "BP 四面外侧";
+            case "loading": return "10 人加载页";
+            case "ingame": return "Tab 横幅 + ~ 对线卡";
+            default: return null;
+        }
+    }
+    internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase) {
+        string ranked = RankedQueuePrefix(queueId);
+        if (ranked != null && (fresh || game)) {
+            if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
+                return ranked + " · 结算中（黑账本已更新）";
+            if (game && fresh && (state == "in_game" || state == "death"))
+                return ranked + " · 对局中（零截屏休眠 · 按 Tab/~ 查看）";
+            if (game || (fresh && (state == "loading" || state == "waiting")))
+                return ranked + " · 加载中（正在读取 10 人战绩）";
+            if (fresh && state == "champ_select")
+                return queueId == 420 ? ranked + " · 选人阶段（匿名保护）" : ranked + " · 选人阶段";
+            if (client && (lcuPhase == "Matchmaking" || lcuPhase == "ReadyCheck"))
+                return ranked + " · 匹配队列中";
+            if (client && lcuPhase == "Lobby")
+                return ranked + " · 房间大厅";
+        }
+        return ConnectionLabel(state, fresh, client, game);
+    }
+    internal static string ReadActivePreviewScene(string profileDir, double nowUnix) {
+        try {
+            string path = Path.Combine(profileDir, "ranked_preview.json");
+            if (!File.Exists(path)) return null;
+            var req = Program.ReadJson<RankedPreviewRequest>(path);
+            if (req == null || String.IsNullOrWhiteSpace(req.scene) || req.scene == "none") return null;
+            if (req.expiresAt <= nowUnix) return null;
+            return req.scene == "bp" || req.scene == "loading" || req.scene == "ingame" ? req.scene : null;
+        } catch (Exception) { return null; }
+    }
+    static string QuickRankedSnapshotSummary() {
+        try {
+            if (String.IsNullOrWhiteSpace(Program.Bundle)) return "排位快照待检测";
+            string dataDir = Path.Combine(Program.Bundle, @"mvp\data");
+            string cPath = Path.Combine(dataDir, "ranked-counters-dual.json");
+            string rPath = Path.Combine(dataDir, "ranked-runes-dual.json");
+            string iPath = Path.Combine(dataDir, "ranked-insights-dual.json");
+            bool ok = File.Exists(cPath) && File.Exists(rPath) && File.Exists(iPath);
+            if (!ok) return "排位快照不完整";
+            string head = "";
+            using (var reader = new StreamReader(cPath, Encoding.UTF8)) {
+                char[] buf = new char[256];
+                int n = reader.Read(buf, 0, buf.Length);
+                head = new string(buf, 0, n);
+            }
+            var m = System.Text.RegularExpressions.Regex.Match(head, "\"patch\"\\s*:\\s*\"([0-9]+\\.[0-9]+)\"");
+            string patch = m.Success ? m.Groups[1].Value : "16.24";
+            return patch + " 快照就绪（Counter / 符文 / 洞察）";
+        } catch (Exception) { return "排位快照待检测"; }
+    }
+    static string LcuConnectionSummary(bool client, bool fresh, string lcuPhase) {
+        if (!client) return "未检测到联盟客户端";
+        if (fresh && !String.IsNullOrWhiteSpace(lcuPhase)) return "已连接（只读 · " + lcuPhase + "）";
+        return "客户端已打开（等待 LCU 阶段）";
+    }
     internal static bool BlocksDataUpdate(string state, bool fresh, bool game) {
         return game || (fresh && (state=="champ_select" || state=="loading" || state=="waiting"
                                   || state=="in_game" || state=="death"));
@@ -978,14 +1059,38 @@ internal sealed class AssistantWindow : Form {
         bool live=raw=="in_game" || raw=="death";
         bool loading=raw=="loading" || raw=="waiting";
         // A brief loss of data is not a second loading screen in the same match.
-        if (!gamePresent || lobby || raw=="loading") matchConfirmed=false;
-        else if (live) matchConfirmed=true;
-        title.Text=ConnectionLabel(matchConfirmed ? "in_game" : raw, fresh || matchConfirmed,
-                                   clientPresent, gamePresent && !lobby);
+        if (!gamePresent || lobby || raw=="loading") { matchConfirmed=false; confirmedQueueId=null; }
+        else if (live) { matchConfirmed=true; if (fresh && state.queueId.HasValue) confirmedQueueId=state.queueId; }
+        int? qid = fresh && state.queueId.HasValue ? state.queueId : (matchConfirmed ? confirmedQueueId : null);
+        string lcuPhase = fresh ? state.lcuPhase : null;
+        string effState = matchConfirmed ? "in_game" : raw;
+        bool effFresh = fresh || matchConfirmed;
+        bool effGame = gamePresent && !lobby;
+        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase);
+        title.Text = headline;
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
         skin.SetHero(showHero ? HeroLabel(state.hero) : null);
-        tray.Text="海斗小抄 · "+title.Text;
+        string snapSummary = rankedSnapshotQuickLabel ?? QuickRankedSnapshotSummary();
+        rankedSnapshotQuickLabel = snapSummary;
+        string activePreview = effGame || (fresh && raw == "champ_select") ? null : ReadActivePreviewScene(Program.Profile, now);
+        string previewTag = RankedPreviewLabel(activePreview);
+        string lcuSummary = LcuConnectionSummary(clientPresent, fresh, lcuPhase);
+        if (previewTag != null) {
+            skin.SetRankedRuntimeDetail("实屏预览中 · " + previewTag + "（按 Esc 或点「收起预览」关闭）  ·  " + snapSummary);
+        } else if (RankedQueuePrefix(qid) != null) {
+            skin.SetRankedRuntimeDetail("LCU " + lcuSummary + "  ·  " + snapSummary);
+        } else {
+            skin.SetRankedRuntimeDetail(null);
+        }
+        skin.SetRankedLiveMonitor(
+            headline,
+            lcuSummary,
+            snapSummary,
+            previewTag != null ? ("预览中 · " + previewTag + "（按 Esc 收起）") : "未开启",
+            previewTag != null
+        );
+        tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy,true);
     }
     static int WaitForDataUpdate(Process process) {
@@ -1134,7 +1239,7 @@ internal sealed class AssistantWindow : Form {
     }
     void HideToTray() {
         if (closing || preview) return;
-        Hide(); ShowInTaskbar = false; tray.Text = "海斗小抄 · " + title.Text;
+        Hide(); ShowInTaskbar = false; tray.Text = TrayCaption(title.Text);
     }
     internal void RestoreWindow() {
         if (closing) return;
@@ -1255,6 +1360,10 @@ internal sealed class AssistantWindow : Form {
             });
             if (!closing && !IsDisposed) {
                 skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null);
+                if (status != null && status.ready && status.counter != null && status.counter.exists) {
+                    rankedSnapshotQuickLabel = (String.IsNullOrWhiteSpace(status.counter.patch) ? "16.24" : status.counter.patch)
+                        + " 快照就绪（Counter / 符文 / 洞察）";
+                }
                 if (manual) skin.SetRankedLedgerFeedback("已刷新快照与本地账本状态。", false);
             }
         } catch (Exception error) {

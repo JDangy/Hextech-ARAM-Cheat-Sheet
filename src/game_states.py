@@ -913,6 +913,32 @@ class ChampSelectTracker:
         return p
 
 
+_QUEUE_TRACKED_PHASES = _PREGAME + ('ChampSelect', 'GameStart', 'InProgress', 'PreEndOfGame', 'EndOfGame', 'WaitingForStats')
+_ENDGAME_PHASES = ('PreEndOfGame', 'EndOfGame', 'WaitingForStats')
+
+
+def resolve_queue_id_for_state(sm_state, lcu_phase_value, last_ranked_queue_id, fetch_queue_info):
+    """Resolve active queueId with zero extra in-game polling and EndOfGame continuity.
+
+    Returns (active_queue_id, updated_last_ranked_queue_id).
+    """
+    active_qid = None
+    should_query = sm_state in (LOADING, WAITING, IN_GAME, DEATH) or lcu_phase_value in _QUEUE_TRACKED_PHASES
+    if should_query:
+        qinfo = fetch_queue_info() or {}
+        qid = qinfo.get('queueId')
+        if isinstance(qid, int) and qid > 0:
+            active_qid = qid
+    if active_qid in (420, 440):
+        last_ranked_queue_id = active_qid
+    elif lcu_phase_value in _ENDGAME_PHASES and active_qid is None and last_ranked_queue_id in (420, 440):
+        # Client often clears gameflow queueId right at EndOfGame; preserve last ranked queue for settlement display.
+        active_qid = last_ranked_queue_id
+    elif lcu_phase_value in ('None',) + _PREGAME and active_qid not in (420, 440):
+        last_ranked_queue_id = None
+    return active_qid, last_ranked_queue_id
+
+
 def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     metrics=Metrics('state')
     out_path = out_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -926,11 +952,14 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     last_mode = None
     last_roster = None
     last_inventory = None
+    last_lcu_phase = None
+    last_queue_id = None
+    last_ranked_queue_id = None
     next_roster_poll = 0.0
     print(f'状态识别已启动 -> {out_path}', flush=True)
 
     def emit(payload, confirmed_lobby=False):
-        nonlocal last_write, last_state, last_mode, last_roster, last_inventory
+        nonlocal last_write, last_state, last_mode, last_roster, last_inventory, last_lcu_phase, last_queue_id
         if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
             payload = dict(payload, draftUnavailable=True)
         if confirmed_lobby:
@@ -944,6 +973,8 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         last_mode = payload.get('gameMode')
         last_roster = payload.get('loadingRoster')
         last_inventory = payload.get('inventoryIds')
+        last_lcu_phase = payload.get('lcuPhase')
+        last_queue_id = payload.get('queueId')
 
     while True:
         metrics.flush()
@@ -958,6 +989,8 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         if cs:
             # Publish the completion time, including slow endpoint discovery.
             cs['wall'] = round(time.time(), 3)
+            if cs.get('queueId') in (420, 440):
+                last_ranked_queue_id = cs['queueId']
             emit(cs)
             sm.state = cs['state']
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
@@ -1010,13 +1043,15 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                 sm.loading_roster, next_roster_poll = None, 0.0
         evs = sm.feed(s)
         wrote = False
-        active_queue_id = None
-        if sm.state in (LOADING, WAITING, IN_GAME, DEATH):
-            qinfo = lcu_queue_info(min_gap=5.0, timeout=0.6)
-            active_queue_id = qinfo.get('queueId')
+        active_queue_id, last_ranked_queue_id = resolve_queue_id_for_state(
+            sm.state, ph, last_ranked_queue_id,
+            lambda: lcu_queue_info(min_gap=5.0, timeout=0.6),
+        )
+        phase_or_queue_changed = (ph != last_lcu_phase) or (active_queue_id != last_queue_id)
         for kind, payload in evs:
             fresh = (now - last_write) >= heartbeat
-            if (kind == 'state' or fresh or payload.get('state') != last_state or payload.get('gameMode') != last_mode
+            if (kind == 'state' or fresh or phase_or_queue_changed or payload.get('state') != last_state
+                    or payload.get('gameMode') != last_mode
                     or payload.get('inventoryIds') != last_inventory
                     or payload.get('loadingRoster') != last_roster):
                 payload = dict(payload, wall=round(now, 3), source='lcu2999')
@@ -1027,12 +1062,12 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                 if kind == 'state':
                     print(f"状态 -> {payload['state']}" + (f" (复活 {payload.get('respawn')}s)"
                                                           if payload.get('respawn') else ''), flush=True)
-        # 没有事件时也按心跳写一行, 让下游能判断「活着但没对局」
-        if not wrote and (now - last_write) >= heartbeat:
+        # 没有事件时也按心跳或 LCU 阶段/队列切换写一行，让下游能实时看到排位大厅/结算状态
+        if not wrote and ((now - last_write) >= heartbeat or phase_or_queue_changed):
             payload = {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': 'lcu2999'}
             if active_queue_id:
                 payload['queueId'] = active_queue_id
-            if last_mode:
+            if last_mode and sm.state != OFFLINE:
                 payload['gameMode'] = last_mode
             emit(payload, confirmed_lobby)
         time.sleep(interval)

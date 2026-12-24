@@ -81,10 +81,15 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertEqual(leaked, set(), f'Ranked controls leaked in DraftGroup: {leaked}')
 
         # All status & live-screen preview controls must live inside RankedPreviewView
+        status_view = _find_by_name(root, 'StatusView')
+        self.assertIsNotNone(status_view)
+        self.assertIn('RankedRuntimeDetail', _named_descendants(status_view))
+
         ranked_preview_node = _find_by_name(root, 'RankedPreviewView')
         self.assertIsNotNone(ranked_preview_node)
         preview_names = _named_descendants(ranked_preview_node)
         expected_preview_controls = {
+            'RankedLiveStage', 'RankedLiveLcu', 'RankedLiveSnapshot', 'RankedLivePreview',
             'RankedRefreshStatus',
             'RankedCounterPatch', 'RankedCounterDetail',
             'RankedRunesPatch', 'RankedRunesDetail',
@@ -127,6 +132,11 @@ $checks = @{
     'RankedBpComp' = 'System.Windows.Controls.CheckBox'
     'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
+    'RankedRuntimeDetail' = 'System.Windows.Controls.TextBlock'
+    'RankedLiveStage' = 'System.Windows.Controls.TextBlock'
+    'RankedLiveLcu' = 'System.Windows.Controls.TextBlock'
+    'RankedLiveSnapshot' = 'System.Windows.Controls.TextBlock'
+    'RankedLivePreview' = 'System.Windows.Controls.TextBlock'
     'RankedRefreshStatus' = 'System.Windows.Controls.Button'
     'RankedClearLedger' = 'System.Windows.Controls.Button'
     'PreviewRankedBp' = 'System.Windows.Controls.Button'
@@ -218,6 +228,42 @@ Write-Output 'XAML_LOAD_OK'
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=60)
             self.assertEqual(proc.returncode, 0, f'csc.exe /warnaserror+ failed:\n{proc.stdout}\n{proc.stderr}')
             self.assertTrue(target.is_file())
+
+            # Load compiled assembly in PowerShell and assert real ConnectionLabel outputs for Ranked 420/440 & ARAM
+            pwsh = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+            verify_script = r"""
+$ErrorActionPreference = 'Stop'
+$asm = [System.Reflection.Assembly]::LoadFrom($env:HEXTECH_TEST_EXE)
+$win = $asm.GetType('AssistantWindow', $true)
+$flags = [System.Reflection.BindingFlags]'Static,NonPublic'
+$m6 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string]), $null)
+if ($null -eq $m6) { throw 'ConnectionLabel(6) not found' }
+$cases = @(
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', '排位单双排 (420) · 选人阶段（匿名保护）'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', '排位灵活组排 (440) · 选人阶段'),
+    @('loading', $true, $true, $true, 420, 'GameStart', '排位单双排 (420) · 加载中（正在读取 10 人战绩）'),
+    @('in_game', $true, $true, $true, 420, 'InProgress', '排位单双排 (420) · 对局中（零截屏休眠 · 按 Tab/~ 查看）'),
+    @('offline', $true, $true, $false, 420, 'EndOfGame', '排位单双排 (420) · 结算中（黑账本已更新）'),
+    @('offline', $true, $true, $false, 440, 'Lobby', '排位灵活组排 (440) · 房间大厅'),
+    @('champ_select', $true, $true, $false, $null, 'ChampSelect', '英雄选择中'),
+    @('in_game', $true, $true, $true, 450, 'InProgress', '对局中'),
+    @('offline', $true, $true, $false, $null, 'Lobby', '客户端已打开，未进入对局'),
+    @('offline', $false, $false, $false, $null, $null, '英雄联盟客户端未打开')
+)
+foreach ($c in $cases) {
+    $q = if ($null -eq $c[4]) { $null } else { [Nullable[int]][int]$c[4] }
+    $actual = $m6.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5]))
+    if ($actual -ne $c[6]) { throw "Mismatch: expected '$($c[6])' got '$actual'" }
+}
+Write-Output 'CONN_LABELS_OK'
+"""
+            vproc = subprocess.run(
+                [str(pwsh), '-NoProfile', '-NonInteractive', '-Command', verify_script],
+                env={**os.environ, 'HEXTECH_TEST_EXE': str(target)},
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(vproc.returncode, 0, f'ConnectionLabel check failed:\n{vproc.stdout}\n{vproc.stderr}')
+            self.assertIn('CONN_LABELS_OK', vproc.stdout)
 
 
 class _FakePanel:
@@ -495,6 +541,42 @@ class DesktopBackendRankedStatusAndLedgerClearTests(unittest.TestCase):
             # Service cache automatically picks up the cleared DB outside live match
             self.assertEqual(svc.cached_window_rows(), [])
             svc.close()
+
+
+class RankedLiveStatusTrackingTests(unittest.TestCase):
+    def test_game_states_resolve_queue_id_across_ranked_lifecycle_and_non_ranked(self):
+        import game_states as gs
+
+        # 1) Ranked Lobby (420)
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.OFFLINE, 'Lobby', None, lambda: {'queueId': 420})
+        self.assertEqual((qid, last_rk), (420, 420))
+
+        # 2) Ranked In-Game (420)
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.IN_GAME, 'InProgress', last_rk, lambda: {'queueId': 420})
+        self.assertEqual((qid, last_rk), (420, 420))
+
+        # 3) Ranked EndOfGame when client already cleared session queueId -> preserves 420 for settlement display!
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.OFFLINE, 'EndOfGame', last_rk, lambda: {'queueId': None})
+        self.assertEqual((qid, last_rk), (420, 420))
+
+        # 4) Ranked Flex (440) PreEndOfGame with explicit 440
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.OFFLINE, 'PreEndOfGame', 440, lambda: {'queueId': 440})
+        self.assertEqual((qid, last_rk), (440, 440))
+
+        # 5) Return to non-ranked ARAM Lobby (450) -> clears last_ranked_queue_id and emits 450 cleanly
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.OFFLINE, 'Lobby', 440, lambda: {'queueId': 450})
+        self.assertEqual((qid, last_rk), (450, None))
+
+        # 6) Idle None phase -> zero LCU queue query
+        called = []
+        qid, last_rk = gs.resolve_queue_id_for_state(gs.OFFLINE, 'None', 420, lambda: called.append(1) or {})
+        self.assertEqual(called, [])
+        self.assertEqual((qid, last_rk), (None, None))
+
+    def test_assistant_monitor_skips_slot_card_phase_in_ranked(self):
+        src = (ROOT / 'src' / 'assistant_monitor.py').read_text(encoding='utf-8')
+        self.assertIn("state_row.get('queueId') in (420, 440)", src)
+        self.assertIn('not is_ranked', src)
 
 
 if __name__ == '__main__':

@@ -289,13 +289,15 @@ class Collector:
         own = values(raw_self, self.self_prior, elapsed)
         self.self_prior = raw_self
         owned_health = bool(workers.keys() & nodes.keys())
-        state = last_line(LOGS/'states.jsonl', 12).get('state') if owned_health else None
+        state_row = last_line(LOGS/'states.jsonl', 12) if owned_health else {}
+        state = state_row.get('state') if isinstance(state_row, dict) else None
+        is_ranked = isinstance(state_row, dict) and state_row.get('queueId') in (420, 440)
         if 'league of legends.exe' in names:
-            phase = {'death':'阵亡','loading':'加载'}.get(state, '对局')
-            if owned_health and last_line(LOGS/'slot-log.jsonl', 2).get('page_visible') is True:
+            phase = {'death':'阵亡','loading':'加载','waiting':'加载'}.get(state, '对局')
+            if owned_health and not is_ranked and last_line(LOGS/'slot-log.jsonl', 2).get('page_visible') is True:
                 phase = '选卡'
         elif names & {'leagueclient.exe','leagueclientux.exe'}:
-            phase = {'champ_select':'选人','loading':'加载'}.get(state, '联盟客户端')
+            phase = {'champ_select':'选人','loading':'加载','waiting':'加载'}.get(state, '联盟客户端')
         else:
             phase = '联盟未运行' if snap else '阶段未知'
         active = any(r['role'] != '启动监听' for r in roles) or phase in ('对局','加载','阵亡')
