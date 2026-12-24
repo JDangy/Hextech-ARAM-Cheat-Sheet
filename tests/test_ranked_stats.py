@@ -386,5 +386,149 @@ class RankedStatsAntiBanAndLogicTests(unittest.TestCase):
         self.assertEqual(len(force_calls), 2)
 
 
+class RankedLoadingNativeUiTests(unittest.TestCase):
+    def _sample_team(self):
+        return [
+            {
+                'status': 'ok',
+                'championId': 122,
+                'position': 'top',
+                'tierLabel': '翡翠I 64LP',
+                'primaryRank': {'tier': 'EMERALD', 'division': 'I', 'lp': 64, 'games': 72, 'winRate': 0.57},
+                'kda': 3.6,
+                'streakTag': '3连胜',
+            },
+            {
+                'status': 'ok',
+                'championId': 64,
+                'position': 'jungle',
+                'tierLabel': '钻石IV 18LP',
+                'primaryRank': {'tier': 'DIAMOND', 'division': 'IV', 'lp': 18, 'games': 88, 'winRate': 0.54},
+                'kda': 4.1,
+                'streakTag': '',
+            },
+            {
+                'status': 'ok',
+                'championId': 157,
+                'position': 'middle',
+                'tierLabel': '大师 124LP',
+                'primaryRank': {'tier': 'MASTER', 'division': '', 'lp': 124, 'games': 110, 'winRate': 0.59},
+                'kda': 4.5,
+                'streakTag': '4连胜',
+                'isSelf': True,
+            },
+            {
+                'status': 'ok',
+                'championId': 222,
+                'position': 'bottom',
+                'tierLabel': '铂金II 52LP',
+                'primaryRank': {'tier': 'PLATINUM', 'division': 'II', 'lp': 52, 'games': 64, 'winRate': 0.45},
+                'kda': 2.4,
+                'streakTag': '3连败',
+            },
+            {
+                'status': 'hidden',
+                'championId': 412,
+                'position': 'utility',
+                'tierLabel': '隐藏/暂无',
+            },
+        ]
+
+    def test_loading_geometry_matches_native_loading_card_readings(self):
+        """Ranked loading anchor coordinates match loading_card_readings.py pixel-for-pixel."""
+        import ast
+        import ranked_stats_views as rv
+
+        src = (ROOT / 'src' / 'loading_card_readings.py').read_text(encoding='utf-8')
+        tree = ast.parse(src)
+        consts = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in ('CENTERS', 'ROW_TOPS', 'READOUT_OFFSET', 'READOUT_HEIGHT'):
+                    consts[name] = ast.literal_eval(node.value)
+        self.assertEqual(rv.LOAD_CENTERS, consts['CENTERS'])
+        self.assertEqual(rv.LOAD_ROW_TOPS, consts['ROW_TOPS'])
+        self.assertEqual(rv.LOAD_READOUT_OFFSET, consts['READOUT_OFFSET'])
+        self.assertEqual(rv.LOAD_READOUT_HEIGHT, consts['READOUT_HEIGHT'])
+
+        for width, height in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (2560, 1080)):
+            scale, centers, tops = rv.loading_card_positions(width, height)
+            ref_scale = min(width / 3840, height / 2160)
+            ref_left = (width - 3840 * ref_scale) / 2
+            ref_top = (height - 2160 * ref_scale) / 2
+            self.assertAlmostEqual(scale, ref_scale, places=9)
+            self.assertEqual(centers, [round(ref_left + x * ref_scale) for x in consts['CENTERS']])
+            self.assertEqual(tops, [round(ref_top + y * ref_scale) for y in consts['ROW_TOPS']])
+
+    def test_loading_formatting_compact_tier_subline_and_hidden_degradation(self):
+        import ranked_stats_views as rv
+
+        team = self._sample_team()
+        self.assertEqual(rv.format_loading_tier(team[0]), '翡翠I 64')
+        self.assertEqual(rv.format_loading_tier(team[1]), '钻石IV 18')
+        self.assertEqual(rv.format_loading_tier(team[2]), '大师 124')
+        self.assertEqual(rv.format_loading_tier(team[4]), '隐藏/暂无')
+        # Fallback when only tierLabel is provided
+        self.assertEqual(rv.format_loading_tier({'status': 'ok', 'tierLabel': '黄金II 30LP'}), '黄金II 30')
+        self.assertEqual(rv.format_loading_tier({'status': 'ok', 'tierLabel': '未定级'}), '未定级')
+
+        self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(team[0])), '57% · 3连胜')
+        self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(team[1])), '54% · 4.1KDA')
+        self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(team[3])), '45% · 3连败')
+        self.assertEqual(rv.format_loading_subline_parts(team[4]), [])
+
+    def test_loading_frameless_render_multi_resolution_and_zero_overlap(self):
+        """Frameless typography stays strictly left of portrait across 1080p/2K/4K with no hard box."""
+        import numpy as np
+        import ranked_stats_views as rv
+
+        team = self._sample_team()
+        for width, height in ((1920, 1080), (2560, 1440), (3840, 2160), (1280, 720), (2560, 1080)):
+            scale, centers, tops = rv.loading_card_positions(width, height)
+            offset_x = round(rv.LOAD_READOUT_OFFSET * scale)
+            cell_w = max(48, round(rv.LOAD_READOUT_WIDTH * scale))
+            for side in (0, 1):
+                with self.subTest(resolution=(width, height), side=side):
+                    rendered = rv.render_loading_ranked_row(team, width, height, side)
+                    self.assertIsNotNone(rendered)
+                    img, (ax, ay) = rendered
+                    self.assertEqual(ay, tops[side])
+                    self.assertLess(ay + img.height, tops[side] + round(93 * scale))
+                    self.assertGreaterEqual(ax, 0)
+                    self.assertLessEqual(ax + img.width, width)
+
+                    rgba = np.asarray(img)
+                    alpha = rgba[:, :, 3]
+                    # Frameless guarantee: transparent corners and sparse glyph-only alpha (never opaque box)
+                    self.assertEqual(int(alpha[0, 0]), 0)
+                    self.assertEqual(int(alpha[-1, 0]), 0)
+                    self.assertEqual(int(alpha[0, -1]), 0)
+                    self.assertEqual(int(alpha[-1, -1]), 0)
+                    self.assertLess(float((alpha > 0).mean()), 0.22)
+
+                    # Every single card cell has ink strictly inside left-of-portrait safe pocket
+                    # [center - 246*scale, center - 60*scale], never hitting left border or portrait circle.
+                    ys, xs = np.nonzero(alpha > 0)
+                    occ_x = xs + ax
+                    for idx, center in enumerate(centers):
+                        cell_left = center - offset_x - cell_w // 2 - ax
+                        # Cell corners must remain transparent (proves zero rectangular card frame!)
+                        self.assertEqual(int(alpha[0, max(0, cell_left)]), 0)
+                        self.assertEqual(int(alpha[-1, min(img.width - 1, cell_left + cell_w - 1)]), 0)
+
+                        near = occ_x[np.abs(occ_x - center) < 250 * scale]
+                        self.assertGreater(near.size, 10, f'slot {idx} should render visible text')
+                        self.assertGreaterEqual(int(near.min()), round(center - 246 * scale) - 1)
+                        self.assertLessEqual(int(near.max()), round(center - 60 * scale) + 1)
+
+                        # Non-hidden players have both primary and secondary lines rendered
+                        if idx < 4:
+                            cell_alpha = alpha[:, max(0, cell_left):min(img.width, cell_left + cell_w)]
+                            mid = cell_alpha.shape[0] // 2
+                            self.assertTrue(cell_alpha[:mid].any(), f'slot {idx} missing top line')
+                            self.assertTrue(cell_alpha[mid:].any(), f'slot {idx} missing bottom line')
+
+
 if __name__ == '__main__':
     unittest.main()

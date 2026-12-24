@@ -32,30 +32,141 @@ HEX_BLUE = (98, 202, 211, 255)
 HEX_RED = (235, 130, 124, 255)
 
 TIER_COLORS = {
-    'IRON': (146, 140, 134, 255),
-    'BRONZE': (184, 134, 102, 255),
-    'SILVER': (189, 208, 223, 255),
-    'GOLD': (222, 193, 129, 255),
-    'PLATINUM': (120, 206, 196, 255),
-    'EMERALD': (98, 226, 162, 255),
-    'DIAMOND': (126, 184, 246, 255),
-    'MASTER': (204, 148, 238, 255),
-    'GRANDMASTER': (242, 122, 118, 255),
-    'CHALLENGER': (248, 218, 124, 255),
-    'NONE': HEX_MUTED,
+    'IRON': (184, 178, 170, 255),
+    'BRONZE': (216, 160, 122, 255),
+    'SILVER': (207, 220, 232, 255),
+    'GOLD': (240, 208, 138, 255),
+    'PLATINUM': (140, 224, 210, 255),
+    'EMERALD': (125, 232, 178, 255),
+    'DIAMOND': (148, 196, 255, 255),
+    'MASTER': (216, 168, 255, 255),
+    'GRANDMASTER': (255, 148, 144, 255),
+    'CHALLENGER': (255, 226, 138, 255),
+    'NONE': (255, 243, 220, 255),
 }
 
-# Loading card geometry (mirrors loading_card_readings.py 4K reference).
-# Each native loading card has a 199px dark empty band directly LEFT of the
-# portrait circle: x in [center - 248, center - 49], y in [row_top, row_top + 76].
-# Staying inside this band guarantees zero overlap with splash art above,
-# portrait circle at center, summoner spells to the right, and summoner name below (+93).
-_LOAD_CENTERS = (730, 1322, 1915, 2505, 3097)
-_LOAD_ROW_TOPS = (885, 1932)
-_LOAD_LEFT_OFFSET = 150
-_LOAD_BADGE_W = 194
-_LOAD_BADGE_H = 74
+_TIER_ZH = {
+    'IRON': '黑铁',
+    'BRONZE': '青铜',
+    'SILVER': '白银',
+    'GOLD': '黄金',
+    'PLATINUM': '铂金',
+    'EMERALD': '翡翠',
+    'DIAMOND': '钻石',
+    'MASTER': '大师',
+    'GRANDMASTER': '宗师',
+    'CHALLENGER': '王者',
+    'NONE': '未定级',
+    '': '未定级',
+}
+_APEX_TIERS = frozenset(('MASTER', 'GRANDMASTER', 'CHALLENGER'))
+
+# Native loading-screen readout palette (matches loading_card_readings.py frameless aesthetic)
+_LOAD_STROKE = (5, 10, 14, 228)
+_LOAD_HIDDEN_INK = (176, 171, 158, 240)
+_LOAD_WR_NEUTRAL = (242, 232, 212, 255)
+_LOAD_WR_HIGH = (150, 230, 190, 255)
+_LOAD_WR_LOW = (242, 159, 151, 255)
+_LOAD_DOT_INK = (156, 150, 132, 220)
+_LOAD_KDA_INK = (224, 206, 162, 255)
+_LOAD_STREAK_WIN = (134, 232, 186, 255)
+_LOAD_STREAK_LOSS = (244, 150, 142, 255)
+_LOAD_SELF_GOLD = (255, 223, 155, 255)
+
+# Loading card geometry — 100% aligned with loading_card_readings.py (4K 3840x2160 reference).
+# Each native loading card has a dark safe-zone directly LEFT of the circular portrait:
+#   - Card inner left border: center - 252
+#   - Top-right diagonal bevel above portrait: center - 88 (y = row_top + 8..18)
+#   - Portrait circle left edge: center - 55 (y = row_top + 36..66)
+#   - Summoner name starts below at y = row_top + 93
+# Centering our frameless readout at x = center - 158 (exact mirror of the two summoner
+# spells on the right at +157.5) with width 160px ([center - 238, center - 78]) and height
+# 74px matches loading_card_readings.py pixel-for-pixel and guarantees zero overlap.
+LOAD_CENTERS = (730, 1322, 1915, 2505, 3097)
+LOAD_ROW_TOPS = (885, 1932)
+LOAD_READOUT_OFFSET = 158
+LOAD_READOUT_WIDTH = 160
+LOAD_LINE1_MAX_WIDTH = 142
+LOAD_LINE2_MAX_WIDTH = 154
+LOAD_READOUT_HEIGHT = 74
+# Backward-compatible aliases
+_LOAD_CENTERS = LOAD_CENTERS
+_LOAD_ROW_TOPS = LOAD_ROW_TOPS
+_LOAD_LEFT_OFFSET = LOAD_READOUT_OFFSET
+_LOAD_BADGE_W = LOAD_READOUT_WIDTH
+_LOAD_BADGE_H = LOAD_READOUT_HEIGHT
 _LANE_ORDER = {'top': 0, 'jungle': 1, 'middle': 2, 'bottom': 3, 'utility': 4}
+
+
+def loading_card_positions(width: int, height: int) -> tuple[float, list[int], list[int]]:
+    """Compute (scale, portrait_centers_x, row_tops_y) matching loading_card_readings.positions()."""
+    scale = min(width / 3840.0, height / 2160.0)
+    left_origin = (width - 3840.0 * scale) / 2.0
+    top_origin = (height - 2160.0 * scale) / 2.0
+    return (
+        scale,
+        [round(left_origin + cx * scale) for cx in LOAD_CENTERS],
+        [round(top_origin + ry * scale) for ry in LOAD_ROW_TOPS],
+    )
+
+
+def _loading_wr_color(wr: float | None) -> tuple[int, int, int, int]:
+    if wr is None:
+        return _LOAD_HIDDEN_INK
+    if wr >= 0.55:
+        return _LOAD_WR_HIGH
+    if wr <= 0.45:
+        return _LOAD_WR_LOW
+    return _LOAD_WR_NEUTRAL
+
+
+def format_loading_tier(player: dict[str, Any] | None) -> str:
+    """Format compact primary line for loading card readout (e.g. '翡翠I 64', '大师 124', '隐藏/暂无')."""
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return '隐藏/暂无'
+    primary = player.get('primaryRank') or {}
+    if isinstance(primary, dict):
+        tier = str(primary.get('tier') or '').upper()
+        if tier and tier not in ('NONE', 'UNRANKED'):
+            zh = _TIER_ZH.get(tier, tier)
+            div = '' if tier in _APEX_TIERS else str(primary.get('division') or '').upper()
+            if div in ('NA', 'NONE'):
+                div = ''
+            lp = primary.get('lp')
+            if not isinstance(lp, int):
+                lp = primary.get('leaguePoints')
+            if isinstance(lp, int) and lp >= 0:
+                return f'{zh}{div} {lp}'
+    raw = str(player.get('tierLabel') or '未定级').strip()
+    if raw.upper().endswith('LP'):
+        raw = raw[:-2].rstrip()
+    return raw or '未定级'
+
+
+def format_loading_subline_parts(player: dict[str, Any] | None) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Return colored (text, rgba) segments for loading card secondary line."""
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return []
+    primary = player.get('primaryRank') or {}
+    wr = primary.get('winRate') if isinstance(primary, dict) and primary.get('games', 0) > 0 else player.get('recentWinRate')
+    streak = str(player.get('streakTag') or '').strip()
+    kda = player.get('kda')
+
+    wr_part = (f'{wr * 100:.0f}%', _loading_wr_color(wr)) if isinstance(wr, (int, float)) else None
+    tail_part: tuple[str, tuple[int, int, int, int]] | None = None
+    if streak:
+        tail_col = _LOAD_STREAK_WIN if '连胜' in streak else (_LOAD_STREAK_LOSS if '连败' in streak else _LOAD_KDA_INK)
+        tail_part = (streak, tail_col)
+    elif isinstance(kda, (int, float)):
+        tail_part = (f'{kda:.1f}KDA', _LOAD_KDA_INK)
+
+    if wr_part and tail_part:
+        return [wr_part, (' · ', _LOAD_DOT_INK), tail_part]
+    if wr_part:
+        return [(f'{wr_part[0]} 胜率', wr_part[1])]
+    if tail_part:
+        return [tail_part]
+    return []
 
 
 @lru_cache(maxsize=64)
@@ -187,6 +298,106 @@ def format_compact_summary(player: dict[str, Any] | None) -> tuple[str, str]:
     return headline, ' · '.join(parts) if parts else '近期暂无排位记录'
 
 
+def _fit_font_size(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: float,
+    start_size: int,
+    min_size: int,
+    *,
+    bold: bool = True,
+    stroke: int = 1,
+) -> tuple[ImageFont.FreeTypeFont, str]:
+    """Pick the largest font size in [min_size, start_size] that fits text within max_width."""
+    hi = max(9, int(start_size))
+    lo = max(9, min(hi, int(min_size)))
+    limit = max(8.0, float(max_width) - 2.0 * stroke)
+    for sz in range(hi, lo - 1, -1):
+        f = _font(sz, bold=bold)
+        if draw.textlength(text, font=f) <= limit:
+            return f, text
+    f = _font(lo, bold=bold)
+    clipped = text
+    while len(clipped) > 2 and draw.textlength(clipped, font=f) > limit:
+        clipped = clipped[:-2] + '…'
+    return f, clipped
+
+
+def _draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    text: str,
+    font_obj: ImageFont.FreeTypeFont,
+    fill: tuple[int, int, int, int],
+    *,
+    stroke: int = 1,
+) -> None:
+    """Draw single-color text centered on (cx, cy) with native dark contrast halo."""
+    if not text:
+        return
+    a, b, c, d = font_obj.getbbox(text)
+    x = round(cx - (a + c) / 2.0)
+    y = round(cy - (b + d) / 2.0)
+    draw.text((x, y), text, font=font_obj, fill=fill, stroke_width=stroke, stroke_fill=_LOAD_STROKE)
+
+
+def _draw_centered_segments(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    segments: list[tuple[str, tuple[int, int, int, int]]],
+    max_width: float,
+    start_size: int,
+    min_size: int,
+    *,
+    bold: bool = True,
+    stroke: int = 1,
+) -> None:
+    """Draw multi-colored segments on one shared baseline, centered on (cx, cy)."""
+    if not segments:
+        return
+    limit = max(8.0, float(max_width) - 2.0 * stroke)
+
+    # Candidate layouts from most spacious to most compact (never overflowing cell bounds)
+    candidates: list[list[tuple[str, tuple[int, int, int, int]]]] = [segments]
+    if len(segments) == 3 and segments[1][0] == ' · ':
+        candidates.append([segments[0], ('·', segments[1][1]), segments[2]])
+        if segments[2][0].endswith('KDA'):
+            candidates.append([segments[0], ('·', segments[1][1]), (segments[2][0][:-2], segments[2][1])])
+        candidates.append([segments[0]])
+
+    chosen_segs = candidates[-1]
+    chosen_font = _font(max(9, min_size), bold=bold)
+    hi = max(9, int(start_size))
+    lo = max(9, min(hi, int(min_size)))
+    found = False
+    for cand in candidates:
+        full = ''.join(t for t, _ in cand)
+        for sz in range(hi, lo - 1, -1):
+            f = _font(sz, bold=bold)
+            if draw.textlength(full, font=f) <= limit:
+                chosen_segs = cand
+                chosen_font = f
+                found = True
+                break
+        if found:
+            break
+
+    full = ''.join(t for t, _ in chosen_segs)
+    if not full:
+        return
+    # Compute shared baseline using full string bbox so every segment aligns cleanly.
+    a, b, c, d = chosen_font.getbbox(full)
+    total_w = draw.textlength(full, font=chosen_font)
+    cur_x = cx - total_w / 2.0
+    y = round(cy - (b + d) / 2.0)
+    for seg_text, seg_color in chosen_segs:
+        draw.text((round(cur_x), y), seg_text, font=chosen_font, fill=seg_color,
+                  stroke_width=stroke, stroke_fill=_LOAD_STROKE)
+        cur_x += draw.textlength(seg_text, font=chosen_font)
+
+
 def render_loading_ranked_row(
     players: list[dict[str, Any] | None],
     width: int,
@@ -195,35 +406,38 @@ def render_loading_ranked_row(
     *,
     card_row: list[int | None] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render one 5-slot ranked stats strip in the dark safe-zone left of each loading portrait.
+    """Render one 5-slot frameless ranked stats strip in the dark zone left of each loading portrait.
 
-    Places each compact badge at x = center - 150 (width 194px in 4K) and y = row_top (height 74px in 4K),
-    strictly avoiding splash art above, portrait circle at center, spells on the right, and summoner name below.
+    Uses the exact 4K card geometry and frameless typography style of `loading_card_readings.py`:
+    centered at x = center - 158 (mirroring the summoner spells on the right), y = row_top,
+    height 74px in 4K — strictly transparent background, zero rectangle boxes or borders,
+    never touching splash art above, portrait circle on the right, or summoner name below.
     """
     if side_index not in (0, 1) or width < 800 or height < 600:
         return None
     ordered = order_loading_team_players([p for p in players if p is not None], card_row=card_row)
     if not ordered:
         return None
-    scale = min(width / 3840.0, height / 2160.0)
-    left_origin = (width - 3840.0 * scale) / 2.0
-    top_origin = (height - 2160.0 * scale) / 2.0
-    centers = [round(left_origin + cx * scale) for cx in _LOAD_CENTERS]
-    row_top = round(top_origin + _LOAD_ROW_TOPS[side_index] * scale)
 
-    offset_x = round(_LOAD_LEFT_OFFSET * scale)
-    badge_w = max(64, round(_LOAD_BADGE_W * scale))
-    badge_h = max(24, round(_LOAD_BADGE_H * scale))
-    strip_left = max(4, centers[0] - offset_x - badge_w // 2)
-    strip_right = min(width - 4, centers[-1] - offset_x + badge_w // 2)
-    strip_top = max(4, min(height - badge_h - 4, row_top))
+    scale, centers, tops = loading_card_positions(width, height)
+    offset_x = round(LOAD_READOUT_OFFSET * scale)
+    cell_w = max(48, round(LOAD_READOUT_WIDTH * scale))
+    cell_h = max(20, round(LOAD_READOUT_HEIGHT * scale))
+    strip_left = max(0, centers[0] - offset_x - cell_w // 2)
+    strip_right = min(width, centers[-1] - offset_x - cell_w // 2 + cell_w)
+    strip_top = max(0, min(height - cell_h, tops[side_index]))
     if strip_right <= strip_left:
         return None
 
-    image = Image.new('RGBA', (strip_right - strip_left, badge_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    title_font = _font(max(9, round(21 * scale)), bold=True)
-    sub_font = _font(max(9, round(17 * scale)), bold=False)
+    image = Image.new('RGBA', (strip_right - strip_left, cell_h), (0, 0, 0, 0))
+    stroke = max(1, round(1.5 * scale))
+    max_w1 = max(24, round(LOAD_LINE1_MAX_WIDTH * scale))
+    max_w2 = max(24, round(LOAD_LINE2_MAX_WIDTH * scale))
+    size1_hi = max(9, round(26 * scale))
+    size1_lo = max(9, round(18 * scale))
+    size2_hi = max(9, round(21 * scale))
+    size2_lo = max(9, round(15 * scale))
+    hidden_sz = max(9, round(22 * scale))
 
     drawn = False
     for idx in range(5):
@@ -231,43 +445,40 @@ def render_loading_ranked_row(
         if player is None:
             continue
         drawn = True
-        cx = centers[idx] - offset_x - strip_left
-        x0 = max(0, cx - badge_w // 2)
-        x1 = min(image.width - 1, x0 + badge_w - 1)
-        is_self = bool(player.get('isSelf'))
-        bg = HEX_SELF_BG if is_self else HEX_BG
-        border = HEX_BORDER_GOLD if is_self else HEX_BORDER_DARK
-        draw.rounded_rectangle((x0, 0, x1, badge_h - 1), radius=max(2, round(5 * scale)),
-                               fill=bg, outline=border, width=max(1, round(scale)))
-        tier_txt = player.get('tierLabel') or '隐藏/暂无'
-        primary = player.get('primaryRank') or {}
-        wr = primary.get('winRate') if primary.get('games', 0) > 0 else player.get('recentWinRate')
-        streak = player.get('streakTag') or ''
-        kda = player.get('kda')
+        cell = Image.new('RGBA', (cell_w, cell_h), (0, 0, 0, 0))
+        cdraw = ImageDraw.Draw(cell)
+        cx = cell_w / 2.0
 
-        max_w = max(12, (x1 - x0) - max(8, round(14 * scale)))
-        pad_l = x0 + max(4, round(7 * scale))
-        t_col = tier_color(player)
-        clipped_tier = tier_txt
-        while len(clipped_tier) > 2 and draw.textlength(clipped_tier, font=title_font) > max_w:
-            clipped_tier = clipped_tier[:-2] + '…'
-        draw.text((pad_l, max(2, round(7 * scale))), clipped_tier, font=title_font, fill=t_col)
+        if player.get('status') != 'ok':
+            h_font, h_text = _fit_font_size(cdraw, '隐藏/暂无', max_w1, hidden_sz, max(9, round(16 * scale)),
+                                            bold=False, stroke=stroke)
+            _draw_centered_text(cdraw, cx, cell_h * 0.5, h_text, h_font, _LOAD_HIDDEN_INK, stroke=stroke)
+        else:
+            tier_txt = format_loading_tier(player)
+            sub_parts = format_loading_subline_parts(player)
+            primary = player.get('primaryRank') or {}
+            tier_key = str(primary.get('tier') or 'NONE').upper() if isinstance(primary, dict) else 'NONE'
+            if player.get('isSelf') and tier_key in ('', 'NONE', 'UNRANKED'):
+                t_col = _LOAD_SELF_GOLD
+            else:
+                t_col = tier_color(player)
 
-        if player.get('status') == 'ok':
-            parts: list[str] = []
-            if wr is not None:
-                parts.append(f'{wr * 100:.0f}%')
-            if streak:
-                parts.append(streak)
-            elif kda is not None:
-                parts.append(f'KDA {kda:.1f}')
-            subline = ' · '.join(parts)
-            if subline:
-                s_col = HEX_POS if '连胜' in subline else (HEX_NEG if '连败' in subline else wr_color(wr))
-                clipped = subline
-                while len(clipped) > 2 and draw.textlength(clipped, font=sub_font) > max_w:
-                    clipped = clipped[:-2] + '…'
-                draw.text((pad_l, badge_h // 2 + max(1, round(2 * scale))), clipped, font=sub_font, fill=s_col)
+            t_font, t_fitted = _fit_font_size(cdraw, tier_txt, max_w1, size1_hi, size1_lo, bold=True, stroke=stroke)
+            if sub_parts:
+                cy1 = round(20 * scale)
+                cy2 = round(53 * scale)
+                # Ensure vertical separation when scale is small (e.g. 720p where minimum font is 9px)
+                if cy2 - cy1 < 12:
+                    cy1 = max(6, round(cell_h * 0.27))
+                    cy2 = min(cell_h - 6, round(cell_h * 0.74))
+                _draw_centered_text(cdraw, cx, cy1, t_fitted, t_font, t_col, stroke=stroke)
+                _draw_centered_segments(cdraw, cx, cy2, sub_parts, max_w2, size2_hi, size2_lo,
+                                        bold=True, stroke=stroke)
+            else:
+                _draw_centered_text(cdraw, cx, cell_h * 0.5, t_fitted, t_font, t_col, stroke=stroke)
+
+        paste_x = centers[idx] - offset_x - cell_w // 2 - strip_left
+        image.alpha_composite(cell, (paste_x, 0))
 
     return (image, (strip_left, strip_top)) if drawn else None
 
