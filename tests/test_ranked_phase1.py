@@ -954,9 +954,9 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
             },
             bot_synergies=ri.merge_bot_synergies(
                 [
-                    {'adcId': 222, 'supportId': 201, 'winRate': 0.5957, 'games': 94},
-                    {'adcId': 236, 'supportId': 117, 'winRate': 0.4780, 'games': 110},
-                    {'adcId': 222, 'supportId': 412, 'winRate': 0.5190, 'games': 559},
+                    {'adcId': 222, 'supportId': 201, 'winRate': 0.5957, 'games': 94},   # raw +7.17pt -> shrunk +2.76pt -> 强搭档
+                    {'adcId': 236, 'supportId': 117, 'winRate': 0.4680, 'games': 300},  # raw -4.90pt -> shrunk -3.27pt -> 胜率偏低
+                    {'adcId': 222, 'supportId': 412, 'winRate': 0.5190, 'games': 559},  # raw +0.50pt -> shrunk +0.39pt -> 常规
                 ],
                 adc_base_wrs={222: 0.5090, 236: 0.5090},
                 sup_base_wrs={201: 0.5150, 117: 0.5080, 412: 0.5050},
@@ -1063,56 +1063,114 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         # Tab lane-opponent lookup now pairs Darius (top) against Pantheon (top), NOT Thresh!
         self.assertEqual(stats_ui._find_lane_opponent(t1_auth[0], t2_auth, 0)['championId'], 80)
 
-    def test_bot_synergy_parsing_merging_filtering_and_delta_labels(self):
-        """OP.GG botSynergies parser filters non-complementary lanes & small samples, deduplicates by max games."""
+    def test_bot_synergy_parsing_merging_filtering_and_bayesian_smoothed_labels(self):
+        """OP.GG botSynergies applies Bayesian shrinkage `rawDelta * games / (games + 150)` and plain labels."""
         adc_payload = {
             'data': [
-                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 201, 'synergy_position': 'SUPPORT', 'play': 94, 'win': 56},
+                # Jinx + Braum small sample (94 games): raw ~+6.4pt -> shrunk ~+2.5pt -> 强搭档
+                {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 201, 'synergy_position': 'SUPPORT', 'play': 94, 'win': 55},
+                # Jinx + Thresh medium sample: raw +1.73pt -> shrunk +1.36pt -> 常规 (< +2.0pt)
                 {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 412, 'synergy_position': 'SUPPORT', 'play': 559, 'win': 297},
                 {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 902, 'synergy_position': 'SUPPORT', 'play': 20, 'win': 14},  # < 30 filtered!
                 {'champion_id': 222, 'position': 'ADC', 'synergy_champion_id': 3, 'synergy_position': 'MID', 'play': 102, 'win': 45},        # MID filtered!
+            ]
+        }
+        kaisa_payload = {
+            'data': [
+                # Kai'Sa + Nautilus large sample (1855 games): raw ~-1.6pt -> shrunk ~-1.5pt -> 常规 (> -2.0pt)
+                {'champion_id': 145, 'position': 'ADC', 'synergy_champion_id': 111, 'synergy_position': 'SUPPORT', 'play': 1855, 'win': 915},
             ]
         }
         sup_payload = {
             'data': [
                 # Bidirectional duplicate with smaller sample (80 < 94) -> must keep 94!
                 {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 222, 'synergy_position': 'ADC', 'play': 80, 'win': 40},
-                # Unique pair from support side (Lucian + Braum)
-                {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 236, 'synergy_position': 'ADC', 'play': 120, 'win': 56},
+                # Large-sample clearly weak duo (Lucian + Braum: 300 games, 46.0% vs 52.4% -> raw -6.4pt -> shrunk -4.27pt -> 胜率偏低)
+                {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 236, 'synergy_position': 'ADC', 'play': 300, 'win': 138},
                 # Non-ADC partner filtered!
                 {'champion_id': 201, 'position': 'SUPPORT', 'synergy_champion_id': 64, 'synergy_position': 'JUNGLE', 'play': 200, 'win': 110},
             ]
         }
         rows = (
             ri.parse_opgg_bot_synergies(222, 'bottom', adc_payload, min_games=30)
+            + ri.parse_opgg_bot_synergies(145, 'bottom', kaisa_payload, min_games=30)
             + ri.parse_opgg_bot_synergies(201, 'utility', sup_payload, min_games=30)
         )
         merged = ri.merge_bot_synergies(
             rows,
-            adc_base_wrs={222: 0.5090, 236: 0.5090},
-            sup_base_wrs={201: 0.5150, 412: 0.5050},
+            adc_base_wrs={222: 0.5090, 236: 0.5090, 145: 0.5040},
+            sup_base_wrs={201: 0.5150, 412: 0.5050, 111: 0.5050},
             min_games=30,
         )
-        self.assertEqual(set(merged.keys()), {'222:201', '222:412', '236:201'})
+        self.assertEqual(set(merged.keys()), {'222:201', '222:412', '236:201', '145:111'})
         # Larger bidirectional sample kept (94 vs 80)
         self.assertEqual(merged['222:201']['games'], 94)
-        self.assertAlmostEqual(merged['222:201']['winRate'], 56 / 94, places=4)
+        self.assertAlmostEqual(merged['222:201']['winRate'], 55 / 94, places=4)
         self.assertAlmostEqual(merged['222:201']['expectedWr'], 0.5240, places=4)
-        self.assertAlmostEqual(merged['222:201']['synergyDelta'], round(56 / 94 - 0.5240, 4), places=4)
+        expected_raw = round(55 / 94 - 0.5240, 4)
+        expected_shrunk = ri.shrink_synergy_delta(55 / 94 - 0.5240, 94)
+        self.assertAlmostEqual(merged['222:201']['synergyDelta'], expected_raw, places=4)
+        self.assertAlmostEqual(merged['222:201']['shrunkDelta'], expected_shrunk, places=4)
+        # Small sample 94 games shrunk from ~+6.1pt down to ~+2.35pt (never inflated!)
+        self.assertLess(merged['222:201']['shrunkDelta'], 0.030)
+        self.assertGreaterEqual(merged['222:201']['shrunkDelta'], 0.020)
 
         snap = ri.build_insights_snapshot({}, bot_synergies=merged)
         pos_syn = ri.lookup_bot_synergy(snap, 222, 201)
-        self.assertEqual(pos_syn['label'], '相得益彰')
+        self.assertEqual(pos_syn['label'], '强搭档')
         self.assertEqual(pos_syn['tone'], 'pos')
 
         neg_syn = ri.lookup_bot_synergy(snap, 236, 201)
-        self.assertEqual(neg_syn['label'], '配合偏弱')
+        self.assertEqual(neg_syn['label'], '胜率偏低')
         self.assertEqual(neg_syn['tone'], 'neg')
 
+        # Kai'Sa + Nautilus (1855 games, raw ~-1.6pt -> shrunk ~-1.5pt) MUST be '常规'!
+        kaisa_naut = ri.lookup_bot_synergy(snap, 145, 111)
+        self.assertEqual(kaisa_naut['label'], '常规')
+        self.assertEqual(kaisa_naut['tone'], 'neutral')
+        self.assertGreater(kaisa_naut['shrunkDelta'], -0.020)
+
         mid_syn = ri.lookup_bot_synergy(snap, 222, 412)
-        # 297/559 = 0.5313, expected = 0.509 + 0.505 - 0.5 = 0.514 -> delta = +0.0173 >= 0.015 -> 相得益彰
-        self.assertEqual(mid_syn['label'], '相得益彰')
+        self.assertEqual(mid_syn['label'], '常规')
         self.assertIsNone(ri.lookup_bot_synergy(snap, 222, 999))
+
+    def test_all_5_lane_ally_synergies_parsing_dedup_and_lookup(self):
+        """All 5 lanes OP.GG /synergies parser filters ALL/same-lane/<30, deduplicates symmetrically & shrinks."""
+        mid_payload = {
+            'data': [
+                {'champion_id': 268, 'position': 'MID', 'synergy_champion_id': 64, 'synergy_position': 'JUNGLE', 'play': 300, 'win': 168},
+                {'champion_id': 268, 'position': 'MID', 'synergy_champion_id': 122, 'synergy_position': 'TOP', 'play': 150, 'win': 84},
+                {'champion_id': 268, 'position': 'MID', 'synergy_champion_id': 99, 'synergy_position': 'ALL', 'play': 500, 'win': 260},       # ALL filtered
+                {'champion_id': 268, 'position': 'MID', 'synergy_champion_id': 103, 'synergy_position': 'MID', 'play': 200, 'win': 110},     # same lane filtered
+                {'champion_id': 268, 'position': 'MID', 'synergy_champion_id': 51, 'synergy_position': 'ADC', 'play': 20, 'win': 15},        # < 30 filtered
+            ]
+        }
+        jg_payload = {
+            'data': [
+                # Symmetric duplicate with smaller sample (120 < 300) -> must keep 300!
+                {'champion_id': 64, 'position': 'JUNGLE', 'synergy_champion_id': 268, 'synergy_position': 'MID', 'play': 120, 'win': 50},
+            ]
+        }
+        rows = (
+            ri.parse_opgg_ally_synergies(268, 'middle', mid_payload, min_games=30)
+            + ri.parse_opgg_ally_synergies(64, 'jungle', jg_payload, min_games=30)
+        )
+        merged = ri.merge_ally_synergies(
+            rows,
+            lane_base_wrs={(268, 'middle'): 0.50, (64, 'jungle'): 0.51, (122, 'top'): 0.51},
+            min_games=30,
+        )
+        self.assertEqual(len(merged), 2)
+        snap = ri.build_insights_snapshot({}, ally_synergies=merged)
+        # Symmetric lookup in either argument order returns identical result
+        a = ri.lookup_ally_synergy(snap, 268, 'middle', 64, 'jungle')
+        b = ri.lookup_ally_synergy(snap, 64, 'jungle', 268, 'middle')
+        self.assertIsNotNone(a)
+        self.assertEqual(a, b)
+        self.assertEqual(a['games'], 300)
+        # 168/300 = 0.56, expected = 0.51 -> raw = +0.05 -> shrunk = 0.05 * 300 / 450 = +0.0333
+        self.assertAlmostEqual(a['rawDelta'], 0.05, places=4)
+        self.assertAlmostEqual(a['shrunkDelta'], round(0.05 * 300 / 450, 4), places=4)
 
     def test_bot_duo_card_for_adc_and_support_vs_solo_card_for_top_and_rendering(self):
         """ADC & Support trigger kind='bot_duo' with both matchups & synergies; Top keeps kind='solo'."""
@@ -1146,10 +1204,14 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertEqual(adc_card['myLane'], 'bottom')
         self.assertEqual(adc_card['adcMatchup']['myChampionId'], 222)
         self.assertEqual(adc_card['adcMatchup']['enemyChampionId'], 236)
+        self.assertAlmostEqual(adc_card['adcMatchup']['mySoloKillRate'], 0.448, places=4)
+        self.assertAlmostEqual(adc_card['adcMatchup']['enemySoloKillRate'], 0.552, places=4)
         self.assertEqual(adc_card['supportMatchup']['myChampionId'], 201)
         self.assertEqual(adc_card['supportMatchup']['enemyChampionId'], 117)
-        self.assertEqual(adc_card['allySynergy']['label'], '相得益彰')
-        self.assertEqual(adc_card['enemySynergy']['label'], '配合偏弱')
+        self.assertAlmostEqual(adc_card['supportMatchup']['mySoloKillRate'], 0.538, places=4)
+        self.assertAlmostEqual(adc_card['supportMatchup']['enemySoloKillRate'], 0.462, places=4)
+        self.assertEqual(adc_card['allySynergy']['label'], '强搭档')
+        self.assertEqual(adc_card['enemySynergy']['label'], '胜率偏低')
 
         # 2. Local player is Support (Braum 201) -> bot_duo with myLane='utility'
         sup_card = ri.build_ranked_matchup_card(
@@ -1167,6 +1229,35 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertEqual(top_card['kind'], 'solo')
         self.assertEqual(top_card['myChampionId'], 122)
         self.assertEqual(top_card['enemyChampionId'], 80)
+        self.assertAlmostEqual(top_card['mySoloKillRate'], 0.541, places=4)
+        self.assertAlmostEqual(top_card['enemySoloKillRate'], 0.459, places=4)
+
+        # 3b. Plain-language matchup delta wording & tug-of-war left=me / right=enemy rendering check
+        self.assertEqual(matchup_ui.format_matchup_delta_label(0.009), ('打他 +0.9%', 'pos'))
+        self.assertEqual(matchup_ui.format_matchup_delta_label(-0.021), ('难打 -2.1%', 'neg'))
+        self.assertEqual(matchup_ui.format_matchup_delta_label(0.002), ('五五开', 'neutral'))
+        self.assertEqual(matchup_ui.solo_kill_status_tag(0.44), ('被压', 'neg'))
+        self.assertEqual(matchup_ui.solo_kill_status_tag(0.55), ('压制', 'pos'))
+        self.assertEqual(matchup_ui.solo_kill_status_tag(0.50), ('均势', 'neutral'))
+
+        drawn_bot: list[str] = []
+        orig_draw0 = matchup_ui.hx.draw_mixed_text
+
+        def _spy_bot_draw(draw, x, cy, text, *args, **kwargs):
+            drawn_bot.append(text)
+            return orig_draw0(draw, x, cy, text, *args, **kwargs)
+
+        with patch.object(matchup_ui.hx, 'draw_mixed_text', side_effect=_spy_bot_draw):
+            matchup_ui.render_matchup_card(adc_card, 1920, 1080)
+        # Left is ALWAYS me (`我 45%`), right is ALWAYS enemy (`55% 敌`)
+        self.assertIn('我 45%', drawn_bot)
+        self.assertIn('55% 敌', drawn_bot)
+        self.assertIn('被压', drawn_bot)
+        self.assertIn('打他 +1.4%', drawn_bot)
+        self.assertIn('压制', drawn_bot)
+        self.assertTrue(any('强搭档' in t for t in drawn_bot))
+        self.assertTrue(any('胜率偏低' in t for t in drawn_bot))
+        self.assertFalse(any('相得益彰' in t or '配合偏弱' in t for t in drawn_bot))
 
         # 4. Render bot_duo card at 1080p & 2K — non-empty, safe right-side zone, no exceptions
         for vw, vh in ((1920, 1080), (2560, 1440)):
@@ -1323,12 +1414,23 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertEqual(mid['tone'], 'neutral')
         self.assertFalse(mid['hasFullSynergy'])
 
-        # 4. Clamping bounds [0.25, 0.75] and empty input returns None
+        # 4. Clamping bounds [0.25, 0.75], small-sample Bayesian shrinkage in 2v2, and empty input returns None
         hi = ri.estimate_bot_2v2_outlook({'matchupWinRate': 0.70}, {'matchupWinRate': 0.70}, {'synergyDelta': 0.20}, {'synergyDelta': -0.10})
         lo = ri.estimate_bot_2v2_outlook({'matchupWinRate': 0.30}, {'matchupWinRate': 0.30}, {'synergyDelta': -0.20}, {'synergyDelta': 0.10})
         self.assertEqual(hi['winRate'], 0.75)
         self.assertEqual(lo['winRate'], 0.25)
         self.assertIsNone(ri.estimate_bot_2v2_outlook(None, None, None, None))
+
+        # Small-sample raw +6.4pt (94 games) MUST use shrunkDelta (+2.47pt) in 2v2 calculation!
+        shrunk_est = ri.estimate_bot_2v2_outlook(
+            {'matchupWinRate': 0.500},
+            {'matchupWinRate': 0.500},
+            {'synergyDelta': 0.064, 'games': 94},
+            {'synergyDelta': -0.016, 'games': 1855},
+        )
+        expected_shift = ri.shrink_synergy_delta(0.064, 94) - ri.shrink_synergy_delta(-0.016, 1855)
+        self.assertAlmostEqual(shrunk_est['synergyShift'], round(expected_shift, 4), places=4)
+        self.assertLess(shrunk_est['winRate'], 0.545)
 
         # 5. End-to-end bot_duo card includes outlook2v2 and renders '2v2 综合估算' + '不含跨位克制' cleanly!
         insights = self._sample_bot_insights()

@@ -171,6 +171,7 @@ RANKED_BP_PERSISTENT_VIEWS = (
     'ranked-bp-left',
     'ranked-bp-right',
     'ranked-bp-runes',
+    'ranked-bp-picks',
     'ranked-bp-comp',
     'ranked-bp-bans',
 )
@@ -180,6 +181,8 @@ RANKED_BP_VIEWS = (
     'ranked-bp-dropdown',
     'ranked-bp-runes',
     'ranked-bp-rune-tip',
+    'ranked-bp-picks',
+    'ranked-bp-pick-tip',
     'ranked-bp-comp',
     'ranked-bp-bans',
 )
@@ -636,7 +639,7 @@ class Panel:
 
     def _background_draft_controls(self):
         return getattr(self,'target_kind',None) == 'client' and getattr(self,'view_kind',None) in (
-            'draft', 'draft-right', 'strategy', 'ranked-bp-left', 'ranked-bp-right', 'ranked-bp-runes'
+            'draft', 'draft-right', 'strategy', 'ranked-bp-left', 'ranked-bp-right', 'ranked-bp-runes', 'ranked-bp-picks'
         )
 
     def _cancel_press(self):

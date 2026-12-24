@@ -46,12 +46,15 @@ from ranked_counter_sync import (
     write_snapshot_atomic,
 )
 from ranked_insights import (
+    ALLY_SYNERGY_MIN_GAMES,
     BOT_SYNERGY_MIN_GAMES,
     build_insights_snapshot,
     classify_champion_tags,
     extract_item_prices,
     fuse_time_curves,
+    merge_ally_synergies,
     merge_bot_synergies,
+    parse_opgg_ally_synergies,
     parse_opgg_bot_synergies,
     parse_opgg_game_lengths,
     parse_qq101_insights,
@@ -197,15 +200,25 @@ def sync_ranked_insights(
             if curve:
                 op_curves[key] = curve
 
-    # 6. Fetch OP.GG bot-lane ADC & SUPPORT duo synergies + compute net synergy delta vs single-hero WRs.
+    # 6. Fetch OP.GG all 5-lane synergies (TOP/JUNGLE/MID/ADC/SUPPORT) in a single pass.
+    #    Extracts BOTH full 5-lane `allySynergies` AND bot-lane `botSynergies` with Bayesian shrinkage.
     adc_base_wrs: dict[int, float] = {}
     sup_base_wrs: dict[int, float] = {}
+    lane_base_wrs: dict[tuple[int, str], float] = {}
+    champ_base_wrs: dict[int, float] = {}
     synergy_tasks: list[tuple[int, str]] = []
     seen_syn_tasks: set[tuple[int, str]] = set()
 
     for cid, ov_entry in overview.items():
         ov_lanes = (ov_entry or {}).get('lanes') or {}
         base_wr = ov_entry.get('baseWinRate')
+        if isinstance(base_wr, (int, float)):
+            champ_base_wrs[cid] = float(base_wr)
+        for ln, info in ov_lanes.items():
+            if ln in CANONICAL_LANES and isinstance(info, dict):
+                l_wr = info.get('winRate')
+                if isinstance(l_wr, (int, float)):
+                    lane_base_wrs[(cid, ln)] = float(l_wr)
         b_wr = (ov_lanes.get('bottom') or {}).get('winRate')
         u_wr = (ov_lanes.get('utility') or {}).get('winRate')
         if isinstance(b_wr, (int, float)):
@@ -220,14 +233,15 @@ def sync_ranked_insights(
     for cid in target_ids:
         ov_lanes = (overview.get(cid) or {}).get('lanes') or {}
         cnt_lanes = (counter_champs.get(str(cid)) or {}).get('lanes') or {}
-        for lane in ('bottom', 'utility'):
+        for lane in CANONICAL_LANES:
             if (lane in ov_lanes or (not ov_lanes and lane in cnt_lanes)) and (cid, lane) not in seen_syn_tasks:
                 seen_syn_tasks.add((cid, lane))
                 synergy_tasks.append((cid, lane))
 
-    raw_synergy_rows: list[dict[str, Any]] = []
+    raw_bot_synergy_rows: list[dict[str, Any]] = []
+    raw_ally_synergy_rows: list[dict[str, Any]] = []
 
-    def _one_synergy(cid: int, lane: str) -> list[dict[str, Any]]:
+    def _one_synergy(cid: int, lane: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         op_pos = LANE_TO_OPGG[lane]
         url = OPGG_CHAMPION_SYNERGIES_URL.format(
             region=urllib.parse.quote(region),
@@ -236,22 +250,36 @@ def sync_ranked_insights(
         ) + query
         text = http.get_text(url, cache_key=f'opgg_{region}_{tier}_{cid}_{op_pos}_synergies.json')
         if not text:
-            return []
+            return [], []
         try:
-            return parse_opgg_bot_synergies(cid, lane, json.loads(text), min_games=min_synergy_games)
+            doc = json.loads(text)
+            ally_rows = parse_opgg_ally_synergies(cid, lane, doc, min_games=min_synergy_games)
+            bot_rows = (
+                parse_opgg_bot_synergies(cid, lane, doc, min_games=min_synergy_games)
+                if lane in ('bottom', 'utility') else []
+            )
+            return ally_rows, bot_rows
         except (ValueError, KeyError, TypeError):
-            return []
+            return [], []
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for fut in as_completed([pool.submit(_one_synergy, cid, lane) for cid, lane in synergy_tasks]):
-            raw_synergy_rows.extend(fut.result())
+            a_rows, b_rows = fut.result()
+            raw_ally_synergy_rows.extend(a_rows)
+            raw_bot_synergy_rows.extend(b_rows)
 
     bot_synergies = merge_bot_synergies(
-        raw_synergy_rows,
+        raw_bot_synergy_rows,
         adc_base_wrs,
         sup_base_wrs,
         min_games=min_synergy_games,
         source='opgg',
+    )
+    ally_synergies = merge_ally_synergies(
+        raw_ally_synergy_rows,
+        lane_base_wrs,
+        champ_base_wrs=champ_base_wrs,
+        min_games=min_synergy_games,
     )
 
     # 7. Merge QQ 101 + OP.GG curves + soloKills + CDragon comp tags for every champion.
@@ -290,6 +318,7 @@ def sync_ranked_insights(
         champions_merged,
         item_prices=item_prices,
         bot_synergies=bot_synergies,
+        ally_synergies=ally_synergies,
         patch=patch or str(counter_snap.get('patch') or ''),
     )
 
@@ -329,9 +358,10 @@ def main(argv: list[str] | None = None) -> int:
         len(l.get('soloKills') or {}) for c in champs.values() for l in (c.get('lanes') or {}).values()
     )
     bot_syn_count = len(snapshot.get('botSynergies') or {})
+    ally_syn_count = len(snapshot.get('allySynergies') or {})
     print(
         f"Wrote ranked insights snapshot: {len(champs)} champions, {curve_lanes} curves, "
-        f"{solo_pairs} soloKill pairs, {bot_syn_count} botSynergies, "
+        f"{solo_pairs} soloKill pairs, {bot_syn_count} botSynergies, {ally_syn_count} allySynergies, "
         f"{len(snapshot.get('itemPrices') or {})} item prices, "
         f"{args.out.stat().st_size / 1024:.1f} KB -> {args.out}",
         flush=True,

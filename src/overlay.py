@@ -235,7 +235,8 @@ def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusi
 
 RANKED_PANEL_ATTRS = (
     'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes',
-    'ranked_bp_rune_tip', 'ranked_bp_comp', 'ranked_bp_bans',
+    'ranked_bp_rune_tip', 'ranked_bp_picks', 'ranked_bp_pick_tip',
+    'ranked_bp_comp', 'ranked_bp_bans',
     'ranked_tab_panel', 'ranked_matchup_panel',
 )
 
@@ -324,18 +325,24 @@ class Shower:
         self.ranked_bp_left = self.ranked_bp_right = self.ranked_bp_dropdown = None
         self.ranked_bp_runes = None
         self.ranked_bp_rune_tip = None
+        self.ranked_bp_picks = None
+        self.ranked_bp_pick_tip = None
         self.ranked_bp_comp = None
         self.ranked_bp_bans = None
         self.ranked_bp_key = None
         self.ranked_bp_dropdown_key = None
         self.ranked_bp_runes_key = None
         self.ranked_bp_rune_tip_key = None
+        self.ranked_bp_picks_key = None
+        self.ranked_bp_pick_tip_key = None
         self.ranked_bp_comp_key = None
         self.ranked_bp_bans_key = None
         self.ranked_bp_rune_index = 0
         self.ranked_bp_rune_context = None
         self.ranked_bp_rune_bar_meta = None
         self.ranked_bp_rune_hover = None
+        self.ranked_bp_pick_bar_meta = None
+        self.ranked_bp_pick_hover = None
         self.ranked_bp_manual_lanes = {}
         self.ranked_bp_final_lanes = None
         self.ranked_loading_roster_cache = None
@@ -787,9 +794,12 @@ class Shower:
         return self._ranked_ledger_service().on_phase_update(effective_phase, enabled=enabled)
 
     def ranked_bp_hwnds(self):
-        """Return all live Win32 HWNDs belonging to Ranked BP strips, lane dropdown, and rune bar."""
+        """Return all live Win32 HWNDs belonging to Ranked BP strips, lane dropdown, rune bar, and late-pick bar."""
         hwnds = set()
-        for attr in ('ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes'):
+        for attr in (
+            'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown',
+            'ranked_bp_runes', 'ranked_bp_picks', 'ranked_bp_pick_tip',
+        ):
             panel = getattr(self, attr, None)
             if panel is None:
                 continue
@@ -842,6 +852,21 @@ class Shower:
             self.ranked_bp_rune_index = 0
             self.ranked_bp_rune_context = None
 
+    def hide_ranked_bp_pick_tip(self):
+        panel = getattr(self, 'ranked_bp_pick_tip', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_pick_tip_key = None
+
+    def hide_ranked_bp_picks(self):
+        self.hide_ranked_bp_pick_tip()
+        panel = getattr(self, 'ranked_bp_picks', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_picks_key = None
+        self.ranked_bp_pick_bar_meta = None
+        self.ranked_bp_pick_hover = None
+
     def hide_ranked_bp_comp(self):
         panel = getattr(self, 'ranked_bp_comp', None)
         if panel is not None and panel.desired:
@@ -857,6 +882,7 @@ class Shower:
     def hide_ranked_bp(self, *, clear_manual=False):
         self.close_ranked_bp_dropdown()
         self.hide_ranked_bp_runes(reset_selection=clear_manual)
+        self.hide_ranked_bp_picks()
         self.hide_ranked_bp_comp()
         self.hide_ranked_bp_bans()
         for attr in ('ranked_bp_left', 'ranked_bp_right'):
@@ -990,6 +1016,10 @@ class Shower:
                 self.ranked_bp_rune_hover = None
                 self.hide_ranked_bp_rune_tip()
                 changed_unfocused = True
+            if getattr(self, 'ranked_bp_pick_hover', None) is not None:
+                self.ranked_bp_pick_hover = None
+                self.hide_ranked_bp_pick_tip()
+                changed_unfocused = True
             return changed_unfocused
 
         if cursor_pos is None:
@@ -1073,6 +1103,29 @@ class Shower:
             if new_rune_hover is None:
                 self.hide_ranked_bp_rune_tip()
             changed = True
+
+        # Track hover over the bottom late-pick recommendation portraits (0/1/2).
+        new_pick_hover = None
+        pick_meta = getattr(self, 'ranked_bp_pick_bar_meta', None)
+        pick_panel = getattr(self, 'ranked_bp_picks', None)
+        if (isinstance(pick_meta, dict) and cursor_pos is not None
+                and pick_panel is not None and pick_panel.visible):
+            pgeo = pick_meta.get('geo')
+            if isinstance(pgeo, dict):
+                px_local = cursor_pos[0] - int(pgeo['x'])
+                py_local = cursor_pos[1] - int(pgeo['y'])
+                if 0 <= px_local < int(pgeo['width']) and 0 <= py_local < int(pgeo['height']):
+                    for act, (hl, ht, hr, hb) in (pick_meta.get('hotspots') or {}).items():
+                        if act.startswith('pick-cand:') and hl <= px_local < hr and ht <= py_local < hb:
+                            raw_i = act.removeprefix('pick-cand:')
+                            if raw_i.isdigit():
+                                new_pick_hover = int(raw_i)
+                                break
+        if new_pick_hover != getattr(self, 'ranked_bp_pick_hover', None):
+            self.ranked_bp_pick_hover = new_pick_hover
+            if new_pick_hover is None:
+                self.hide_ranked_bp_pick_tip()
+            changed = True
         return changed
 
     def _refresh_ranked_bp_dropdown(self, target, mon, *, force=False):
@@ -1145,6 +1198,11 @@ class Shower:
         if (tip_panel is not None and tip_panel.visible and getattr(tip_panel, 'hwnd', None)
                 and rune_panel is not None and rune_panel.visible and getattr(rune_panel, 'hwnd', None)):
             tip_panel.keep_above(rune_panel.hwnd)
+        pick_tip = getattr(self, 'ranked_bp_pick_tip', None)
+        pick_panel = getattr(self, 'ranked_bp_picks', None)
+        if (pick_tip is not None and pick_tip.visible and getattr(pick_tip, 'hwnd', None)
+                and pick_panel is not None and pick_panel.visible and getattr(pick_panel, 'hwnd', None)):
+            pick_tip.keep_above(pick_panel.hwnd)
 
     def close_ranked_panels(self):
         for attr in RANKED_PANEL_ATTRS:
@@ -1348,17 +1406,130 @@ class Shower:
             tip_panel.keep_above(rune_panel.hwnd)
         self.ranked_bp_rune_tip_key = tip_key
 
-    def _refresh_ranked_bp_runes(self, target, mon, my_slots, *, force=False, focused=True, pages_cache=None):
+    def _refresh_ranked_bp_pick_tip(self, target, mon, work_area, *, force=False):
+        from ranked_pick_overlay import compute_late_pick_tooltip_geometry, render_late_pick_hover_tooltip
+
+        hover = getattr(self, 'ranked_bp_pick_hover', None)
+        meta = getattr(self, 'ranked_bp_pick_bar_meta', None)
+        pick_panel = getattr(self, 'ranked_bp_picks', None)
+        if (not isinstance(hover, int) or not isinstance(meta, dict)
+                or pick_panel is None or not pick_panel.visible):
+            self.hide_ranked_bp_pick_tip()
+            return
+        recs = meta.get('recommendations') or ()
+        if not (0 <= hover < len(recs)):
+            self.hide_ranked_bp_pick_tip()
+            return
+
+        rec = recs[hover]
+        bar_geo = meta['geo']
+        scale = float(bar_geo.get('scale', 1.0))
+        work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        tip_key = (
+            target, mon_rect, work_rect, hover, rec.get('championId'),
+            rec.get('matchupDelta'), rec.get('synergyDelta'), tuple(rec.get('compTags') or ()),
+            bar_geo['x'], bar_geo['y'],
+        )
+        tip_panel = getattr(self, 'ranked_bp_pick_tip', None)
+        if not force and tip_key == getattr(self, 'ranked_bp_pick_tip_key', None) and tip_panel is not None and tip_panel.visible:
+            if getattr(pick_panel, 'hwnd', None):
+                tip_panel.keep_above(pick_panel.hwnd)
+            return
+
+        tip_img = render_late_pick_hover_tooltip(rec, scale=scale)
+        if tip_img is None:
+            self.hide_ranked_bp_pick_tip()
+            return
+        tip_geo = compute_late_pick_tooltip_geometry(mon, bar_geo, tip_img.size, target[1], work_area=work_area)
+        if tip_panel is None:
+            tip_panel = self.ranked_bp_pick_tip = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+        tip_panel.mon = mon
+        tip_panel.target_hwnd, tip_panel.target_rect, tip_panel.target_kind = target
+        tip_panel.view_kind = 'ranked-bp-pick-tip'
+        tip_panel.inline_anchor = tip_geo['anchor']
+        tip_panel.show_decoration(tip_img)
+        if getattr(pick_panel, 'hwnd', None):
+            tip_panel.keep_above(pick_panel.hwnd)
+        self.ranked_bp_pick_tip_key = tip_key
+
+    def _refresh_ranked_bp_picks(self, target, mon, late_picks, *, force=False, focused=True):
+        from ranked_pick_overlay import compute_late_pick_bar_geometry, render_late_pick_bar
+
+        if (not getattr(self.settings, 'ranked_bp_counter_enabled', True)
+                or not isinstance(late_picks, dict) or not late_picks.get('active')):
+            self.hide_ranked_bp_picks()
+            return
+
+        recs = late_picks.get('recommendations') or []
+        if not recs:
+            self.hide_ranked_bp_picks()
+            return
+
+        cl, ct, cr, cb = target[1]
+        scale = max(0.45, min((cb - ct) / 720.0, 2.5))
+        work_area = self._cached_work_area(mon)
+        work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        hover_raw = getattr(self, 'ranked_bp_pick_hover', None)
+        hover_idx = hover_raw if isinstance(hover_raw, int) and 0 <= hover_raw < len(recs) else None
+        recs_sig = tuple(
+            (r.get('championId'), r.get('weightedDelta'), r.get('matchupDelta'),
+             r.get('synergyDelta'), tuple(r.get('compTags') or ()))
+            for r in recs
+        )
+        picks_key = (target, mon_rect, work_rect, late_picks.get('lane'), recs_sig, hover_idx)
+
+        panel = getattr(self, 'ranked_bp_picks', None)
+        panel_ready = panel is not None and (
+            panel.visible or (not focused and getattr(panel, 'hidden_by_focus', False))
+        )
+        if not force and picks_key == getattr(self, 'ranked_bp_picks_key', None) and panel_ready:
+            self._refresh_ranked_bp_pick_tip(target, mon, work_area, force=False)
+            return
+
+        rendered = render_late_pick_bar(late_picks, scale=scale, hover_index=hover_idx)
+        if rendered is None:
+            self.hide_ranked_bp_picks()
+            return
+        img, spots = rendered
+        geo = compute_late_pick_bar_geometry(mon, target[1], img.size, work_area=work_area)
+        if panel is None:
+            panel = self.ranked_bp_picks = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+        panel.mon = mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = target
+        panel.view_kind = 'ranked-bp-picks'
+        panel.inline_anchor = geo['anchor']
+        if panel.show_decoration(img):
+            self.ranked_bp_picks_key = picks_key
+        else:
+            self.ranked_bp_picks_key = None
+        self.ranked_bp_pick_bar_meta = {
+            'geo': geo,
+            'hotspots': spots,
+            'recommendations': recs,
+            'lane': late_picks.get('lane'),
+        }
+        self._refresh_ranked_bp_pick_tip(target, mon, work_area, force=force)
+
+    def _refresh_ranked_bp_runes(self, target, mon, my_slots, *, force=False, focused=True, pages_cache=None, late_picks=None):
         from ranked_rune_overlay import compute_rune_bar_geometry, render_rune_bar
         from ranked_runes import get_recommended_runes
 
-        if not getattr(self.settings, 'ranked_bp_runes_enabled', True):
-            self.hide_ranked_bp_runes(reset_selection=False)
+        self_slot = next((s for s in (my_slots or ()) if isinstance(s, dict) and s.get('isSelf')), None)
+        self_locked = bool(self_slot and self_slot.get('locked') and self_slot.get('championId'))
+
+        # Strict mutual exclusion on the bottom-outside slot:
+        #   - Local player NOT locked -> hide rune bar immediately, show late-pick Top 3 if eligible.
+        #   - Local player LOCKED     -> hide late-pick bar immediately, show rune bar.
+        if not self_locked:
+            self.hide_ranked_bp_runes(reset_selection=True)
+            self._refresh_ranked_bp_picks(target, mon, late_picks, force=force, focused=focused)
             return
 
-        self_slot = next((s for s in (my_slots or ()) if isinstance(s, dict) and s.get('isSelf')), None)
-        if not self_slot or not self_slot.get('locked') or not self_slot.get('championId'):
-            self.hide_ranked_bp_runes(reset_selection=True)
+        self.hide_ranked_bp_picks()
+        if not getattr(self.settings, 'ranked_bp_runes_enabled', True):
+            self.hide_ranked_bp_runes(reset_selection=False)
             return
 
         champ_id = int(self_slot['championId'])
@@ -1427,9 +1598,14 @@ class Shower:
         self._refresh_ranked_bp_rune_tip(target, mon, work_area, force=force)
 
     def refresh_ranked_bp(self, target, ev, focused, *, force=False):
-        """Render interactive non-activating outer Counter strips, lane dropdown, and bottom rune bar."""
+        """Render interactive non-activating outer Counter strips, lane dropdown, and bottom rune/late-pick bar."""
         from ranked_bp_overlay import compute_strip_geometry, render_bp_counter_strip
-        from ranked_counter import compute_bp_counters, prune_manual_lanes
+        from ranked_counter import (
+            compute_bp_counters,
+            compute_bp_late_pick_recommendations,
+            prune_manual_lanes,
+        )
+        from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import analyze_bp_comp
 
         p = self.panel
@@ -1456,6 +1632,7 @@ class Shower:
                 self.ranked_bp_manual_lanes = {}
             self.close_ranked_bp_dropdown()
             self.hide_ranked_bp_runes(reset_selection=True)
+            self.hide_ranked_bp_picks()
             self._ranked_bp_eval_cache = None
         self.ranked_bp_session_sig = session_sig
 
@@ -1475,13 +1652,17 @@ class Shower:
                 self.ranked_bp_hover_btn = None
                 self.ranked_bp_rune_hover = None
                 self.hide_ranked_bp_rune_tip()
+                self.ranked_bp_pick_hover = None
+                self.hide_ranked_bp_pick_tip()
                 return
-            # Keep the 4-side Ranked BP strips/runes/top-edge attached in background when
+            # Keep the 4-side Ranked BP strips/runes/picks/top-edge attached in background when
             # LeagueClientUx is still visible; only collapse transient popups & hover states.
             self.close_ranked_bp_dropdown()
             self.ranked_bp_hover_btn = None
             self.ranked_bp_rune_hover = None
             self.hide_ranked_bp_rune_tip()
+            self.ranked_bp_pick_hover = None
+            self.hide_ranked_bp_pick_tip()
 
         if getattr(self, '_ranked_bp_covered', False):
             self._ranked_bp_covered = False
@@ -1519,11 +1700,11 @@ class Shower:
 
         eval_key = (
             bp.get('queueId'), source, bp_enabled, runes_enabled, comp_enabled, ledger_enabled,
-            bans_sig, bp_my_sig, bp_their_sig, manual_sig, ledger_version,
+            bans_sig, bp_my_sig, bp_their_sig, manual_sig, ledger_version, ranked_data_revision(),
         )
         eval_cache = getattr(self, '_ranked_bp_eval_cache', None)
         if eval_cache is not None and eval_cache[0] == eval_key:
-            _, counters, comp_analysis, personal_matchup_sig, runes_cache = eval_cache
+            _, counters, comp_analysis, personal_matchup_sig, runes_cache, late_picks = eval_cache
         else:
             counters = (
                 compute_bp_counters(bp, source=source, manual_lanes=manual_lanes)
@@ -1576,8 +1757,14 @@ class Shower:
                     personal_matchup_sig = tuple(pm_entries)
 
             comp_analysis = analyze_bp_comp(_my_c, _their_c) if comp_enabled else {'active': False, 'pills': []}
+            late_picks = (
+                compute_bp_late_pick_recommendations(
+                    bp, source=source, manual_lanes=manual_lanes, precomputed_counters=counters,
+                )
+                if bp_enabled else {'active': False, 'recommendations': []}
+            )
             runes_cache = {}
-            self._ranked_bp_eval_cache = (eval_key, counters, comp_analysis, personal_matchup_sig, runes_cache)
+            self._ranked_bp_eval_cache = (eval_key, counters, comp_analysis, personal_matchup_sig, runes_cache, late_picks)
 
         allies_stats = None
         if stats_enabled:
@@ -1625,7 +1812,8 @@ class Shower:
         if not force and not panels_need_restore and key == getattr(self, 'ranked_bp_key', None):
             self._refresh_ranked_bp_dropdown(target, mon, force=False)
             self._refresh_ranked_bp_runes(target, mon, counters.get('myTeam') or [],
-                                          force=False, focused=focused, pages_cache=runes_cache)
+                                          force=False, focused=focused, pages_cache=runes_cache,
+                                          late_picks=late_picks)
             self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [],
                                              counters.get('theirTeam') or [],
                                              force=False, focused=focused, analysis=comp_analysis)
@@ -1678,7 +1866,8 @@ class Shower:
         self.ranked_bp_key = key if strips_ok else None
         self._refresh_ranked_bp_dropdown(target, mon, force=True)
         self._refresh_ranked_bp_runes(target, mon, counters.get('myTeam') or [],
-                                      force=force, focused=focused, pages_cache=runes_cache)
+                                      force=force, focused=focused, pages_cache=runes_cache,
+                                      late_picks=late_picks)
         self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [],
                                          counters.get('theirTeam') or [],
                                          force=force, focused=focused, analysis=comp_analysis)
@@ -2128,6 +2317,7 @@ class Shower:
                 getattr(self, 'ranked_bp_left', None),
                 getattr(self, 'ranked_bp_right', None),
                 getattr(self, 'ranked_bp_runes', None),
+                getattr(self, 'ranked_bp_picks', None),
                 getattr(self, 'ranked_bp_comp', None),
                 getattr(self, 'ranked_bp_bans', None),
             )
@@ -2338,12 +2528,12 @@ class Shower:
                     self.consume_actions(right)
                 for attr in (
                     'ranked_bp_left', 'ranked_bp_right',
-                    'ranked_bp_runes', 'ranked_bp_comp', 'ranked_bp_bans',
+                    'ranked_bp_runes', 'ranked_bp_picks', 'ranked_bp_comp', 'ranked_bp_bans',
                 ):
                     bp_win = getattr(self, attr, None)
                     if bp_win and bp_win.desired:
                         bp_win.tick(allow_background=not focused)
-                for attr in ('ranked_bp_dropdown', 'ranked_bp_rune_tip'):
+                for attr in ('ranked_bp_dropdown', 'ranked_bp_rune_tip', 'ranked_bp_pick_tip'):
                     bp_win = getattr(self, attr, None)
                     if bp_win and bp_win.desired:
                         bp_win.tick(allow_background=False)

@@ -80,6 +80,12 @@ ACTIVE_MATCH_STATES = frozenset(('champ_select', 'loading', 'waiting', 'in_game'
 
 _PATCH_RE = re.compile(r'^(\d+)\.(\d+)')
 _INITIAL_PROBE = PROBE
+_CACHE_REVISION = 0
+
+
+def cache_revision() -> int:
+    """Monotonic counter incremented whenever `invalidate_ranked_caches()` runs."""
+    return _CACHE_REVISION
 
 
 def _active_probe_dir(probe_dir: Path | None = None) -> Path:
@@ -188,12 +194,18 @@ def read_json_safe(path: Path) -> dict[str, Any] | None:
 
 def invalidate_ranked_caches() -> None:
     """Invalidate in-process LRU caches so hot-updated snapshots & icons take effect immediately."""
+    global _CACHE_REVISION
+    _CACHE_REVISION += 1
     with contextlib.suppress(Exception):
         rcd.clear_snapshot_cache()
     with contextlib.suppress(Exception):
         rr.clear_rune_snapshot_cache()
     with contextlib.suppress(Exception):
         ri.clear_insights_snapshot_cache()
+    with contextlib.suppress(Exception):
+        import ranked_counter
+        if hasattr(ranked_counter, 'clear_late_pick_cache'):
+            ranked_counter.clear_late_pick_cache()
     with contextlib.suppress(Exception):
         import ranked_rune_overlay
         ranked_rune_overlay.clear_perk_icon_cache()
@@ -703,6 +715,20 @@ def validate_ranked_bundle(
             if isinstance(l_entry, dict) and isinstance(l_entry.get('soloKills'), dict):
                 solo_kills_count += len(l_entry['soloKills'])
 
+    ally_synergies = insights_doc.get('allySynergies')
+    if ally_synergies is not None:
+        if not isinstance(ally_synergies, dict):
+            raise ValueError('insights allySynergies must be a JSON object')
+        for skey, srow in ally_synergies.items():
+            if not isinstance(srow, dict):
+                raise ValueError(f'insights allySynergies[{skey!r}] invalid object')
+            wr = srow.get('winRate')
+            sd = srow.get('shrunkDelta')
+            if not isinstance(wr, (int, float)) or isinstance(wr, bool) or not (0.0 <= float(wr) <= 1.0):
+                raise ValueError(f'insights allySynergies[{skey!r}] invalid winRate')
+            if not isinstance(sd, (int, float)) or isinstance(sd, bool):
+                raise ValueError(f'insights allySynergies[{skey!r}] invalid shrunkDelta')
+
     return {
         'counterChampions': len(c_champs),
         'counterConsensus': consensus_count,
@@ -712,6 +738,7 @@ def validate_ranked_bundle(
         'soloKills': solo_kills_count,
         'itemPrices': len(item_prices),
         'botSynergies': len(insights_doc.get('botSynergies') or {}),
+        'allySynergies': len(ally_synergies or {}),
     }
 
 
@@ -1381,11 +1408,12 @@ def _sync_ranked_data_locked(
                     f'检测到新版本 {target_patch or "最新"}，空闲自动更新中 ({completed_units}/{total_units})'
                 )
 
-        # 4. Single-pass OP.GG fetch per active (cid, lane): detail (runes+curve) + counters + bot synergies.
+        # 4. Single-pass OP.GG fetch per active (cid, lane): detail (runes+curve) + counters + 5-lane synergies.
         op_counters_by_cl: dict[tuple[int, str], list[dict[str, Any]]] = {}
         op_runes_by_cl: dict[tuple[int, str], list[dict[str, Any]]] = {}
         op_curves_by_cl: dict[tuple[int, str], dict[str, float]] = {}
-        raw_synergy_rows: list[dict[str, Any]] = []
+        raw_bot_synergy_rows: list[dict[str, Any]] = []
+        raw_ally_synergy_rows: list[dict[str, Any]] = []
         opgg_used = False
 
         if opgg_reachable and opgg_overview:
@@ -1404,7 +1432,9 @@ def _sync_ranked_data_locked(
             op_consec_fail = 0
             opgg_aborted = False
 
-            def _fetch_one_opgg_lane(cid: int, lane: str) -> tuple[int, str, list[dict[str, Any]], list[dict[str, Any]], dict[str, float] | None, list[dict[str, Any]], bool]:
+            def _fetch_one_opgg_lane(
+                cid: int, lane: str
+            ) -> tuple[int, str, list[dict[str, Any]], list[dict[str, Any]], dict[str, float] | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
                 fetcher.check_paused()
                 op_pos = rcd.LANE_TO_OPGG[lane]
                 any_ok = False
@@ -1434,19 +1464,23 @@ def _sync_ranked_data_locked(
                         cnt_rows = rcd.parse_opgg_counters_response(cid, json.loads(cnt_text))
                         any_ok = True
 
-                syn_rows: list[dict[str, Any]] = []
-                if lane in ('bottom', 'utility'):
-                    fetcher.check_paused()
-                    syn_url = OPGG_SYNERGIES_URL.format(
-                        region=urllib.parse.quote(region), id=cid, position=op_pos,
-                    ) + query
-                    syn_text = fetcher.get_text(syn_url, cache_key=f'opgg_{region}_{tier}_{cid}_{op_pos}_synergies.json')
-                    if syn_text:
-                        with contextlib.suppress(ValueError, KeyError, TypeError):
-                            syn_rows = ri.parse_opgg_bot_synergies(cid, lane, json.loads(syn_text), min_games=min_synergy_games)
-                            any_ok = True
+                # Synergies across ALL 5 lanes (single fetch feeds both allySynergies & botSynergies)
+                ally_syn_rows: list[dict[str, Any]] = []
+                bot_syn_rows: list[dict[str, Any]] = []
+                fetcher.check_paused()
+                syn_url = OPGG_SYNERGIES_URL.format(
+                    region=urllib.parse.quote(region), id=cid, position=op_pos,
+                ) + query
+                syn_text = fetcher.get_text(syn_url, cache_key=f'opgg_{region}_{tier}_{cid}_{op_pos}_synergies.json')
+                if syn_text:
+                    with contextlib.suppress(ValueError, KeyError, TypeError):
+                        syn_doc = json.loads(syn_text)
+                        ally_syn_rows = ri.parse_opgg_ally_synergies(cid, lane, syn_doc, min_games=min_synergy_games)
+                        if lane in ('bottom', 'utility'):
+                            bot_syn_rows = ri.parse_opgg_bot_synergies(cid, lane, syn_doc, min_games=min_synergy_games)
+                        any_ok = True
 
-                return cid, lane, cnt_rows, runes_rows, curve, syn_rows, any_ok
+                return cid, lane, cnt_rows, runes_rows, curve, ally_syn_rows, bot_syn_rows, any_ok
 
             for offset in range(0, len(op_tasks), batch_size):
                 fetcher.check_paused()
@@ -1459,7 +1493,7 @@ def _sync_ranked_data_locked(
                     with ThreadPoolExecutor(max_workers=max_workers) as pool:
                         futs = [pool.submit(_fetch_one_opgg_lane, cid, ln) for cid, ln in batch]
                         batch_res = [fut.result() for fut in as_completed(futs)]
-                for cid, lane, cnt_rows, runes_rows, curve, syn_rows, any_ok in batch_res:
+                for cid, lane, cnt_rows, runes_rows, curve, ally_syn_rows, bot_syn_rows, any_ok in batch_res:
                     if any_ok:
                         op_success += 1
                         op_consec_fail = 0
@@ -1471,8 +1505,10 @@ def _sync_ranked_data_locked(
                         op_runes_by_cl[(cid, lane)] = runes_rows
                     if curve:
                         op_curves_by_cl[(cid, lane)] = curve
-                    if syn_rows:
-                        raw_synergy_rows.extend(syn_rows)
+                    if ally_syn_rows:
+                        raw_ally_synergy_rows.extend(ally_syn_rows)
+                    if bot_syn_rows:
+                        raw_bot_synergy_rows.extend(bot_syn_rows)
                 if op_success == 0 and op_consec_fail >= 12:
                     opgg_aborted = True
 
@@ -1590,13 +1626,22 @@ def _sync_ranked_data_locked(
             runes_doc['source'] = degraded_source
             runes_doc['degradedSource'] = degraded_source
 
-        # Assemble Insights snapshot (including botSynergies)
+        # Assemble Insights snapshot (including botSynergies + full 5-lane allySynergies)
         if opgg_used:
             adc_base_wrs: dict[int, float] = {}
             sup_base_wrs: dict[int, float] = {}
+            lane_base_wrs: dict[tuple[int, str], float] = {}
+            champ_base_wrs: dict[int, float] = {}
             for cid, ov_entry in opgg_overview.items():
                 ov_lanes = (ov_entry or {}).get('lanes') or {}
                 base_wr = ov_entry.get('baseWinRate')
+                if isinstance(base_wr, (int, float)):
+                    champ_base_wrs[cid] = float(base_wr)
+                for ln, info in ov_lanes.items():
+                    if ln in rcd.CANONICAL_LANES and isinstance(info, dict):
+                        l_wr = info.get('winRate')
+                        if isinstance(l_wr, (int, float)):
+                            lane_base_wrs[(cid, ln)] = float(l_wr)
                 b_wr = (ov_lanes.get('bottom') or {}).get('winRate')
                 u_wr = (ov_lanes.get('utility') or {}).get('winRate')
                 if isinstance(b_wr, (int, float)):
@@ -1608,12 +1653,19 @@ def _sync_ranked_data_locked(
                 elif isinstance(base_wr, (int, float)):
                     sup_base_wrs[cid] = float(base_wr)
             bot_synergies = ri.merge_bot_synergies(
-                raw_synergy_rows, adc_base_wrs, sup_base_wrs,
+                raw_bot_synergy_rows, adc_base_wrs, sup_base_wrs,
                 min_games=min_synergy_games, source='opgg',
+            )
+            ally_synergies = ri.merge_ally_synergies(
+                raw_ally_synergy_rows, lane_base_wrs,
+                champ_base_wrs=champ_base_wrs,
+                min_games=min_synergy_games,
             )
         else:
             prev_syn = existing_insights.get('botSynergies')
             bot_synergies = dict(prev_syn) if isinstance(prev_syn, dict) else {}
+            prev_ally = existing_insights.get('allySynergies')
+            ally_synergies = dict(prev_ally) if isinstance(prev_ally, dict) else {}
 
         champions_insights: dict[int, dict[str, Any]] = {}
         for cid in target_ids:
@@ -1649,6 +1701,7 @@ def _sync_ranked_data_locked(
             champions_insights,
             item_prices=item_prices,
             bot_synergies=bot_synergies,
+            ally_synergies=ally_synergies,
             patch=target_patch,
             generated_at=gen_iso,
         )

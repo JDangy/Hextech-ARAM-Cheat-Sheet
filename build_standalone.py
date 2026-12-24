@@ -31,6 +31,7 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_bp_overlay.py',
     'mvp/vision/ranked_runes.py',
     'mvp/vision/ranked_rune_overlay.py',
+    'mvp/vision/ranked_pick_overlay.py',
     'mvp/vision/ranked_insights.py',
     'mvp/vision/ranked_comp_overlay.py',
     'mvp/vision/ranked_matchup_overlay.py',

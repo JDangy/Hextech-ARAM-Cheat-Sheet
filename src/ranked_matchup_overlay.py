@@ -52,8 +52,213 @@ HEX_MID_TICK = (186, 156, 94, 175)
 HEX_IVORY = hx.TEXT_IVORY
 HEX_GOLD = (223, 192, 122, 255)
 HEX_MUTED = hx.TEXT_MUTED
+HEX_DIM_NUM = (118, 116, 108, 185)       # Clearly dimmed trailing figure in power-spike comparison
+HEX_MY_SOFT = (108, 178, 172, 230)
+HEX_ENEMY_SOFT = (182, 112, 110, 225)
 HEX_POS = hx.SEM_POS
 HEX_NEG = hx.SEM_NEG
+
+
+def format_matchup_delta_label(delta: float | None) -> tuple[str, str]:
+    """Format dual-source matchup delta strictly from MY perspective in plain Chinese.
+
+    Returns `(text, tone)` where tone is `'pos'`, `'neg'`, `'neutral'`, or `'muted'`:
+      - `delta >= +0.5%`  -> `打他 +X.X%` (`pos`)
+      - `delta <= -0.5%`  -> `难打 -X.X%` (`neg`)
+      - `(-0.5%, +0.5%)`  -> `五五开`     (`neutral`)
+      - `None`            -> `暂无克制`   (`muted`)
+    """
+    if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+        return '暂无克制', 'muted'
+    d_pct = float(delta) * 100.0
+    if d_pct >= 0.5:
+        return f'打他 +{d_pct:.1f}%', 'pos'
+    if d_pct <= -0.5:
+        return f'难打 {d_pct:.1f}%', 'neg'
+    return '五五开', 'neutral'
+
+
+def solo_kill_status_tag(my_rate: float | None) -> tuple[str, str]:
+    """Return concise status word (`压制`/`均势`/`被压`) and tone from MY solo-kill share."""
+    if not isinstance(my_rate, (int, float)) or isinstance(my_rate, bool):
+        return '', 'muted'
+    r = float(my_rate)
+    if r >= 0.515:
+        return '压制', 'pos'
+    if r <= 0.485:
+        return '被压', 'neg'
+    return '均势', 'neutral'
+
+
+def _resolve_my_enemy_solo_rates(payload: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Resolve explicit `(my_rate, enemy_rate)` clamped to [0, 1], ALWAYS left=me / right=enemy."""
+    raw_my = payload.get('mySoloKillRate')
+    if not isinstance(raw_my, (int, float)) or isinstance(raw_my, bool):
+        raw_my = payload.get('soloKillRate')
+    if not isinstance(raw_my, (int, float)) or isinstance(raw_my, bool):
+        return None, None
+    my_r = max(0.0, min(1.0, float(raw_my)))
+    raw_en = payload.get('enemySoloKillRate')
+    if isinstance(raw_en, (int, float)) and not isinstance(raw_en, bool):
+        en_r = max(0.0, min(1.0, float(raw_en)))
+    else:
+        en_r = max(0.0, min(1.0, 1.0 - my_r))
+    return my_r, en_r
+
+
+def _draw_tug_of_war_bar(
+    img: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    my_rate: float,
+    *,
+    scale: float = 1.0,
+) -> None:
+    """Draw a symmetric left-me (Hextech teal) vs right-enemy (soft crimson) tug-of-war bar with 50% gold tick."""
+    w = max(16, int(x1 - x0))
+    h = max(4, int(y1 - y0))
+    r = max(0.06, min(0.94, float(my_rate)))
+    split_w = max(2, min(w - 2, round(w * r)))
+    en_w = w - split_w
+
+    my_leads = my_rate >= 0.515
+    en_leads = my_rate <= 0.485
+
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    # Left segment (Me — Hextech teal, brighter toward the clash center)
+    l_col0 = HEX_MY_BAR_LEFT if not en_leads else HEX_MY_BAR_DIM_L
+    l_col1 = HEX_MY_BAR_RIGHT if not en_leads else HEX_MY_BAR_DIM_R
+    t_l = np.linspace(0.0, 1.0, split_w, dtype=np.float32)
+    for ch in range(3):
+        vals = l_col0[ch] + (l_col1[ch] - l_col0[ch]) * (t_l ** 0.85)
+        arr[:, :split_w, ch] = np.rint(np.clip(vals, 0, 255)).astype(np.uint8)
+    arr[:, :split_w, 3] = 248
+
+    # Right segment (Enemy — muted crimson, brighter near the clash center, deeper to the right)
+    r_col0 = HEX_ENEMY_BAR_RIGHT if not my_leads else HEX_ENEMY_BAR_DIM_R
+    r_col1 = HEX_ENEMY_BAR_LEFT if not my_leads else HEX_ENEMY_BAR_DIM_L
+    t_r = np.linspace(0.0, 1.0, en_w, dtype=np.float32)
+    for ch in range(3):
+        vals = r_col0[ch] + (r_col1[ch] - r_col0[ch]) * (t_r ** 0.85)
+        arr[:, split_w:, ch] = np.rint(np.clip(vals, 0, 255)).astype(np.uint8)
+    arr[:, split_w:, 3] = 248
+
+    # Subtle top specular catchlight along the bar
+    if h >= 4:
+        arr[0, :, :3] = np.rint(np.clip(arr[0, :, :3].astype(np.float32) * 1.18, 0, 255)).astype(np.uint8)
+
+    # Recessed outer channel
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((x0 - 1, y0 - 1, x1 + 1, y1 + 1), fill=HEX_TRACK_BG, outline=(52, 62, 74, 185))
+    img.alpha_composite(Image.fromarray(arr, mode='RGBA'), (int(x0), int(y0)))
+
+    draw = ImageDraw.Draw(img)
+    # Crisp clash boundary seam at split_x
+    sx = x0 + split_w
+    draw.line((sx, y0, sx, y1 - 1), fill=(246, 238, 218, 240), width=max(1, round(1.2 * scale)))
+    # Exact 50% antique-gold vertical reference tick protruding cleanly above & below
+    mid_x = x0 + w // 2
+    over = max(2, round(2.4 * scale))
+    draw.line((mid_x, y0 - over, mid_x, y1 - 1 + over), fill=(*hx.GOLD_BRIGHT, 235), width=1)
+
+
+def _draw_solo_kill_and_delta_block(
+    img: Image.Image,
+    payload: dict[str, Any],
+    *,
+    top_y: int,
+    w: int,
+    pad: int,
+    scale: float,
+    compact: bool = False,
+) -> int:
+    """Render unified left-me / right-enemy tug-of-war solo-kill row + plain-language matchup verdict.
+
+    Returns the bottom Y coordinate of the rendered block.
+    """
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    draw = ImageDraw.Draw(img)
+    my_rate, en_rate = _resolve_my_enemy_solo_rates(payload)
+    solo_games = int(payload.get('soloKillGames') or 0)
+    delta = payload.get('matchupDelta')
+
+    lbl_sz = max(8, px(9.6 if compact else 10.4))
+    tag_sz = max(9, px(10.0 if compact else 10.8))
+    delta_sz = max(10, px(12.2 if compact else 13.8))
+    pct_sz = max(9, px(11.4 if compact else 12.6))
+
+    # Row 1: Left = `对线单杀 · N场  [压制/均势/被压]`  |  Right = `打他 +0.9%` / `难打 -2.1%` / `五五开`
+    header_cy = top_y + px(6 if compact else 8)
+    sk_title = f'对线单杀 · {solo_games}场' if solo_games > 0 else '对线单杀'
+    title_adv = hx.draw_mixed_text(draw, pad, header_cy, sk_title, lbl_sz, HEX_MUTED, bold=False)
+
+    sk_tag, sk_tone = solo_kill_status_tag(my_rate)
+    if sk_tag:
+        sk_col = HEX_POS if sk_tone == 'pos' else (HEX_NEG if sk_tone == 'neg' else HEX_IVORY)
+        hx.draw_mixed_text(
+            draw, pad + title_adv + px(6), header_cy, sk_tag, tag_sz, sk_col,
+            bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+
+    d_text, d_tone = format_matchup_delta_label(delta)
+    if d_tone == 'pos':
+        d_col = HEX_POS
+    elif d_tone == 'neg':
+        d_col = HEX_NEG
+    elif d_tone == 'neutral':
+        d_col = HEX_IVORY
+    else:
+        d_col = HEX_MUTED
+    hx.draw_mixed_text(
+        draw, w - pad, header_cy, d_text, delta_sz, d_col,
+        bold=(d_tone != 'muted'), numeric_ascii=True, align='right',
+        stroke_width=1 if d_tone != 'muted' else 0, stroke_fill=hx.TEXT_SHADOW,
+    )
+
+    # Row 2: Symmetric Tug-of-War Bar (`我 44%` [====|====] `56% 敌`)
+    bar_cy = header_cy + px(18 if compact else 22)
+    bar_h = max(6, px(7.5 if compact else 9.0))
+    bar_y0 = round(bar_cy - bar_h / 2.0)
+    bar_y1 = bar_y0 + bar_h
+
+    if my_rate is not None and en_rate is not None:
+        my_pct = int(round(my_rate * 100.0))
+        en_pct = max(0, min(100, 100 - my_pct))
+        my_txt = f'我 {my_pct}%'
+        en_txt = f'{en_pct}% 敌'
+        my_leads = my_rate >= 0.515
+        en_leads = my_rate <= 0.485
+
+        my_col = HEX_MY_COLOR if my_leads else (HEX_IVORY if not en_leads else HEX_MY_SOFT)
+        en_col = HEX_ENEMY_COLOR if en_leads else (HEX_IVORY if not my_leads else HEX_ENEMY_SOFT)
+
+        side_w = max(px(46 if compact else 52), round(hx.measure_mixed('我 100%', pct_sz, bold=True, numeric_ascii=True)))
+        hx.draw_mixed_text(
+            draw, pad, bar_cy, my_txt, pct_sz, my_col,
+            bold=my_leads or not en_leads, numeric_ascii=True,
+            stroke_width=1 if my_leads else 0, stroke_fill=hx.TEXT_SHADOW,
+        )
+        hx.draw_mixed_text(
+            draw, w - pad, bar_cy, en_txt, pct_sz, en_col,
+            bold=en_leads or not my_leads, numeric_ascii=True, align='right',
+            stroke_width=1 if en_leads else 0, stroke_fill=hx.TEXT_SHADOW,
+        )
+
+        bar_x0 = pad + side_w + px(4)
+        bar_x1 = w - pad - side_w - px(4)
+        _draw_tug_of_war_bar(img, bar_x0, bar_y0, bar_x1, bar_y1, my_rate, scale=scale)
+    else:
+        draw.rectangle((pad, bar_y0, w - pad, bar_y1), fill=HEX_TRACK_BG, outline=(46, 56, 68, 175))
+        hx.draw_mixed_text(
+            draw, w / 2.0, bar_cy, '暂无对线单杀样本', lbl_sz, HEX_MUTED,
+            bold=False, align='center',
+        )
+
+    return bar_y1 + px(5 if compact else 7)
 
 
 def _circle_portrait(champion_id: int | None, size: int) -> Image.Image | None:
@@ -308,73 +513,19 @@ def _draw_duo_lane_section(
     draw = ImageDraw.Draw(img)
     hx.draw_mixed_text(draw, cx, py0 + pill_h / 2.0, lane_badge, lane_sz, HEX_GOLD, bold=True, align='center')
 
-    # 2. Compact De-nested Dual Metrics (Solo-Kill Power | Dual-Source Matchup Delta)
-    metrics_y = head_y + avatar_sz + px(8)
-    metrics_h = px(32)
-    hx.draw_tapered_divider(
-        img, cx, metrics_y + px(2), cx, metrics_y + metrics_h - px(2),
-        color=hx.GOLD_ANTIQUE, max_alpha=125, diamond=False,
+    # 2. Symmetric Left-Me / Right-Enemy Tug-of-War Solo-Kill Bar + Plain-Language Matchup Delta
+    metrics_y = head_y + avatar_sz + px(7)
+    metrics_bot = _draw_solo_kill_and_delta_block(
+        img, m, top_y=metrics_y, w=w, pad=pad, scale=scale, compact=True,
     )
+
+    # 3. Compact 3-Segment Playtime Winrate Curve (<25m / 25-35m / 35m+) — Highlight Winner, Dim Trailer
     draw = ImageDraw.Draw(img)
-
-    solo_rate = m.get('soloKillRate')
-    solo_games = int(m.get('soloKillGames') or 0)
-    delta = m.get('matchupDelta')
-
-    l_cx = pad + (cx - pad) / 2.0
-    sk_title = f'对线单杀 · {solo_games}场' if solo_games > 0 else '对线单杀'
-    hx.draw_mixed_text(draw, l_cx, metrics_y + px(5), sk_title, label_sz, HEX_MUTED, align='center')
-    if isinstance(solo_rate, (int, float)):
-        sr = float(solo_rate)
-        if sr >= 0.515:
-            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '占优', HEX_POS
-        elif sr <= 0.485:
-            sk_num, sk_tag, sk_col = f'{(1.0 - sr) * 100:.1f}%', '敌压', HEX_NEG
-        else:
-            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '均势', HEX_IVORY
-        num_w = hx.measure_mixed(sk_num, metric_num_sz, bold=True, numeric_ascii=True)
-        tag_w = hx.measure_mixed(sk_tag, metric_tag_sz, bold=True)
-        gap_nt = px(4)
-        sx = l_cx - (num_w + gap_nt + tag_w) / 2.0
-        hx.draw_mixed_text(
-            draw, sx, metrics_y + px(22), sk_num, metric_num_sz, sk_col,
-            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-        )
-        hx.draw_mixed_text(draw, sx + num_w + gap_nt, metrics_y + px(24), sk_tag, metric_tag_sz, sk_col, bold=True)
-    else:
-        hx.draw_mixed_text(draw, l_cx, metrics_y + px(22), '暂无样本', max(9, px(11.2)), HEX_MUTED,
-                           bold=True, align='center')
-
-    r_cx = cx + (w - pad - cx) / 2.0
-    hx.draw_mixed_text(draw, r_cx, metrics_y + px(5), '双源克制差', label_sz, HEX_MUTED, align='center')
-    if isinstance(delta, (int, float)):
-        d_pct = float(delta) * 100.0
-        d_num = f'{d_pct:+.1f}%' if abs(d_pct) >= 0.05 else '+0.0%'
-        if d_pct >= 0.8:
-            d_tag, d_col = '优势', HEX_POS
-        elif d_pct <= -0.8:
-            d_tag, d_col = '略劣', HEX_NEG
-        else:
-            d_tag, d_col = '均势', HEX_IVORY
-        num_w = hx.measure_mixed(d_num, metric_num_sz, bold=True, numeric_ascii=True)
-        tag_w = hx.measure_mixed(d_tag, metric_tag_sz, bold=True)
-        gap_nt = px(4)
-        sx = r_cx - (num_w + gap_nt + tag_w) / 2.0
-        hx.draw_mixed_text(
-            draw, sx, metrics_y + px(22), d_num, metric_num_sz, d_col,
-            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-        )
-        hx.draw_mixed_text(draw, sx + num_w + gap_nt, metrics_y + px(24), d_tag, metric_tag_sz, d_col, bold=True)
-    else:
-        hx.draw_mixed_text(draw, r_cx, metrics_y + px(22), '暂无数据', max(9, px(11.2)), HEX_MUTED,
-                           bold=True, align='center')
-
-    # 3. Compact 3-Segment Playtime Winrate Curve (<25m / 25-35m / 35m+)
     my_curve = m.get('myCurve') or {}
     en_curve = m.get('enemyCurve') or {}
     rows_spec = (('early', '<25m'), ('mid', '25-35m'), ('late', '35m+'))
-    row_start_y = metrics_y + metrics_h + px(7)
-    row_step = px(20.5)
+    row_start_y = metrics_bot + px(8)
+    row_step = px(20.0)
     lbl_w = px(48)
     val_w = px(94)
     bar_x0 = pad + lbl_w
@@ -390,8 +541,8 @@ def _draw_duo_lane_section(
 
         my_wr = my_curve.get(bkey)
         en_wr = en_curve.get(bkey)
-        my_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and my_wr >= en_wr + 0.005
-        en_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and en_wr >= my_wr + 0.005
+        my_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and my_wr > en_wr + 0.002
+        en_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and en_wr > my_wr + 0.002
 
         by1 = ry + px(1)
         hx.draw_luminous_bar(
@@ -416,18 +567,22 @@ def _draw_duo_lane_section(
 
         my_s = f'{my_wr * 100:.1f}%' if isinstance(my_wr, (int, float)) else '—'
         en_s = f'{en_wr * 100:.1f}%' if isinstance(en_wr, (int, float)) else '—'
+        my_num_col = HEX_POS if my_leads else (HEX_DIM_NUM if en_leads else HEX_IVORY)
+        en_num_col = HEX_NEG if en_leads else (HEX_DIM_NUM if my_leads else HEX_IVORY)
         vx = w - pad - val_w
         m_adv = hx.draw_mixed_text(
-            draw, vx, row_cy, my_s, curve_num_sz, HEX_POS if my_leads else HEX_IVORY,
-            bold=True, numeric_ascii=True,
+            draw, vx, row_cy, my_s, curve_num_sz, my_num_col,
+            bold=my_leads or not en_leads, numeric_ascii=True,
+            stroke_width=1 if my_leads else 0, stroke_fill=hx.TEXT_SHADOW,
         )
         s_adv = hx.draw_mixed_text(
-            draw, vx + m_adv + px(3), row_cy, '/', curve_num_sz, HEX_MUTED,
+            draw, vx + m_adv + px(3), row_cy, '/', curve_num_sz, HEX_DIM_NUM,
             bold=False, numeric_ascii=True,
         )
         hx.draw_mixed_text(
-            draw, vx + m_adv + px(6) + s_adv, row_cy, en_s, curve_num_sz,
-            HEX_NEG if en_leads else HEX_MUTED, bold=True, numeric_ascii=True,
+            draw, vx + m_adv + px(6) + s_adv, row_cy, en_s, curve_num_sz, en_num_col,
+            bold=en_leads or not my_leads, numeric_ascii=True,
+            stroke_width=1 if en_leads else 0, stroke_fill=hx.TEXT_SHADOW,
         )
 
 
@@ -485,9 +640,12 @@ def _draw_bot_synergy_row(
     games = int(synergy.get('games') or 0)
     adc_wr = synergy.get('adcBaseWr')
     sup_wr = synergy.get('supBaseWr')
-    delta_pt = float(synergy.get('synergyDelta') or 0.0) * 100.0
+    eff_delta = synergy.get('shrunkDelta')
+    if not isinstance(eff_delta, (int, float)) or isinstance(eff_delta, bool):
+        eff_delta = synergy.get('synergyDelta') or 0.0
+    delta_pt = float(eff_delta) * 100.0
     tone = str(synergy.get('tone') or 'neutral')
-    tag = str(synergy.get('label') or '配合均衡')
+    tag = str(synergy.get('label') or '常规')
 
     if tone == 'pos':
         d_col = HEX_POS
@@ -628,11 +786,11 @@ def _render_bot_duo_card(
         color=hx.GOLD_ANTIQUE, max_alpha=180, diamond=True, diamond_radius=max(1.8, 2.2 * scale),
     )
 
-    # 4. Section C — Bot Duo Synergy Comparison
+    # 4. Section C — Bot Duo Synergy Comparison (Bayesian Smoothed)
     syn_head_y = sep2_y + px(11)
     draw = ImageDraw.Draw(img)
     hx.draw_mixed_text(draw, pad, syn_head_y, '下路组合配合度', label_sz, HEX_GOLD, bold=True)
-    hx.draw_mixed_text(draw, w - pad, syn_head_y, '对比单英雄胜率基准', hint_sz, HEX_MUTED, align='right')
+    hx.draw_mixed_text(draw, w - pad, syn_head_y, '贝叶斯平滑 · 对比单英雄基准', hint_sz, HEX_MUTED, align='right')
 
     syn_row_h = px(34)
     row1_y = syn_head_y + px(10)
@@ -851,79 +1009,14 @@ def render_matchup_card(
         color=hx.GOLD_ANTIQUE, max_alpha=185, diamond=True, diamond_radius=max(2.0, 2.3 * scale),
     )
 
-    # 2. De-nested Dual Hero Metrics (ZERO inner boxes — pure whitespace + vertical hairline)
-    metrics_top = sep1_y + px(10)
-    metrics_h = px(50)
-    hx.draw_tapered_divider(
-        img, cx, metrics_top + px(3), cx, metrics_top + metrics_h - px(3),
-        color=hx.GOLD_ANTIQUE, max_alpha=140, diamond=False,
+    # 2. Symmetric Left-Me / Right-Enemy Tug-of-War Solo-Kill Bar + Plain-Language Matchup Delta
+    metrics_top = sep1_y + px(9)
+    metrics_bot = _draw_solo_kill_and_delta_block(
+        img, card_data, top_y=metrics_top, w=w, pad=pad, scale=scale, compact=False,
     )
-    draw = ImageDraw.Draw(img)
-
-    solo_rate = card_data.get('soloKillRate')
-    solo_games = int(card_data.get('soloKillGames') or 0)
-    delta = card_data.get('matchupDelta')
-
-    # Left column: Solo-Kill Power (oversized Beaufort hero figure + crisp status cue)
-    l_cx = pad + (cx - pad) / 2.0
-    sk_title = f'对线单杀力 · {solo_games}场' if solo_games > 0 else '对线单杀力'
-    hx.draw_mixed_text(draw, l_cx, metrics_top + px(7), sk_title, label_sz, HEX_MUTED, bold=False, align='center')
-
-    if isinstance(solo_rate, (int, float)):
-        sr = float(solo_rate)
-        if sr >= 0.515:
-            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '占优', HEX_POS
-        elif sr <= 0.485:
-            sk_num, sk_tag, sk_col = f'{(1.0 - sr) * 100:.1f}%', '敌压', HEX_NEG
-        else:
-            sk_num, sk_tag, sk_col = f'{sr * 100:.1f}%', '均势', HEX_IVORY
-        num_w = hx.measure_mixed(sk_num, hero_num_sz, bold=True, numeric_ascii=True)
-        tag_w = hx.measure_mixed(sk_tag, sub_tag_sz, bold=True)
-        gap_nt = px(5)
-        start_x = l_cx - (num_w + gap_nt + tag_w) / 2.0
-        hx.draw_mixed_text(
-            draw, start_x, metrics_top + px(32), sk_num, hero_num_sz, sk_col,
-            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-        )
-        hx.draw_mixed_text(
-            draw, start_x + num_w + gap_nt, metrics_top + px(35), sk_tag, sub_tag_sz, sk_col,
-            bold=True,
-        )
-    else:
-        hx.draw_mixed_text(draw, l_cx, metrics_top + px(32), '暂无样本', max(10, px(13)), HEX_MUTED,
-                           bold=True, align='center')
-
-    # Right column: Overall Matchup Delta (oversized Beaufort hero figure)
-    r_cx = cx + (w - pad - cx) / 2.0
-    hx.draw_mixed_text(draw, r_cx, metrics_top + px(7), '整局克制差 · 双源', label_sz, HEX_MUTED, bold=False, align='center')
-
-    if isinstance(delta, (int, float)):
-        d_pct = float(delta) * 100.0
-        d_num = f'{d_pct:+.1f}%' if abs(d_pct) >= 0.05 else '+0.0%'
-        if d_pct >= 0.8:
-            d_tag, d_col = '优势', HEX_POS
-        elif d_pct <= -0.8:
-            d_tag, d_col = '略劣', HEX_NEG
-        else:
-            d_tag, d_col = '均势', HEX_IVORY
-        num_w = hx.measure_mixed(d_num, hero_num_sz, bold=True, numeric_ascii=True)
-        tag_w = hx.measure_mixed(d_tag, sub_tag_sz, bold=True)
-        gap_nt = px(5)
-        start_x = r_cx - (num_w + gap_nt + tag_w) / 2.0
-        hx.draw_mixed_text(
-            draw, start_x, metrics_top + px(32), d_num, hero_num_sz, d_col,
-            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-        )
-        hx.draw_mixed_text(
-            draw, start_x + num_w + gap_nt, metrics_top + px(35), d_tag, sub_tag_sz, d_col,
-            bold=True,
-        )
-    else:
-        hx.draw_mixed_text(draw, r_cx, metrics_top + px(32), '暂无数据', max(10, px(13)), HEX_MUTED,
-                           bold=True, align='center')
 
     # 3. Subtle Feathered Tactical Conclusion Ribbon (NO heavy nested border box!)
-    conc_y = metrics_top + metrics_h + px(6)
+    conc_y = metrics_bot + px(4)
     conc_h = px(24)
     tone = str(card_data.get('tone') or 'neutral')
     if tone == 'pos':
@@ -950,7 +1043,7 @@ def render_matchup_card(
         for sign in (-1.0, 1.0):
             hx.draw_hex_diamond(draw, cx + sign * pip_off, conc_cy, max(1.6, 1.9 * scale), (*line_rgb, 215))
 
-    # 4. 3-Segment Playtime Winrate Curve with Sleek Hextech Dual-Tone Luminous Tracks
+    # 4. 3-Segment Playtime Winrate Curve — Highlight Leading Side, Dim Trailing Side
     curve_top = conc_y + conc_h + px(13)
     hx.draw_mixed_text(draw, pad, curve_top, '发力期胜率曲线', label_sz, HEX_GOLD, bold=True)
 
@@ -985,8 +1078,8 @@ def render_matchup_card(
 
         my_wr = my_curve.get(bkey)
         en_wr = en_curve.get(bkey)
-        my_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and my_wr >= en_wr + 0.005
-        en_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and en_wr >= my_wr + 0.005
+        my_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and my_wr > en_wr + 0.002
+        en_leads = isinstance(my_wr, (int, float)) and isinstance(en_wr, (int, float)) and en_wr > my_wr + 0.002
 
         by1 = ry + px(1)
         hx.draw_luminous_bar(
@@ -1012,21 +1105,25 @@ def render_matchup_card(
         # Crisp 50% antique-gold vertical reference tick
         draw.line((mid_tick_x, by1 - 2, mid_tick_x, by2 + bar_h + 2), fill=HEX_MID_TICK, width=1)
 
-        # Right dual percentage readout in Beaufort bold
+        # Right dual percentage readout: bold highlight for leader, visibly dimmed for trailer
         my_s = f'{my_wr * 100:.1f}%' if isinstance(my_wr, (int, float)) else '—'
         en_s = f'{en_wr * 100:.1f}%' if isinstance(en_wr, (int, float)) else '—'
+        my_num_col = HEX_POS if my_leads else (HEX_DIM_NUM if en_leads else HEX_IVORY)
+        en_num_col = HEX_NEG if en_leads else (HEX_DIM_NUM if my_leads else HEX_IVORY)
         vx = w - pad - val_w
         m_adv = hx.draw_mixed_text(
-            draw, vx, row_cy, my_s, num_sz, HEX_POS if my_leads else HEX_IVORY,
-            bold=True, numeric_ascii=True,
+            draw, vx, row_cy, my_s, num_sz, my_num_col,
+            bold=my_leads or not en_leads, numeric_ascii=True,
+            stroke_width=1 if my_leads else 0, stroke_fill=hx.TEXT_SHADOW,
         )
         s_adv = hx.draw_mixed_text(
-            draw, vx + m_adv + px(3), row_cy, '/', num_sz, HEX_MUTED,
+            draw, vx + m_adv + px(3), row_cy, '/', num_sz, HEX_DIM_NUM,
             bold=False, numeric_ascii=True,
         )
         hx.draw_mixed_text(
-            draw, vx + m_adv + px(6) + s_adv, row_cy, en_s, num_sz,
-            HEX_NEG if en_leads else HEX_MUTED, bold=True, numeric_ascii=True,
+            draw, vx + m_adv + px(6) + s_adv, row_cy, en_s, num_sz, en_num_col,
+            bold=en_leads or not my_leads, numeric_ascii=True,
+            stroke_width=1 if en_leads else 0, stroke_fill=hx.TEXT_SHADOW,
         )
 
     # Subtle bottom-right hint
@@ -1045,5 +1142,7 @@ __all__ = [
     'CARD_HEIGHT',
     'CARD_WIDTH',
     'compute_matchup_card_anchor',
+    'format_matchup_delta_label',
     'render_matchup_card',
+    'solo_kill_status_tag',
 ]

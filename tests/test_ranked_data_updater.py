@@ -174,20 +174,33 @@ def _build_mock_universe(
             routes[cnt_url] = json.dumps({
                 'data': [{'champion_id': opp, 'play': 400, 'win': 190}],
             }).encode('utf-8')
+            syn_url = rdu.OPGG_SYNERGIES_URL.format(region='kr', id=cid, position=op_pos) + '?tier=emerald_plus'
             if op_pos in ('adc', 'support'):
-                syn_url = rdu.OPGG_SYNERGIES_URL.format(region='kr', id=cid, position=op_pos) + '?tier=emerald_plus'
                 partner = 201 if op_pos == 'adc' else 222
                 partner_pos = 'SUPPORT' if op_pos == 'adc' else 'ADC'
-                routes[syn_url] = json.dumps({
-                    'data': [{
+            else:
+                partner = 222
+                partner_pos = 'ADC'
+            routes[syn_url] = json.dumps({
+                'data': [
+                    {
                         'champion_id': cid,
                         'position': op_pos.upper(),
                         'synergy_champion_id': partner,
                         'synergy_position': partner_pos,
                         'play': 120,
                         'win': 70,
-                    }],
-                }).encode('utf-8')
+                    },
+                    {
+                        'champion_id': cid,
+                        'position': op_pos.upper(),
+                        'synergy_champion_id': 99,
+                        'synergy_position': 'ALL',
+                        'play': 500,
+                        'win': 260,
+                    },
+                ],
+            }).encode('utf-8')
 
     # CommunityDragon static items, perks, perkstyles, champion tags, icons
     routes[rdu.CDRAGON_ITEMS_URL] = json.dumps([
@@ -419,9 +432,14 @@ class RankedDataUpdaterTests(unittest.TestCase):
             self.assertEqual(mf['counts']['addedHeroIcons'], 1)
             self.assertEqual(list((probe / 'ranked-sync-cache').iterdir()), [])
 
-            # Insights snapshot contains botSynergies + itemPrices + curves + soloKills
+            # Insights snapshot contains botSynergies (with shrunkDelta) + full 5-lane allySynergies + itemPrices + curves + soloKills
             ins = json.loads((data_dir / 'ranked-insights-dual.json').read_text(encoding='utf-8'))
             self.assertIn('222:201', ins['botSynergies'])
+            self.assertIn('shrunkDelta', ins['botSynergies']['222:201'])
+            self.assertIn('allySynergies', ins)
+            self.assertIn('122:top|222:bottom', ins['allySynergies'])
+            self.assertIn('shrunkDelta', ins['allySynergies']['122:top|222:bottom'])
+            self.assertGreaterEqual(mf['counts']['allySynergies'], 2)
             self.assertGreaterEqual(len(ins['itemPrices']), 300)
             self.assertIn('curve', ins['champions']['122']['lanes']['top'])
             self.assertIn('soloKills', ins['champions']['122']['lanes']['top'])

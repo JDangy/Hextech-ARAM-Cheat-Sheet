@@ -459,8 +459,188 @@ def extract_item_prices(cdragon_items: Any) -> dict[str, int]:
 
 
 BOT_SYNERGY_MIN_GAMES = 30
-BOT_SYNERGY_POS_THRESHOLD = 0.015
-BOT_SYNERGY_NEG_THRESHOLD = -0.015
+ALLY_SYNERGY_MIN_GAMES = 30
+SYNERGY_BAYESIAN_PRIOR_GAMES = 150.0
+BOT_SYNERGY_POS_THRESHOLD = 0.020
+BOT_SYNERGY_NEG_THRESHOLD = -0.020
+
+
+def shrink_synergy_delta(
+    raw_delta: float,
+    games: int,
+    *,
+    prior_games: float = SYNERGY_BAYESIAN_PRIOR_GAMES,
+) -> float:
+    """Bayesian empirical-Bayes shrinkage toward 0 for small-sample synergy deltas."""
+    g = max(0, int(games))
+    if g <= 0:
+        return 0.0
+    p = max(0.0, float(prior_games))
+    return round(float(raw_delta) * g / (g + p), 4)
+
+
+def ally_synergy_key(
+    champ_a: int | None,
+    lane_a: str | None,
+    champ_b: int | None,
+    lane_b: str | None,
+) -> str | None:
+    """Return canonical symmetric key `'{cid1}:{lane1}|{cid2}:{lane2}'` for a cross-lane ally pair."""
+    ca = _positive_int(champ_a)
+    cb = _positive_int(champ_b)
+    la = normalize_lane(lane_a)
+    lb = normalize_lane(lane_b)
+    if ca is None or cb is None or ca == cb:
+        return None
+    if la not in CANONICAL_LANES or lb not in CANONICAL_LANES or la == lb:
+        return None
+    ia = CANONICAL_LANES.index(la)
+    ib = CANONICAL_LANES.index(lb)
+    if (ia, ca) <= (ib, cb):
+        return f'{ca}:{la}|{cb}:{lb}'
+    return f'{cb}:{lb}|{ca}:{la}'
+
+
+def parse_opgg_ally_synergies(
+    champion_id: int,
+    position: str,
+    payload: dict[str, Any] | list[dict[str, Any]] | None,
+    *,
+    min_games: int = ALLY_SYNERGY_MIN_GAMES,
+) -> list[dict[str, Any]]:
+    """Parse OP.GG `/api/{region}/champions/ranked/{id}/{position}/synergies` across ALL 5 lanes.
+
+    Ignores non-canonical/aggregate positions (e.g. `ALL`), same-lane rows, self pairs,
+    and samples below `min_games`.
+    """
+    cid = _positive_int(champion_id)
+    my_lane = normalize_lane(position)
+    if cid is None or my_lane not in CANONICAL_LANES:
+        return []
+
+    rows: Any = payload
+    if isinstance(payload, dict):
+        data = payload.get('data')
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict) and isinstance(data.get('synergies'), list):
+            rows = data['synergies']
+        elif isinstance(payload.get('synergies'), list):
+            rows = payload['synergies']
+        else:
+            rows = []
+    if not isinstance(rows, list):
+        return []
+
+    floor = max(1, int(min_games))
+    out: list[dict[str, Any]] = []
+    my_idx = CANONICAL_LANES.index(my_lane)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        syn_lane = normalize_lane(row.get('synergy_position') or row.get('synergyPosition'))
+        if syn_lane not in CANONICAL_LANES or syn_lane == my_lane:
+            continue
+        partner_id = _positive_int(
+            row.get('synergy_champion_id') or row.get('synergyChampionId') or row.get('champion_id')
+        )
+        if partner_id is None or partner_id == cid:
+            continue
+        play = _nonneg_int(row.get('play') if 'play' in row else row.get('games'))
+        if play < floor:
+            continue
+        win = _nonneg_int(row.get('win'))
+        if 'win' in row and row.get('win') is not None and 0 <= win <= play:
+            wr = win / play
+        else:
+            wr = normalize_rate(row.get('win_rate') if 'win_rate' in row else row.get('winRate'), scale_hint='auto')
+            if wr is None:
+                continue
+        syn_idx = CANONICAL_LANES.index(syn_lane)
+        if (my_idx, cid) <= (syn_idx, partner_id):
+            ca, la, cb, lb = cid, my_lane, partner_id, syn_lane
+        else:
+            ca, la, cb, lb = partner_id, syn_lane, cid, my_lane
+        out.append({
+            'champA': ca,
+            'laneA': la,
+            'champB': cb,
+            'laneB': lb,
+            'winRate': round(float(wr), 4),
+            'games': play,
+        })
+    return out
+
+
+def merge_ally_synergies(
+    rows: list[dict[str, Any]],
+    lane_base_wrs: dict[tuple[int, str], float],
+    *,
+    champ_base_wrs: dict[int, float] | None = None,
+    min_games: int = ALLY_SYNERGY_MIN_GAMES,
+    prior_games: float = SYNERGY_BAYESIAN_PRIOR_GAMES,
+) -> dict[str, dict[str, Any]]:
+    """Deduplicate all 5-lane `(champA, laneA, champB, laneB)` synergy pairs symmetrically.
+
+    For each unique unordered pair, keeps the observation with the largest sample size `games`
+    and computes:
+      - `expectedWr = clamp(W_a + W_b - 0.50, 0.05, 0.95)`
+      - `rawDelta = winRate - expectedWr`
+      - `shrunkDelta = rawDelta * games / (games + 150.0)`
+    """
+    best: dict[tuple[int, str, int, str], dict[str, Any]] = {}
+    floor = max(1, int(min_games))
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        ca = _positive_int(row.get('champA'))
+        cb = _positive_int(row.get('champB'))
+        la = normalize_lane(row.get('laneA'))
+        lb = normalize_lane(row.get('laneB'))
+        if ca is None or cb is None or ca == cb:
+            continue
+        if la not in CANONICAL_LANES or lb not in CANONICAL_LANES or la == lb:
+            continue
+        games = _nonneg_int(row.get('games'))
+        if games < floor:
+            continue
+        wr = normalize_rate(row.get('winRate'), scale_hint='auto')
+        if wr is None:
+            continue
+        if (CANONICAL_LANES.index(la), ca) > (CANONICAL_LANES.index(lb), cb):
+            ca, la, cb, lb = cb, lb, ca, la
+        key = (ca, la, cb, lb)
+        prev = best.get(key)
+        if prev is None or games > prev['games']:
+            best[key] = {'champA': ca, 'laneA': la, 'champB': cb, 'laneB': lb, 'winRate': float(wr), 'games': games}
+
+    fb_map = champ_base_wrs or {}
+    merged: dict[str, dict[str, Any]] = {}
+    sorted_keys = sorted(
+        best,
+        key=lambda k: (CANONICAL_LANES.index(k[1]), k[0], CANONICAL_LANES.index(k[3]), k[2]),
+    )
+    for key in sorted_keys:
+        ca, la, cb, lb = key
+        item = best[key]
+        raw_wa = lane_base_wrs.get((ca, la))
+        if not isinstance(raw_wa, (int, float)) or not (0.0 < float(raw_wa) < 1.0):
+            raw_wa = fb_map.get(ca)
+        raw_wb = lane_base_wrs.get((cb, lb))
+        if not isinstance(raw_wb, (int, float)) or not (0.0 < float(raw_wb) < 1.0):
+            raw_wb = fb_map.get(cb)
+        w_a = float(raw_wa) if isinstance(raw_wa, (int, float)) and 0.0 < float(raw_wa) < 1.0 else 0.5
+        w_b = float(raw_wb) if isinstance(raw_wb, (int, float)) and 0.0 < float(raw_wb) < 1.0 else 0.5
+        expected_wr = max(0.05, min(0.95, w_a + w_b - 0.5))
+        raw_delta = item['winRate'] - expected_wr
+        shrunk_delta = shrink_synergy_delta(raw_delta, item['games'], prior_games=prior_games)
+        merged[f'{ca}:{la}|{cb}:{lb}'] = {
+            'winRate': round(item['winRate'], 4),
+            'rawDelta': round(raw_delta, 4),
+            'shrunkDelta': shrunk_delta,
+            'games': item['games'],
+        }
+    return merged
 
 
 def parse_opgg_bot_synergies(
@@ -571,6 +751,7 @@ def merge_bot_synergies(
         w_s = float(sup_wr) if isinstance(sup_wr, (int, float)) and 0.0 < float(sup_wr) < 1.0 else 0.5
         expected_wr = max(0.05, min(0.95, w_a + w_s - 0.5))
         delta = item['winRate'] - expected_wr
+        shrunk_delta = shrink_synergy_delta(delta, item['games'])
         merged[f'{adc_id}:{sup_id}'] = {
             'adcId': adc_id,
             'supportId': sup_id,
@@ -579,6 +760,7 @@ def merge_bot_synergies(
             'supBaseWr': round(w_s, 4),
             'expectedWr': round(expected_wr, 4),
             'synergyDelta': round(delta, 4),
+            'shrunkDelta': shrunk_delta,
             'games': item['games'],
             'source': source,
         }
@@ -590,6 +772,7 @@ def build_insights_snapshot(
     *,
     item_prices: dict[str, int] | None = None,
     bot_synergies: dict[str, dict[str, Any]] | None = None,
+    ally_synergies: dict[str, dict[str, Any]] | None = None,
     patch: str = '',
     generated_at: str | None = None,
 ) -> dict[str, Any]:
@@ -633,6 +816,10 @@ def build_insights_snapshot(
             return (0, 0)
         synergies_out = dict(sorted(bot_synergies.items(), key=_syn_sort_key))
 
+    ally_syn_out: dict[str, dict[str, Any]] = {}
+    if isinstance(ally_synergies, dict):
+        ally_syn_out = dict(sorted(ally_synergies.items(), key=lambda kv: str(kv[0])))
+
     out: dict[str, Any] = {
         'schemaVersion': SCHEMA_VERSION,
         'source': 'dual',
@@ -643,6 +830,8 @@ def build_insights_snapshot(
     }
     if synergies_out or bot_synergies is not None:
         out['botSynergies'] = synergies_out
+    if ally_syn_out or ally_synergies is not None:
+        out['allySynergies'] = ally_syn_out
     return out
 
 
@@ -1106,6 +1295,22 @@ def _extract_lane_matchup_wr(matchup: dict[str, Any] | None) -> float | None:
     return None
 
 
+def _effective_synergy_delta(syn: dict[str, Any] | None) -> tuple[float, bool]:
+    """Extract Bayesian-smoothed synergy delta (`shrunkDelta`) for 2v2 estimation."""
+    if not isinstance(syn, dict):
+        return 0.0, False
+    raw_shrunk = syn.get('shrunkDelta')
+    if isinstance(raw_shrunk, (int, float)) and not isinstance(raw_shrunk, bool) and math.isfinite(float(raw_shrunk)):
+        return float(raw_shrunk), True
+    raw_delta = syn.get('synergyDelta') if 'synergyDelta' in syn else syn.get('rawDelta')
+    if isinstance(raw_delta, (int, float)) and not isinstance(raw_delta, bool) and math.isfinite(float(raw_delta)):
+        games = _nonneg_int(syn.get('games'))
+        if games > 0:
+            return shrink_synergy_delta(float(raw_delta), games), True
+        return float(raw_delta), True
+    return 0.0, False
+
+
 def estimate_bot_2v2_outlook(
     adc_matchup: dict[str, Any] | None,
     sup_matchup: dict[str, Any] | None,
@@ -1114,12 +1319,12 @@ def estimate_bot_2v2_outlook(
 ) -> dict[str, Any] | None:
     """Estimate bot-lane 2v2 comprehensive outlook via consistent additive fusion.
 
-    Formula:
+    Formula (using Bayesian-smoothed `shrunkDelta` to prevent small-sample inflation):
       - W_1 = ADC lane matchup winrate (preferring accurate matchupWinRate, fallback 0.5 + delta_adc)
       - W_2 = Support lane matchup winrate (preferring accurate matchupWinRate, fallback 0.5 + delta_sup)
       - lane_avg = (W_1 + W_2) / 2 when both present, else whichever lane is available
-      - syn_shift = (ally_syn['synergyDelta'] if present else 0.0)
-                    - (enemy_syn['synergyDelta'] if present else 0.0)
+      - syn_shift = (ally_syn['shrunkDelta'] if present else 0.0)
+                    - (enemy_syn['shrunkDelta'] if present else 0.0)
       - est_wr = clamp(lane_avg + syn_shift, 0.25, 0.75)
 
     Strictly an additive heuristic estimate (clearly marked `estimated=True` and `note='不含跨位克制'`);
@@ -1135,21 +1340,8 @@ def estimate_bot_2v2_outlook(
         lane_avg = w1 if w1 is not None else w2
     assert lane_avg is not None
 
-    ally_delta = 0.0
-    has_ally_syn = False
-    if isinstance(ally_syn, dict):
-        raw_ad = ally_syn.get('synergyDelta')
-        if isinstance(raw_ad, (int, float)) and not isinstance(raw_ad, bool) and math.isfinite(float(raw_ad)):
-            ally_delta = float(raw_ad)
-            has_ally_syn = True
-
-    enemy_delta = 0.0
-    has_enemy_syn = False
-    if isinstance(enemy_syn, dict):
-        raw_ed = enemy_syn.get('synergyDelta')
-        if isinstance(raw_ed, (int, float)) and not isinstance(raw_ed, bool) and math.isfinite(float(raw_ed)):
-            enemy_delta = float(raw_ed)
-            has_enemy_syn = True
+    ally_delta, has_ally_syn = _effective_synergy_delta(ally_syn)
+    enemy_delta, has_enemy_syn = _effective_synergy_delta(enemy_syn)
 
     syn_shift = ally_delta - enemy_delta
     est_wr = max(0.25, min(0.75, lane_avg + syn_shift))
@@ -1233,17 +1425,78 @@ def _matchup_conclusion(
     return text, tone
 
 
+def lookup_ally_synergy(
+    insights: dict[str, Any] | None,
+    champ_a: int | None,
+    lane_a: str | None,
+    champ_b: int | None,
+    lane_b: str | None,
+) -> dict[str, Any] | None:
+    """Lookup cross-lane teammate synergy across all 5 lanes with Bayesian-smoothed `shrunkDelta`.
+
+    Falls back to `botSynergies` when looking up a `(bottom, utility)` pair in legacy snapshots.
+    """
+    key = ally_synergy_key(champ_a, lane_a, champ_b, lane_b)
+    if key is None:
+        return None
+    snap = insights if insights is not None else load_insights_snapshot()
+    raw = ((snap or {}).get('allySynergies') or {}).get(key)
+    if isinstance(raw, dict):
+        wr = normalize_rate(raw.get('winRate'), scale_hint='auto')
+        if wr is None:
+            return None
+        games = _nonneg_int(raw.get('games'))
+        raw_d = raw.get('rawDelta') if 'rawDelta' in raw else raw.get('synergyDelta')
+        raw_delta = (
+            round(float(raw_d), 4)
+            if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and math.isfinite(float(raw_d))
+            else round(wr - 0.5, 4)
+        )
+        shrunk_raw = raw.get('shrunkDelta')
+        if isinstance(shrunk_raw, (int, float)) and not isinstance(shrunk_raw, bool) and math.isfinite(float(shrunk_raw)):
+            shrunk_delta = round(float(shrunk_raw), 4)
+        elif games > 0:
+            shrunk_delta = shrink_synergy_delta(raw_delta, games)
+        else:
+            shrunk_delta = raw_delta
+        return {
+            'winRate': round(wr, 4),
+            'rawDelta': raw_delta,
+            'shrunkDelta': shrunk_delta,
+            'games': games,
+        }
+
+    # Graceful fallback to botSynergies when allySynergies is absent for bottom+utility
+    la = normalize_lane(lane_a)
+    lb = normalize_lane(lane_b)
+    if {la, lb} == {'bottom', 'utility'}:
+        adc_id = champ_a if la == 'bottom' else champ_b
+        sup_id = champ_b if la == 'bottom' else champ_a
+        bot = lookup_bot_synergy(snap, adc_id, sup_id)
+        if bot is not None:
+            return {
+                'winRate': bot['winRate'],
+                'rawDelta': bot['rawDelta'],
+                'shrunkDelta': bot['shrunkDelta'],
+                'games': bot['games'],
+            }
+    return None
+
+
 def lookup_bot_synergy(
     insights: dict[str, Any] | None,
     adc_id: int | None,
     sup_id: int | None,
 ) -> dict[str, Any] | None:
-    """Lookup bot-lane ADC + Support duo winrate vs single-champion baseline & net synergy delta.
+    """Lookup bot-lane ADC + Support duo winrate vs single-champion baseline & Bayesian-smoothed synergy.
 
-    Qualitative assessment:
-      - `synergyDelta >= +0.015` (+1.5pt): `相得益彰` (`tone='pos'`)
-      - `synergyDelta <= -0.015` (-1.5pt): `配合偏弱` (`tone='neg'`)
-      - otherwise:                         `配合均衡` (`tone='neutral'`)
+    Bayesian smoothing prevents small samples from overpowering large samples:
+        shrunkDelta = rawDelta * games / (games + 150.0)
+
+    Plain-language assessment (strictly based on `shrunkDelta`):
+      - `shrunkDelta >= +0.020` (+2.0pt): `强搭档` (`tone='pos'`)
+      - `shrunkDelta <= -0.020` (-2.0pt): `胜率偏低` (`tone='neg'`)
+      - otherwise:                        `常规`   (`tone='neutral'`)
     """
     a_id = _positive_int(adc_id)
     s_id = _positive_int(sup_id)
@@ -1263,18 +1516,27 @@ def lookup_bot_synergy(
         exp_wr = max(0.05, min(0.95, adc_wr + sup_wr - 0.5))
     delta_raw = raw.get('synergyDelta')
     if isinstance(delta_raw, (int, float)) and not isinstance(delta_raw, bool) and math.isfinite(float(delta_raw)):
-        delta = round(float(delta_raw), 4)
+        raw_delta = round(float(delta_raw), 4)
     elif exp_wr is not None:
-        delta = round(win_rate - exp_wr, 4)
+        raw_delta = round(win_rate - exp_wr, 4)
     else:
-        delta = 0.0
+        raw_delta = 0.0
 
-    if delta >= BOT_SYNERGY_POS_THRESHOLD:
-        label, tone = '相得益彰', 'pos'
-    elif delta <= BOT_SYNERGY_NEG_THRESHOLD:
-        label, tone = '配合偏弱', 'neg'
+    games = _nonneg_int(raw.get('games'))
+    shrunk_raw = raw.get('shrunkDelta')
+    if isinstance(shrunk_raw, (int, float)) and not isinstance(shrunk_raw, bool) and math.isfinite(float(shrunk_raw)):
+        shrunk_delta = round(float(shrunk_raw), 4)
+    elif games > 0:
+        shrunk_delta = shrink_synergy_delta(raw_delta, games)
     else:
-        label, tone = '配合均衡', 'neutral'
+        shrunk_delta = raw_delta
+
+    if shrunk_delta >= BOT_SYNERGY_POS_THRESHOLD:
+        label, tone = '强搭档', 'pos'
+    elif shrunk_delta <= BOT_SYNERGY_NEG_THRESHOLD:
+        label, tone = '胜率偏低', 'neg'
+    else:
+        label, tone = '常规', 'neutral'
 
     return {
         'adcId': a_id,
@@ -1283,8 +1545,10 @@ def lookup_bot_synergy(
         'adcBaseWr': round(adc_wr, 4) if adc_wr is not None else None,
         'supBaseWr': round(sup_wr, 4) if sup_wr is not None else None,
         'expectedWr': round(exp_wr, 4) if exp_wr is not None else None,
-        'synergyDelta': delta,
-        'games': _nonneg_int(raw.get('games')),
+        'synergyDelta': raw_delta,
+        'rawDelta': raw_delta,
+        'shrunkDelta': shrunk_delta,
+        'games': games,
         'source': str(raw.get('source') or 'opgg'),
         'label': label,
         'tone': tone,
@@ -1859,6 +2123,8 @@ def build_matchup_card_data(
             matchup_wr = round(max(0.05, min(0.95, 0.5 + float(delta))), 4)
 
     solo_rate = solo['rate'] if solo else None
+    my_solo_rate = round(float(solo_rate), 4) if isinstance(solo_rate, (int, float)) else None
+    enemy_solo_rate = round(1.0 - my_solo_rate, 4) if my_solo_rate is not None else None
     solo_games = solo['games'] if solo else 0
     conclusion, tone = _matchup_conclusion(solo_rate, delta, my_curve, enemy_curve)
 
@@ -1870,6 +2136,8 @@ def build_matchup_card_data(
         'lane': norm_lane,
         'laneLabel': LANE_FULL_LABELS_ZH.get(norm_lane or '', '') or LANE_LABELS_ZH.get(norm_lane or '', ''),
         'soloKillRate': solo_rate,
+        'mySoloKillRate': my_solo_rate,
+        'enemySoloKillRate': enemy_solo_rate,
         'soloKillGames': solo_games,
         'matchupDelta': delta,
         'matchupWinRate': matchup_wr,

@@ -794,6 +794,296 @@ class BpLogicAndFlexInferenceTests(unittest.TestCase):
         self.assertTrue(rc.is_champ_select_anonymous(missing_local, queue_id=420))
         self.assertFalse(rc.is_champ_select_anonymous(missing_local, queue_id=440))
 
+    def test_bp_late_pick_gate_formula_ban_exclusion_and_sub_10ms_latency(self):
+        """Late-pick engine enforces gate, excludes bans/picks, weights 58/27/15 with comp cap, and runs <10ms."""
+        import time
+        import ranked_insights as ri
+
+        counter_snap = {
+            'schemaVersion': 1,
+            'source': 'dual',
+            'patch': '16.24',
+            'champions': {
+                '238': {  # Enemy mid Zed
+                    'id': 238, 'baseWinRate': 0.50,
+                    'lanes': {'middle': {
+                        'roleRate': 0.90, 'winRate': 0.50,
+                        'counters': [
+                            {'championId': 268, 'counterWinRate': 0.554, 'delta': 0.054, 'games': 420, 'consensus': True},
+                            {'championId': 127, 'counterWinRate': 0.548, 'delta': 0.048, 'games': 380, 'consensus': True},
+                            {'championId': 3,   'counterWinRate': 0.540, 'delta': 0.040, 'games': 310, 'consensus': True},
+                            {'championId': 103, 'counterWinRate': 0.515, 'delta': 0.015, 'games': 500, 'consensus': True},
+                            {'championId': 157, 'counterWinRate': 0.480, 'delta': -0.020, 'games': 600, 'consensus': True},
+                        ],
+                    }},
+                },
+                '268': {'id': 268, 'baseWinRate': 0.50, 'lanes': {'middle': {'roleRate': 0.95, 'winRate': 0.505, 'counters': []}}},
+                '127': {'id': 127, 'baseWinRate': 0.51, 'lanes': {'middle': {'roleRate': 0.92, 'winRate': 0.510, 'counters': []}}},
+                '3':   {'id': 3,   'baseWinRate': 0.51, 'lanes': {'middle': {'roleRate': 0.85, 'winRate': 0.512, 'counters': []}}},
+                '103': {'id': 103, 'baseWinRate': 0.51, 'lanes': {'middle': {'roleRate': 0.96, 'winRate': 0.512, 'counters': []}}},
+                '157': {'id': 157, 'baseWinRate': 0.50, 'lanes': {'middle': {'roleRate': 0.88, 'winRate': 0.500, 'counters': []}}},
+                # Allies & enemies for other lanes
+                '122': {'id': 122, 'baseWinRate': 0.51, 'lanes': {'top': {'roleRate': 0.95, 'winRate': 0.51, 'counters': []}}},
+                '64':  {'id': 64,  'baseWinRate': 0.50, 'lanes': {'jungle': {'roleRate': 0.95, 'winRate': 0.50, 'counters': []}}},
+                '222': {'id': 222, 'baseWinRate': 0.51, 'lanes': {'bottom': {'roleRate': 0.98, 'winRate': 0.51, 'counters': []}}},
+                '412': {'id': 412, 'baseWinRate': 0.50, 'lanes': {'utility': {'roleRate': 0.98, 'winRate': 0.50, 'counters': []}}},
+                '114': {'id': 114, 'baseWinRate': 0.51, 'lanes': {'top': {'roleRate': 0.95, 'winRate': 0.51, 'counters': []}}},
+                '234': {'id': 234, 'baseWinRate': 0.50, 'lanes': {'jungle': {'roleRate': 0.95, 'winRate': 0.50, 'counters': []}}},
+            },
+        }
+        insights_snap = ri.build_insights_snapshot(
+            {
+                268: {'id': 268, 'primaryLane': 'middle', 'tags': {'damage': 'ap', 'frontline': False, 'engage': True}, 'lanes': {}},
+                127: {'id': 127, 'primaryLane': 'middle', 'tags': {'damage': 'ap', 'frontline': False, 'engage': True}, 'lanes': {}},
+                3:   {'id': 3,   'primaryLane': 'middle', 'tags': {'damage': 'ap', 'frontline': True,  'engage': True}, 'lanes': {}},
+                103: {'id': 103, 'primaryLane': 'middle', 'tags': {'damage': 'ap', 'frontline': False, 'engage': False}, 'lanes': {}},
+                157: {'id': 157, 'primaryLane': 'middle', 'tags': {'damage': 'ad', 'frontline': False, 'engage': False}, 'lanes': {}},
+                122: {'id': 122, 'primaryLane': 'top',    'tags': {'damage': 'ad', 'frontline': True,  'engage': False}, 'lanes': {}},
+                64:  {'id': 64,  'primaryLane': 'jungle', 'tags': {'damage': 'ad', 'frontline': False, 'engage': False}, 'lanes': {}},
+                222: {'id': 222, 'primaryLane': 'bottom', 'tags': {'damage': 'ad', 'frontline': False, 'engage': False}, 'lanes': {}},
+                412: {'id': 412, 'primaryLane': 'utility', 'tags': {'damage': 'ap', 'frontline': True,  'engage': True}, 'lanes': {}},
+            },
+            ally_synergies={
+                '64:jungle|268:middle': {'winRate': 0.53, 'rawDelta': 0.025, 'shrunkDelta': 0.018, 'games': 380},
+                '122:top|268:middle':   {'winRate': 0.52, 'rawDelta': 0.010, 'shrunkDelta': 0.006, 'games': 220},
+                '64:jungle|127:middle': {'winRate': 0.51, 'rawDelta': 0.005, 'shrunkDelta': 0.003, 'games': 200},
+            },
+        )
+
+        # 1. Early blind-pick (only 2 locked total) -> MUST NOT trigger!
+        early_bp = {
+            'queueId': 420, 'isRanked': True, 'timerPhase': 'BAN_PICK', 'bans': [127],
+            'myTeam': [
+                {'slot': 0, 'cellId': 0, 'championId': 122, 'locked': True, 'assignedPosition': 'top', 'isSelf': False},
+                {'slot': 1, 'cellId': 1, 'championId': None, 'locked': False, 'assignedPosition': 'middle', 'isSelf': True},
+            ],
+            'theirTeam': [
+                {'slot': 0, 'cellId': 5, 'championId': 238, 'locked': True},
+            ],
+        }
+        early_res = rc.compute_bp_late_pick_recommendations(
+            early_bp, counter_snapshot=counter_snap, insights_snapshot=insights_snap,
+        )
+        self.assertFalse(early_res['active'])
+        self.assertEqual(early_res['reason'], 'early_pick')
+
+        # 2. Non-ranked queue -> MUST NOT trigger!
+        aram_bp = dict(early_bp, queueId=450, isRanked=False)
+        self.assertFalse(
+            rc.compute_bp_late_pick_recommendations(
+                aram_bp, counter_snapshot=counter_snap, insights_snapshot=insights_snap,
+            )['active']
+        )
+
+        # 3. Late-pick (3 allies locked + 3 enemies locked = 6 total), 3 pure AD allies -> need 补AP & 补开团!
+        #    Lissandra (127) is banned -> MUST be excluded!
+        late_bp = {
+            'queueId': 420, 'isRanked': True, 'timerPhase': 'BAN_PICK', 'bans': [127],
+            'myTeam': [
+                {'slot': 0, 'cellId': 0, 'championId': 122, 'locked': True, 'assignedPosition': 'top', 'isSelf': False},
+                {'slot': 1, 'cellId': 1, 'championId': 64,  'locked': True, 'assignedPosition': 'jungle', 'isSelf': False},
+                {'slot': 2, 'cellId': 2, 'championId': None, 'locked': False, 'assignedPosition': 'middle', 'isSelf': True},
+                {'slot': 3, 'cellId': 3, 'championId': 222, 'locked': True, 'assignedPosition': 'bottom', 'isSelf': False},
+                {'slot': 4, 'cellId': 4, 'championId': None, 'locked': False, 'assignedPosition': 'utility', 'isSelf': False},
+            ],
+            'theirTeam': [
+                {'slot': 0, 'cellId': 5, 'championId': 114, 'locked': True},
+                {'slot': 1, 'cellId': 6, 'championId': 234, 'locked': True},
+                {'slot': 2, 'cellId': 7, 'championId': 238, 'locked': True},
+            ],
+        }
+        res = rc.compute_bp_late_pick_recommendations(
+            late_bp, counter_snapshot=counter_snap, insights_snapshot=insights_snap,
+        )
+        self.assertTrue(res['active'])
+        self.assertEqual(res['lane'], 'middle')
+        self.assertEqual(res['enemyLaneChampionId'], 238)
+        self.assertIn('补AP', res['compNeeds'])
+        rec_ids = [r['championId'] for r in res['recommendations']]
+        self.assertEqual(len(rec_ids), 3)
+        self.assertNotIn(127, rec_ids)  # banned champion excluded!
+        self.assertEqual(rec_ids[0], 268)  # Azir: +5.4% matchup + +1.2% ally synergy + 补AP/补开团!
+        top1 = res['recommendations'][0]
+        self.assertAlmostEqual(top1['matchupDelta'], 0.054, places=4)
+        self.assertAlmostEqual(top1['synergyDelta'], 0.012, places=4)
+        self.assertLessEqual(top1['compBonus'], rc.LATE_PICK_COMP_BONUS_CAP)
+        self.assertIn('补AP', top1['compTags'])
+
+        # 4. Once local player locks in -> MUST immediately become inactive!
+        locked_bp = dict(late_bp, myTeam=[
+            dict(s, championId=268, locked=True) if s.get('isSelf') else s for s in late_bp['myTeam']
+        ])
+        locked_res = rc.compute_bp_late_pick_recommendations(
+            locked_bp, counter_snapshot=counter_snap, insights_snapshot=insights_snap,
+        )
+        self.assertFalse(locked_res['active'])
+        self.assertEqual(locked_res['reason'], 'self_locked')
+
+        # 5. Real full 173-champion snapshot latency check (< 10ms, typical < 1ms!)
+        real_counters = rcd.load_counter_snapshot('dual')
+        real_insights = ri.load_insights_snapshot()
+        # Warm index once, then measure pure per-frame recomputation latency
+        rc.compute_bp_late_pick_recommendations(
+            late_bp, counter_snapshot=real_counters, insights_snapshot=real_insights,
+        )
+        t0 = time.perf_counter()
+        real_res = rc.compute_bp_late_pick_recommendations(
+            late_bp, counter_snapshot=real_counters, insights_snapshot=real_insights,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertTrue(real_res['active'])
+        self.assertEqual(len(real_res['recommendations']), 3)
+        self.assertLess(elapsed_ms, 10.0, f'Late-pick recommendation took {elapsed_ms:.2f}ms >= 10ms')
+
+    def test_late_pick_overlay_rendering_and_mutual_exclusion_with_rune_bar(self):
+        """Bottom late-pick bar renders cleanly, formats breakdown tooltip, and is strictly XOR with rune bar."""
+        from unittest.mock import Mock, patch
+        import build_standalone as bs
+        import ranked_pick_overlay as rpo
+
+        self.assertIn('mvp/vision/ranked_pick_overlay.py', bs.RANKED_ADDITIONS)
+
+        pick_data = {
+            'active': True,
+            'lane': 'middle',
+            'laneLabel': '中',
+            'laneFullLabel': '中路',
+            'enemyLaneChampionId': 238,
+            'recommendations': [
+                {
+                    'championId': 268, 'lane': 'middle', 'weightedDelta': 0.036, 'scoreLabel': '+3.6%',
+                    'matchupDelta': 0.054, 'matchupSource': 'direct', 'synergyDelta': 0.012,
+                    'synergyMatchedAllies': 2, 'compBonus': 0.030, 'compTags': ['补AP'],
+                },
+                {
+                    'championId': 3, 'lane': 'middle', 'weightedDelta': 0.028, 'scoreLabel': '+2.8%',
+                    'matchupDelta': 0.040, 'matchupSource': 'direct', 'synergyDelta': 0.008,
+                    'synergyMatchedAllies': 2, 'compBonus': 0.045, 'compTags': ['补AP', '补前排'],
+                },
+                {
+                    'championId': 103, 'lane': 'middle', 'weightedDelta': 0.014, 'scoreLabel': '+1.4%',
+                    'matchupDelta': 0.015, 'matchupSource': 'direct', 'synergyDelta': 0.004,
+                    'synergyMatchedAllies': 1, 'compBonus': 0.030, 'compTags': ['补AP'],
+                },
+            ],
+        }
+        rendered = rpo.render_late_pick_bar(pick_data, scale=1.0, hover_index=0)
+        self.assertIsNotNone(rendered)
+        bar_img, hotspots = rendered
+        self.assertEqual(set(hotspots.keys()), {'pick-cand:0', 'pick-cand:1', 'pick-cand:2'})
+        self.assertGreater(bar_img.width, 160)
+        self.assertEqual(bar_img.height, rpo.BAR_HEIGHT)
+
+        breakdown = rpo.format_late_pick_breakdown(pick_data['recommendations'][0], champion_name='沙皇')
+        self.assertEqual(breakdown, '沙皇 · 对位 +5.4% · 队友 +1.2% · 补AP')
+        tip_img = rpo.render_late_pick_hover_tooltip(pick_data['recommendations'][0], scale=1.0, champion_name='沙皇')
+        self.assertIsNotNone(tip_img)
+        self.assertEqual(tip_img.height, rpo.TIP_HEIGHT)
+
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        work = {'left': 0, 'top': 0, 'width': 1920, 'height': 1040}
+        client_rect = (320, 180, 1600, 900)
+        bar_geo = rpo.compute_late_pick_bar_geometry(mon, client_rect, bar_img.size, work_area=work)
+        tip_geo = rpo.compute_late_pick_tooltip_geometry(mon, bar_geo, tip_img.size, client_rect, work_area=work)
+        self.assertGreaterEqual(bar_geo['y'], client_rect[3])
+        self.assertLessEqual(tip_geo['y'] + tip_geo['height'], client_rect[3] - 4)
+
+        # Verify Shower strict mutual exclusion + focus whitelist + win_overlay view list
+        import types
+        import win_overlay
+        self.assertIn('ranked-bp-picks', win_overlay.RANKED_BP_VIEWS)
+        self.assertIn('ranked-bp-pick-tip', win_overlay.RANKED_BP_VIEWS)
+        self.assertIn('ranked-bp-picks', win_overlay.RANKED_BP_PERSISTENT_VIEWS)
+
+        stubs = {}
+        for mod in (
+            'cv2', 'mss', 'mss.exception', 'winocr', 'ocr_runtime', 'match_headliner',
+            'data_snapshot', 'panel_compact', 'panel_render',
+            'panel_phase_views', 'choice_square_light', 'choice_glow_hud',
+            'choice_hover', 'choice_results', 'game_status_badge',
+        ):
+            if mod in sys.modules:
+                continue
+            m = types.ModuleType(mod)
+            if mod == 'cv2':
+                m.error = type('error', (Exception,), {})
+                m.INTER_LINEAR = 1
+                m.setNumThreads = lambda *a: None
+            elif mod == 'panel_phase_views':
+                m.draft_page_count = lambda d: 1
+            elif mod == 'choice_square_light':
+                m.DEFAULT_STYLE = 'clip'
+            elif mod == 'choice_glow_hud':
+                m.ChoiceLights = lambda log=None: Mock(slots=(), detection_pause_at=None)
+                m.PRESENT_FRAME_SECONDS = 0.03
+                m.PRESENT_IDLE_SECONDS = 0.05
+                m.recommendations = lambda *a, **kw: ()
+                m.same_confirmed_layout_hand = lambda *a, **kw: False
+            elif mod == 'choice_hover':
+                m.ChoiceHover = lambda log=None: Mock(transitioning=False)
+                m.game_cursor = lambda *a, **kw: None
+                m.hovered_card = lambda *a, **kw: None
+            elif mod == 'choice_results':
+                m.current_offer = lambda *a, **kw: {'slots': []}
+            elif mod == 'game_status_badge':
+                m.GameStatusBadge = lambda: Mock()
+            elif mod == 'mss':
+                m.exception = types.SimpleNamespace(ScreenShotError=type('ScreenShotError', (Exception,), {}))
+            elif mod == 'mss.exception':
+                m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+            elif mod == 'match_headliner':
+                m.label = lambda *a, **kw: None
+            elif mod == 'data_snapshot':
+                m.revision = lambda: 'test'
+                m.period_revision = lambda p=None: 'test'
+                m.resolve = lambda: (None, None, None, {'patch': '16.24'})
+                m.build_patch = lambda b=None: '16.24'
+            stubs[mod] = m
+
+        with patch.dict(sys.modules, stubs):
+            import overlay
+            from playbook_overlay import GamePreferences
+
+            self.assertIn('ranked_bp_picks', overlay.RANKED_PANEL_ATTRS)
+            self.assertIn('ranked_bp_pick_tip', overlay.RANKED_PANEL_ATTRS)
+
+            sh = object.__new__(overlay.Shower)
+            sh.settings = GamePreferences(ranked_bp_counter_enabled=True, ranked_bp_runes_enabled=True)
+            sh.ranked_bp_left = sh.ranked_bp_right = sh.ranked_bp_dropdown = None
+            sh.ranked_bp_runes = Mock(hwnd=101, visible=False, desired=False, _controls={})
+            sh.ranked_bp_runes.show_image.return_value = True
+            sh.ranked_bp_rune_tip = Mock(hwnd=102, visible=False, desired=False, _controls={})
+            sh.ranked_bp_picks = Mock(hwnd=103, visible=False, desired=False, _controls={})
+            sh.ranked_bp_picks.show_decoration.return_value = True
+            sh.ranked_bp_pick_tip = Mock(hwnd=104, visible=False, desired=False, _controls={})
+            sh.ranked_bp_runes_key = sh.ranked_bp_rune_tip_key = None
+            sh.ranked_bp_picks_key = sh.ranked_bp_pick_tip_key = None
+            sh.ranked_bp_rune_index = 0
+            sh.ranked_bp_rune_context = sh.ranked_bp_rune_bar_meta = sh.ranked_bp_rune_hover = None
+            sh.ranked_bp_pick_bar_meta = sh.ranked_bp_pick_hover = None
+            sh._ranked_bp_work_area_cache = None
+
+            # Focus whitelist includes ranked_bp_picks & ranked_bp_pick_tip
+            self.assertIn(103, sh.ranked_bp_hwnds())
+            self.assertIn(104, sh.ranked_bp_hwnds())
+
+            target = (999, client_rect, 'client')
+            unlocked_slots = [{'slot': 2, 'championId': None, 'locked': False, 'isSelf': True, 'lane': 'middle'}]
+            locked_slots = [{'slot': 2, 'championId': 268, 'locked': True, 'isSelf': True, 'lane': 'middle'}]
+
+            with patch('ranked_comp_overlay.monitor_work_area', return_value=work):
+                # Phase A: unlocked + late-pick active -> picks shown, runes NOT shown!
+                sh._refresh_ranked_bp_runes(target, mon, unlocked_slots, force=True, focused=True, late_picks=pick_data)
+                self.assertTrue(sh.ranked_bp_picks.show_decoration.called)
+                self.assertFalse(sh.ranked_bp_runes.show_image.called)
+                sh.ranked_bp_picks.desired = True
+                sh.ranked_bp_picks.visible = True
+
+                # Phase B: local player locks in -> picks immediately hidden, runes shown!
+                sh._refresh_ranked_bp_runes(target, mon, locked_slots, force=True, focused=True, late_picks=pick_data)
+                self.assertTrue(sh.ranked_bp_picks.hide.called)
+                self.assertTrue(sh.ranked_bp_runes.show_image.called)
+
 
 if __name__ == '__main__':
     unittest.main()
