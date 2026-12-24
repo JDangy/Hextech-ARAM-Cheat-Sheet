@@ -186,6 +186,11 @@ class LoadingReadings:
         return result
 
     def refresh(self, owner, event, capture, make_window, now, *, force=False, table=None):
+        if (not isinstance(event, dict)
+                or event.get('queueId') in (420, 440)
+                or event.get('gameMode') not in (None, '', 'KIWI')):
+            self.hide()
+            return
         if not force and now < self.next_check:
             return
         self.next_check = now + .5

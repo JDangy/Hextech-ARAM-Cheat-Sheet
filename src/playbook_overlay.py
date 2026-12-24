@@ -41,6 +41,10 @@ class GamePreferences(NamedTuple):
     draft_rank_frame_width: int = 2
     ranked_stats_enabled: bool = True
     ranked_bp_counter_enabled: bool = True
+    ranked_bp_runes_enabled: bool = True
+    ranked_bp_comp_enabled: bool = True
+    ranked_matchup_card_enabled: bool = True
+    ranked_ledger_enabled: bool = True
     ranked_counter_source: str = 'dual'
 
 
@@ -72,6 +76,10 @@ def read_game_settings(path):
         recommendation_volume=volume if type(volume) is int and 0 <= volume <= 100 else 100,
         ranked_stats_enabled=config.get('ranked_stats_enabled') is not False,
         ranked_bp_counter_enabled=config.get('ranked_bp_counter_enabled') is not False,
+        ranked_bp_runes_enabled=config.get('ranked_bp_runes_enabled') is not False,
+        ranked_bp_comp_enabled=config.get('ranked_bp_comp_enabled') is not False,
+        ranked_matchup_card_enabled=config.get('ranked_matchup_card_enabled') is not False,
+        ranked_ledger_enabled=config.get('ranked_ledger_enabled') is not False,
         ranked_counter_source=counter_source if counter_source in ('dual', 'qq101', 'opgg') else 'dual')
 
 
@@ -100,7 +108,9 @@ def preferences(path):
 
 
 def guide_scene(mode, tab, state, fresh, game_target, suppressed):
-    if not game_target or suppressed or not fresh or state.get('gameMode') != 'KIWI':
+    if (not game_target or suppressed or not fresh
+            or state.get('queueId') in (420, 440)
+            or state.get('gameMode') != 'KIWI'):
         return None
     if state.get('state') not in ('death', 'in_game') or not route_count(state.get('heroId')):
         return None
@@ -411,7 +421,10 @@ class PlaybookHUD:
         return abbreviated(route),primary_rune_id(route)
 
     def detect_shop(self,owner,state,get_capture,now):
-        if (not self.settings.shop_panel_enabled or state.get('gameMode')!='KIWI' or state.get('state') not in ('in_game','death')
+        if (not self.settings.shop_panel_enabled
+                or state.get('queueId') in (420, 440)
+                or state.get('gameMode')!='KIWI'
+                or state.get('state') not in ('in_game','death')
                 or not route_count(state.get('heroId')) or not owner.target_hwnd
                 or foreground()!=owner.target_hwnd):
             self.shop_anchor=self.probe=self.shop_tooltip=None

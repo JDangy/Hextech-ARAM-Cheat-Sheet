@@ -371,6 +371,181 @@ class BpLogicAndFlexInferenceTests(unittest.TestCase):
         # Top Gragas counters were [122, 58, 86, 24, 266]; 122 is banned, 58 is picked -> backfill [86, 24, 266]!
         self.assertEqual([c['championId'] for c in res2['theirTeam'][0]['counters']], [86, 24, 266])
 
+    def _flex_constraint_snapshot(self):
+        snap = self._fixture_snapshot()
+        # Add Pantheon (80): flex support (0.55) / top (0.30) / jungle (0.15)
+        snap['champions']['80'] = {
+            'id': 80,
+            'lanes': {
+                'utility': {
+                    'roleRate': 0.55,
+                    'counters': [
+                        {'championId': 25, 'counterWinRate': 0.545, 'delta': 0.045, 'games': 900, 'consensus': True},
+                        {'championId': 89, 'counterWinRate': 0.535, 'delta': 0.035, 'games': 800, 'consensus': True},
+                        {'championId': 111, 'counterWinRate': 0.525, 'delta': 0.025, 'games': 700, 'consensus': False},
+                    ],
+                },
+                'top': {
+                    'roleRate': 0.30,
+                    'counters': [
+                        {'championId': 54, 'counterWinRate': 0.55, 'delta': 0.05, 'games': 850, 'consensus': True},
+                        {'championId': 86, 'counterWinRate': 0.53, 'delta': 0.03, 'games': 700, 'consensus': True},
+                        {'championId': 122, 'counterWinRate': 0.52, 'delta': 0.02, 'games': 600, 'consensus': False},
+                    ],
+                },
+                'jungle': {
+                    'roleRate': 0.15,
+                    'counters': [
+                        {'championId': 5, 'counterWinRate': 0.54, 'delta': 0.04, 'games': 500, 'consensus': True},
+                    ],
+                },
+            },
+        }
+        # Adjust Gragas (79) slightly top-favored (0.52 top / 0.48 jungle) for classic Pantheon+Gragas flex test
+        snap['champions']['79']['lanes']['top']['roleRate'] = 0.52
+        snap['champions']['79']['lanes']['jungle']['roleRate'] = 0.48
+        # Add Yasuo (157) with mid (0.75) / top (0.25) for ally swap tests
+        snap['champions']['157'] = {
+            'id': 157,
+            'lanes': {
+                'middle': {
+                    'roleRate': 0.75,
+                    'counters': [
+                        {'championId': 84, 'counterWinRate': 0.54, 'delta': 0.04, 'games': 1000, 'consensus': True},
+                    ],
+                },
+                'top': {
+                    'roleRate': 0.25,
+                    'counters': [
+                        {'championId': 58, 'counterWinRate': 0.55, 'delta': 0.05, 'games': 900, 'consensus': True},
+                    ],
+                },
+            },
+        }
+        return snap
+
+    def test_manual_lane_override_constraint_propagation_and_auto_revert(self):
+        """Manual pin on enemy flex triggers constraint propagation for remaining enemies, and reverts cleanly."""
+        snap = self._flex_constraint_snapshot()
+        bp = {
+            'queueId': 420,
+            'isRanked': True,
+            'bans': [],
+            'myTeam': [
+                {'slot': 0, 'cellId': 0, 'championId': 157, 'locked': True, 'assignedPosition': 'middle', 'isSelf': True},
+            ],
+            'theirTeam': [
+                {'slot': 0, 'cellId': 5, 'championId': 80, 'locked': True, 'assignedPosition': None},  # Pantheon
+                {'slot': 1, 'cellId': 6, 'championId': 79, 'locked': True, 'assignedPosition': None},  # Gragas
+            ],
+        }
+
+        # 1. Default auto inference: Pantheon -> utility (0.55), Gragas -> top (0.52).
+        auto_res = rc.compute_bp_counters(bp, snap)
+        self.assertEqual(auto_res['theirTeam'][0]['lane'], 'utility')
+        self.assertFalse(auto_res['theirTeam'][0]['isManualLane'])
+        self.assertTrue(auto_res['theirTeam'][0]['isFlexUnpinned'])
+        self.assertEqual(auto_res['theirTeam'][0]['autoLane'], 'utility')
+        self.assertEqual([c['championId'] for c in auto_res['theirTeam'][0]['counters']], [25, 89, 111])
+        self.assertEqual(auto_res['theirTeam'][1]['lane'], 'top')
+        self.assertEqual([c['championId'] for c in auto_res['theirTeam'][1]['counters']], [122, 58, 86])
+        self.assertEqual(auto_res['theirTeam'][0]['availableLanes'], ['top', 'jungle', 'utility'])
+
+        # 2. User manually locks red-side slot 0 Pantheon -> 'top'.
+        #    Gragas MUST automatically propagate to 'jungle' and switch to jungle Top 3 Counters!
+        manual = {('theirTeam', 0): (80, 'top')}
+        manual_res = rc.compute_bp_counters(bp, snap, manual_lanes=manual)
+        p_slot = manual_res['theirTeam'][0]
+        g_slot = manual_res['theirTeam'][1]
+        self.assertEqual(p_slot['lane'], 'top')
+        self.assertTrue(p_slot['isManualLane'])
+        self.assertFalse(p_slot['isFlexUnpinned'])
+        self.assertEqual(p_slot['autoLane'], 'utility')
+        self.assertEqual(p_slot['autoLaneLabel'], '辅')
+        self.assertEqual([c['championId'] for c in p_slot['counters']], [54, 86, 122])
+
+        self.assertEqual(g_slot['lane'], 'jungle')
+        self.assertFalse(g_slot['isManualLane'])
+        self.assertTrue(g_slot['isFlexUnpinned'])
+        self.assertEqual([c['championId'] for c in g_slot['counters']], [121, 104, 64])
+
+        # 3. Ally manual lane override (e.g. Yasuo assigned mid, swapped to top in chat).
+        manual_ally = {('myTeam', 0): (157, 'top'), ('theirTeam', 0): (80, 'top')}
+        ally_res = rc.compute_bp_counters(bp, snap, manual_lanes=manual_ally)
+        self.assertEqual(ally_res['myTeam'][0]['lane'], 'top')
+        self.assertTrue(ally_res['myTeam'][0]['isManualLane'])
+        self.assertEqual(ally_res['myTeam'][0]['autoLane'], 'middle')
+        self.assertEqual([c['championId'] for c in ally_res['myTeam'][0]['counters']], [58])
+
+        # 4. Clearing manual override (selecting 'auto') restores automatic assignment immediately.
+        reverted = rc.compute_bp_counters(bp, snap, manual_lanes={})
+        self.assertEqual(reverted['theirTeam'][0]['lane'], 'utility')
+        self.assertEqual(reverted['theirTeam'][1]['lane'], 'top')
+        self.assertEqual(reverted['myTeam'][0]['lane'], 'middle')
+
+    def test_manual_lanes_allow_duplicate_lane_and_prune_on_swap_or_new_lobby(self):
+        """Respect intentional duplicate manual lanes, and auto-prune on championId/cellId/unlock changes."""
+        snap = self._flex_constraint_snapshot()
+        bp = {
+            'queueId': 420,
+            'isRanked': True,
+            'bans': [],
+            'myTeam': [],
+            'theirTeam': [
+                {'slot': 0, 'cellId': 5, 'championId': 80, 'locked': True},
+                {'slot': 1, 'cellId': 6, 'championId': 79, 'locked': True},
+                {'slot': 2, 'cellId': 7, 'championId': 64, 'locked': True},
+            ],
+        }
+
+        # User intentionally pins BOTH Pantheon and Gragas to 'top' -> both honored!
+        dup_manual = {
+            ('theirTeam', 0): {'championId': 80, 'lane': 'top', 'cellId': 5},
+            ('theirTeam', 1): {'championId': 79, 'lane': 'top', 'cellId': 6},
+        }
+        res_dup = rc.compute_bp_counters(bp, snap, manual_lanes=dup_manual)
+        self.assertEqual(res_dup['theirTeam'][0]['lane'], 'top')
+        self.assertTrue(res_dup['theirTeam'][0]['isManualLane'])
+        self.assertEqual(res_dup['theirTeam'][1]['lane'], 'top')
+        self.assertTrue(res_dup['theirTeam'][1]['isManualLane'])
+        self.assertEqual(res_dup['theirTeam'][2]['lane'], 'jungle')
+
+        # Champion swap in slot 0 (80 -> 412) automatically invalidates slot 0's stale manual override!
+        bp_swapped = {
+            **bp,
+            'theirTeam': [
+                {'slot': 0, 'cellId': 5, 'championId': 412, 'locked': True},
+                {'slot': 1, 'cellId': 6, 'championId': 79, 'locked': True},
+                {'slot': 2, 'cellId': 7, 'championId': 64, 'locked': True},
+            ],
+        }
+        pruned_swap = rc.prune_manual_lanes(dup_manual, bp_swapped)
+        self.assertNotIn(('theirTeam', 0), pruned_swap)
+        self.assertIn(('theirTeam', 1), pruned_swap)
+        res_swapped = rc.compute_bp_counters(bp_swapped, snap, manual_lanes=dup_manual)
+        self.assertEqual(res_swapped['theirTeam'][0]['lane'], 'utility')
+        self.assertFalse(res_swapped['theirTeam'][0]['isManualLane'])
+        self.assertEqual(res_swapped['theirTeam'][1]['lane'], 'top')
+        self.assertTrue(res_swapped['theirTeam'][1]['isManualLane'])
+
+        # Different lobby cellId (even if same championId by coincidence) prunes stale override.
+        bp_new_lobby = {
+            **bp,
+            'theirTeam': [
+                {'slot': 0, 'cellId': 15, 'championId': 80, 'locked': True},
+                {'slot': 1, 'cellId': 16, 'championId': 79, 'locked': False},
+            ],
+        }
+        pruned_lobby = rc.prune_manual_lanes(dup_manual, bp_new_lobby)
+        self.assertEqual(pruned_lobby, {})
+
+        # Selecting a manual lane without snapshot data falls back safely to primary lane counters.
+        no_data_manual = {('theirTeam', 2): (64, 'bottom')}
+        res_nodata = rc.compute_bp_counters(bp, snap, manual_lanes=no_data_manual)
+        self.assertEqual(res_nodata['theirTeam'][2]['lane'], 'bottom')
+        self.assertTrue(res_nodata['theirTeam'][2]['isManualLane'])
+        self.assertGreater(len(res_nodata['theirTeam'][2]['counters']), 0)
+
     def test_sync_checkpoint_cache_and_dual_cli(self):
         calls: list[str] = []
 

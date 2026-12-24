@@ -1265,7 +1265,7 @@ internal sealed class ShortcutSettings {
     internal int draftRankFrameWidth=2;
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
-    internal bool rankedStats=true, rankedBpCounter=true;
+    internal bool rankedStats=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true;
     internal string rankedCounterSource="dual";
     internal string effect="full";
     internal int volume=100;
@@ -1296,6 +1296,10 @@ internal sealed class ShortcutSettings {
         settings.shop=DefaultOn(root["shop_panel_enabled"]);
         settings.rankedStats=DefaultOn(root["ranked_stats_enabled"]);
         settings.rankedBpCounter=DefaultOn(root["ranked_bp_counter_enabled"]);
+        settings.rankedBpRunes=DefaultOn(root["ranked_bp_runes_enabled"]);
+        settings.rankedBpComp=DefaultOn(root["ranked_bp_comp_enabled"]);
+        settings.rankedMatchupCard=DefaultOn(root["ranked_matchup_card_enabled"]);
+        settings.rankedLedger=DefaultOn(root["ranked_ledger_enabled"]);
         var src=root["ranked_counter_source"];
         if(src!=null && src.GetAttribute("type")=="string" && (src.InnerText=="dual" || src.InnerText=="qq101" || src.InnerText=="opgg")) settings.rankedCounterSource=src.InnerText;
         var effect=root["choice_effect_mode"];
@@ -1336,6 +1340,10 @@ internal sealed class ShortcutSettings {
         SetValue("shop_panel_enabled","boolean",shop?"true":"false");
         SetValue("ranked_stats_enabled","boolean",rankedStats?"true":"false");
         SetValue("ranked_bp_counter_enabled","boolean",rankedBpCounter?"true":"false");
+        SetValue("ranked_bp_runes_enabled","boolean",rankedBpRunes?"true":"false");
+        SetValue("ranked_bp_comp_enabled","boolean",rankedBpComp?"true":"false");
+        SetValue("ranked_matchup_card_enabled","boolean",rankedMatchupCard?"true":"false");
+        SetValue("ranked_ledger_enabled","boolean",rankedLedger?"true":"false");
         SetValue("ranked_counter_source","string",rankedCounterSource);
         SetValue("choice_effect_mode","string",effect);
         SetValue("recommendation_volume","number",volume.ToString(System.Globalization.CultureInfo.InvariantCulture));

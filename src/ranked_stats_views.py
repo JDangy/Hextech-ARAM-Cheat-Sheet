@@ -272,6 +272,69 @@ def render_loading_ranked_row(
     return (image, (strip_left, strip_top)) if drawn else None
 
 
+def _player_visible_gold(
+    player: dict[str, Any] | None,
+    team_key: str,
+    item_gold: dict[str, Any] | None,
+) -> int | None:
+    if not isinstance(player, dict) or not isinstance(item_gold, dict):
+        return None
+    cid = player.get('championId')
+    if type(cid) is not int or cid <= 0:
+        return None
+    by_tc = item_gold.get('byTeamChampion')
+    if isinstance(by_tc, dict) and (team_key, cid) in by_tc:
+        return int(by_tc[(team_key, cid)])
+    by_c = item_gold.get('byChampionId')
+    if isinstance(by_c, dict) and cid in by_c:
+        return int(by_c[cid])
+    return None
+
+
+def _normalize_pos(pos: Any) -> str | None:
+    if not isinstance(pos, str):
+        return None
+    p = pos.strip().lower()
+    if p in _LANE_ORDER:
+        return p
+    if p == 'mid':
+        return 'middle'
+    if p in ('bot', 'adc'):
+        return 'bottom'
+    if p in ('sup', 'supp', 'support'):
+        return 'utility'
+    if p in ('jg', 'jng'):
+        return 'jungle'
+    return None
+
+
+def _find_lane_opponent(
+    player: dict[str, Any] | None,
+    opponents: list[dict[str, Any]],
+    fallback_idx: int,
+) -> dict[str, Any] | None:
+    """Pair Tab equipment-gold comparison by normalized lane position first, falling back to row index."""
+    if isinstance(player, dict):
+        pos = _normalize_pos(player.get('position'))
+        if pos is not None:
+            for cand in opponents:
+                if isinstance(cand, dict) and _normalize_pos(cand.get('position')) == pos:
+                    return cand
+    return opponents[fallback_idx] if 0 <= fallback_idx < len(opponents) else None
+
+
+def _gold_value_color(my_gold: int | None, opp_gold: int | None) -> tuple[int, int, int, int]:
+    if my_gold is None:
+        return HEX_MUTED
+    if opp_gold is not None:
+        diff = my_gold - opp_gold
+        if diff >= 300:
+            return (242, 212, 130, 255)   # Soft Hextech gold highlight for lane gold lead
+        if diff <= -300:
+            return (136, 134, 126, 225)   # Dim gray for trailing opponent
+    return (214, 208, 194, 245)
+
+
 def render_tab_ranked_board(
     team_one: list[dict[str, Any]],
     team_two: list[dict[str, Any]],
@@ -279,12 +342,19 @@ def render_tab_ranked_board(
     height: int,
     *,
     queue_id: int | None = None,
+    item_gold: dict[str, Any] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render a compact Hextech 5v5 ranked stats overlay above the in-game Tab scoreboard."""
     if width < 800 or height < 600 or (not team_one and not team_two):
         return None
+    from ranked_insights import format_gold_compact
+
+    has_gold = bool(
+        isinstance(item_gold, dict)
+        and (item_gold.get('byChampionId') or item_gold.get('orderTotal') or item_gold.get('chaosTotal'))
+    )
     scale = max(0.6, min(height / 1080.0, width / 1920.0, 2.2))
-    logical_w = 1040
+    logical_w = 1120 if has_gold else 1040
     logical_h = 224
     pw = min(width - 16, round(logical_w * scale))
     ph = min(round(height * 0.24), round(logical_h * scale))
@@ -310,25 +380,51 @@ def render_tab_ranked_board(
     tag_font = _font(px(11), bold=True)
 
     mode_label = '单双排战绩速览' if queue_id == 420 else ('灵活排位战绩速览' if queue_id == 440 else '排位战绩速览')
-    draw.text((px(16), px(9)), '蓝方阵容', font=head_font, fill=HEX_BLUE)
+    blue_title = '蓝方阵容'
+    red_title = '红方阵容'
+    blue_w = draw.textlength(blue_title, font=head_font)
+    draw.text((px(16), px(9)), blue_title, font=head_font, fill=HEX_BLUE)
     tw = draw.textlength(mode_label, font=head_font)
     draw.text(((img_w - tw) / 2, px(9)), mode_label, font=head_font, fill=HEX_BORDER_GOLD)
-    rw = draw.textlength('红方阵容', font=head_font)
-    draw.text((img_w - px(16) - rw, px(9)), '红方阵容', font=head_font, fill=HEX_RED)
+    rw = draw.textlength(red_title, font=head_font)
+    draw.text((img_w - px(16) - rw, px(9)), red_title, font=head_font, fill=HEX_RED)
+
+    # Team visible equipment gold totals placed cleanly beside each side label (zero overlap with center title)
+    mid_x = img_w // 2
+    if has_gold and isinstance(item_gold, dict):
+        order_g = int(item_gold.get('orderTotal') or 0)
+        chaos_g = int(item_gold.get('chaosTotal') or 0)
+        if order_g > 0 or chaos_g > 0:
+            blue_col = (242, 212, 130, 255) if order_g >= chaos_g + 500 else HEX_MUTED
+            red_col = (242, 212, 130, 255) if chaos_g >= order_g + 500 else HEX_MUTED
+            b_txt = f'装备 {format_gold_compact(order_g)}'
+            r_txt = f'装备 {format_gold_compact(chaos_g)}'
+            r_gold_w = draw.textlength(r_txt, font=row_font)
+            draw.text((px(16) + blue_w + px(14), px(10)), b_txt, font=row_font, fill=blue_col)
+            draw.text((img_w - px(16) - rw - px(14) - r_gold_w, px(10)), r_txt, font=row_font, fill=red_col)
+
     draw.line((px(12), px(32), img_w - px(12), px(32)), fill=HEX_RULE, width=1)
     # Center vertical divider
-    mid_x = img_w // 2
     draw.line((mid_x, px(36), mid_x, img_h - px(10)), fill=HEX_RULE, width=1)
 
-    def _draw_side(players: list[dict[str, Any]], x_start: int, col_w: int) -> None:
+    def _draw_side(
+        players: list[dict[str, Any]],
+        opponents: list[dict[str, Any]],
+        team_key: str,
+        opp_team_key: str,
+        x_start: int,
+        col_w: int,
+    ) -> None:
         row_h = px(35)
         y0 = px(38)
         avatar_sz = max(14, px(26))
+        gold_col_w = px(48) if has_gold else 0
         for idx in range(5):
             y = y0 + idx * row_h
             p = players[idx] if idx < len(players) else None
             if p is None:
                 continue
+            opp = _find_lane_opponent(p, opponents, idx)
             is_self = bool(p.get('isSelf'))
             if is_self:
                 draw.rounded_rectangle((x_start + px(4), y + px(1), x_start + col_w - px(6), y + row_h - px(2)),
@@ -344,6 +440,16 @@ def render_tab_ranked_board(
 
             tx = ax + avatar_sz + px(8)
             ty = y + (row_h - px(14)) // 2
+
+            # Always render visible item gold column even if ranked stats are hidden!
+            if has_gold:
+                my_g = _player_visible_gold(p, team_key, item_gold)
+                opp_g = _player_visible_gold(opp, opp_team_key, item_gold)
+                g_txt = format_gold_compact(my_g) if my_g is not None else '—'
+                gw = draw.textlength(g_txt, font=num_font)
+                draw.text((x_start + col_w - px(12) - gw, ty), g_txt,
+                          font=num_font, fill=_gold_value_color(my_g, opp_g))
+
             if p.get('status') != 'ok':
                 draw.text((tx, ty), '隐藏/暂无', font=row_font, fill=HEX_MUTED)
                 continue
@@ -356,27 +462,28 @@ def render_tab_ranked_board(
             wr_txt = f'{wr * 100:.0f}%' if wr is not None else '—'
             games_n = primary.get('games') or p.get('recentGames') or 0
             wr_full = f'{wr_txt}({games_n}场)' if games_n > 0 else '—'
-            draw.text((x_start + px(176), ty), wr_full, font=num_font, fill=wr_color(wr))
+            draw.text((x_start + px(170), ty), wr_full, font=row_font, fill=wr_color(wr))
 
             kda = p.get('kda')
             kda_txt = f'KDA {kda:.1f}' if kda is not None else 'KDA —'
-            draw.text((x_start + px(274), ty), kda_txt, font=num_font, fill=HEX_IVORY)
+            draw.text((x_start + px(266), ty), kda_txt, font=num_font, fill=HEX_IVORY)
 
             champ_g = int(p.get('champGames') or 0)
             champ_wr = p.get('champWinRate')
             champ_txt = f'英雄 {champ_wr * 100:.0f}%/{champ_g}' if (champ_g > 0 and champ_wr is not None) else ''
             if champ_txt:
-                draw.text((x_start + px(352), ty), champ_txt, font=tag_font, fill=HEX_MUTED)
+                draw.text((x_start + px(342), ty), champ_txt, font=tag_font, fill=HEX_MUTED)
 
             streak = p.get('streakTag') or ''
             if streak:
                 s_col = HEX_POS if '连胜' in streak else HEX_NEG
                 sw = draw.textlength(streak, font=tag_font)
-                draw.text((x_start + col_w - px(12) - sw, ty), streak, font=tag_font, fill=s_col)
+                right_edge = x_start + col_w - px(12) - (gold_col_w + px(6) if has_gold else 0)
+                draw.text((right_edge - sw, ty), streak, font=tag_font, fill=s_col)
 
     half_w = mid_x - px(4)
-    _draw_side(team_one, px(4), half_w)
-    _draw_side(team_two, mid_x + px(4), img_w - mid_x - px(8))
+    _draw_side(team_one, team_two, 'ORDER', 'CHAOS', px(4), half_w)
+    _draw_side(team_two, team_one, 'CHAOS', 'ORDER', mid_x + px(4), img_w - mid_x - px(8))
 
     anchor_x = (width - img_w) // 2
     anchor_y = max(4, round(height * 0.012))

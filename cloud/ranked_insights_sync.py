@@ -1,0 +1,275 @@
+"""Offline dual-source ranked insights & static item prices snapshot builder.
+
+Usage:
+  python cloud/ranked_insights_sync.py --out mvp-src/data/ranked-insights-dual.json --cache-dir build/cache-insights
+
+Data sources (100% offline build-time only; runtime is purely local read-only):
+  - QQ 101 `champDetail_{id}.js`: lane solo-kill share (`ikillrate`, empirically verified as
+    championid1's solo-kill share vs championid2) + `winrate_flow_playtime` (when populated)
+  - OP.GG `/api/{region}/champions/ranked/{id}/{position}`: `game_lengths` winrate curve
+  - CommunityDragon `v1/champions/{id}.json` + `v1/items.json`: 173-champion comp tags
+    (`damage`, `frontline`, `engage`) + static `{itemId: totalGold}` price table
+
+Features:
+  - Polite concurrency limit (1..4 workers), jittered pacing, exponential backoff on 429/5xx
+  - Local resumable checkpoint cache (`--cache-dir`)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if not any(Path(p).name == 'vision' for p in sys.path if p) and str(ROOT / 'src') not in sys.path:
+    sys.path.append(str(ROOT / 'src'))
+if str(ROOT / 'cloud') not in sys.path:
+    sys.path.append(str(ROOT / 'cloud'))
+
+from ranked_counter_data import (
+    CANONICAL_LANES,
+    DEFAULT_OPGG_REGION,
+    DEFAULT_OPGG_TIER,
+    LANE_TO_OPGG,
+    load_counter_snapshot,
+    parse_opgg_ranked_overview,
+)
+from ranked_counter_sync import (
+    OPGG_RANKED_URL,
+    QQ101_DETAIL_URL,
+    PoliteHttpFetcher,
+    fetch_qq101_champion_ids,
+    write_snapshot_atomic,
+)
+from ranked_insights import (
+    build_insights_snapshot,
+    classify_champion_tags,
+    extract_item_prices,
+    fuse_time_curves,
+    parse_opgg_game_lengths,
+    parse_qq101_insights,
+)
+
+OPGG_CHAMPION_LANE_URL = 'https://lol-api-champion.op.gg/api/{region}/champions/ranked/{id}/{position}'
+CDRAGON_BASE = 'https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/'
+CDRAGON_CHAMPION_URL = CDRAGON_BASE + 'v1/champions/{id}.json'
+CDRAGON_ITEMS_URL = CDRAGON_BASE + 'v1/items.json'
+
+
+def sync_ranked_insights(
+    *,
+    region: str = DEFAULT_OPGG_REGION,
+    tier: str = DEFAULT_OPGG_TIER,
+    champion_ids: list[int] | None = None,
+    min_solo_games: int = 10,
+    workers: int = 4,
+    delay: float = 0.08,
+    cache_dir: Path | None = None,
+    fetcher: PoliteHttpFetcher | None = None,
+) -> dict[str, Any]:
+    """Sync dual-source ranked insights (soloKills, playtime curves, comp tags, itemPrices)."""
+    http = fetcher or PoliteHttpFetcher(delay=delay, cache_dir=cache_dir)
+    max_workers = max(1, min(workers, 4))
+    query = f'?tier={urllib.parse.quote(tier)}' if tier else ''
+
+    # 1. Fetch OP.GG ranked overview & static CommunityDragon items.json.
+    overview_url = OPGG_RANKED_URL.format(region=urllib.parse.quote(region)) + query
+    overview_text = http.get_text(overview_url, cache_key=f'opgg_{region}_{tier}_overview.json')
+    overview: dict[int, dict[str, Any]] = {}
+    patch = ''
+    if overview_text:
+        overview_doc = json.loads(overview_text)
+        patch = str((overview_doc.get('meta') or {}).get('version') or '')
+        overview = parse_opgg_ranked_overview(overview_doc)
+
+    items_text = http.get_text(CDRAGON_ITEMS_URL, cache_key='cdragon_items.json')
+    item_prices = extract_item_prices(json.loads(items_text)) if items_text else {}
+
+    # 2. Collect full 173-champion roster.
+    counter_snap = load_counter_snapshot('dual')
+    counter_champs = counter_snap.get('champions') or {}
+    if champion_ids:
+        target_ids = sorted(set(champion_ids))
+    else:
+        qq_ids = fetch_qq101_champion_ids(http)
+        target_ids = sorted(
+            set(overview)
+            | {int(k) for k in counter_champs if str(k).isdigit()}
+            | set(qq_ids)
+        )
+    if not target_ids:
+        raise RuntimeError('No champion IDs available for ranked insights sync')
+
+    # 3. Fetch QQ 101 champDetail_{id}.js concurrently.
+    qq_by_champ: dict[int, dict[str, Any]] = {}
+
+    def _one_qq(cid: int) -> tuple[int, dict[str, Any]]:
+        url = QQ101_DETAIL_URL.format(id=cid)
+        text = http.get_text(url, cache_key=f'qq101_champ_{cid}.js')
+        if not text:
+            return cid, {'id': cid, 'patch': '', 'lanes': {}}
+        try:
+            return cid, parse_qq101_insights(cid, text, min_games=min_solo_games)
+        except (ValueError, KeyError, TypeError):
+            return cid, {'id': cid, 'patch': '', 'lanes': {}}
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for fut in as_completed([pool.submit(_one_qq, cid) for cid in target_ids]):
+            cid, parsed = fut.result()
+            if not patch and parsed.get('patch'):
+                patch = str(parsed['patch'])
+            qq_by_champ[cid] = parsed
+
+    # 4. Fetch CommunityDragon v1/champions/{id}.json concurrently for comp tags.
+    tags_by_champ: dict[int, dict[str, Any]] = {}
+
+    def _one_cdragon(cid: int) -> tuple[int, dict[str, Any]]:
+        url = CDRAGON_CHAMPION_URL.format(id=cid)
+        text = http.get_text(url, cache_key=f'cdragon_champ_{cid}.json')
+        doc = json.loads(text) if text else None
+        return cid, classify_champion_tags(doc, champion_id=cid)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for fut in as_completed([pool.submit(_one_cdragon, cid) for cid in target_ids]):
+            cid, tags = fut.result()
+            tags_by_champ[cid] = tags
+
+    # 5. Determine (championId, lane) pairs to query on OP.GG for game_lengths curves.
+    op_tasks: list[tuple[int, str]] = []
+    seen_tasks: set[tuple[int, str]] = set()
+    primary_lanes: dict[int, str] = {}
+
+    for cid in target_ids:
+        ov_lanes = (overview.get(cid) or {}).get('lanes') or {}
+        cnt_lanes = (counter_champs.get(str(cid)) or {}).get('lanes') or {}
+        qq_lanes = (qq_by_champ.get(cid) or {}).get('lanes') or {}
+
+        role_scores: dict[str, float] = {}
+        for ln, info in cnt_lanes.items():
+            if ln in CANONICAL_LANES and isinstance(info, dict):
+                role_scores[ln] = max(role_scores.get(ln, 0.0), float(info.get('roleRate') or 0.0))
+        for ln, info in ov_lanes.items():
+            if ln in CANONICAL_LANES and isinstance(info, dict):
+                role_scores[ln] = max(role_scores.get(ln, 0.0), float(info.get('roleRate') or 0.0))
+        if role_scores:
+            primary_lanes[cid] = max(
+                role_scores,
+                key=lambda ln: (role_scores[ln], -CANONICAL_LANES.index(ln)),
+            )
+
+        candidate_lanes = set(ov_lanes) | set(cnt_lanes)
+        if not candidate_lanes:
+            candidate_lanes = set(qq_lanes) or {'middle'}
+        for lane in sorted(candidate_lanes, key=lambda x: CANONICAL_LANES.index(x) if x in CANONICAL_LANES else 99):
+            if lane in LANE_TO_OPGG and (cid, lane) not in seen_tasks:
+                seen_tasks.add((cid, lane))
+                op_tasks.append((cid, lane))
+
+    op_curves: dict[tuple[int, str], dict[str, float]] = {}
+
+    def _one_opgg(cid: int, lane: str) -> tuple[tuple[int, str], dict[str, float] | None]:
+        op_pos = LANE_TO_OPGG[lane]
+        url = OPGG_CHAMPION_LANE_URL.format(
+            region=urllib.parse.quote(region),
+            id=cid,
+            position=op_pos,
+        ) + query
+        text = http.get_text(url, cache_key=f'opgg_{region}_{tier}_{cid}_{op_pos}_runes.json')
+        if not text:
+            return (cid, lane), None
+        try:
+            return (cid, lane), parse_opgg_game_lengths(json.loads(text))
+        except (ValueError, KeyError, TypeError):
+            return (cid, lane), None
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for fut in as_completed([pool.submit(_one_opgg, cid, lane) for cid, lane in op_tasks]):
+            key, curve = fut.result()
+            if curve:
+                op_curves[key] = curve
+
+    # 6. Merge QQ 101 + OP.GG curves + soloKills + CDragon comp tags for every champion.
+    champions_merged: dict[int, dict[str, Any]] = {}
+    for cid in target_ids:
+        qq_lanes = (qq_by_champ.get(cid) or {}).get('lanes') or {}
+        op_lanes_for_champ = {lane: curve for (c, lane), curve in op_curves.items() if c == cid}
+        all_lanes = sorted(
+            set(qq_lanes) | set(op_lanes_for_champ),
+            key=lambda x: CANONICAL_LANES.index(x) if x in CANONICAL_LANES else 99,
+        )
+        lanes_out: dict[str, dict[str, Any]] = {}
+        for lane in all_lanes:
+            ql = qq_lanes.get(lane) or {}
+            fused_curve = fuse_time_curves(ql.get('curve'), op_lanes_for_champ.get(lane))
+            solo_kills = ql.get('soloKills') or {}
+            if fused_curve or solo_kills:
+                lane_obj: dict[str, Any] = {}
+                if fused_curve:
+                    lane_obj['curve'] = fused_curve
+                if solo_kills:
+                    lane_obj['soloKills'] = solo_kills
+                lanes_out[lane] = lane_obj
+
+        pref_lane = primary_lanes.get(cid)
+        if pref_lane not in lanes_out and lanes_out:
+            pref_lane = next(iter(lanes_out))
+        champions_merged[cid] = {
+            'id': cid,
+            'primaryLane': pref_lane,
+            'tags': tags_by_champ.get(cid) or {'damage': 'ad', 'frontline': False, 'engage': False},
+            'lanes': lanes_out,
+        }
+
+    return build_insights_snapshot(
+        champions_merged,
+        item_prices=item_prices,
+        patch=patch or str(counter_snap.get('patch') or ''),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Sync offline dual-source ranked insights & item prices')
+    parser.add_argument('--region', default=DEFAULT_OPGG_REGION, help='OP.GG region (default: kr)')
+    parser.add_argument('--tier', default=DEFAULT_OPGG_TIER, help='OP.GG tier (default: emerald_plus)')
+    parser.add_argument('--min-solo-games', type=int, default=10, help='Minimum matchup games for solo-kill rate')
+    parser.add_argument('--workers', type=int, default=4, help='Polite concurrency cap (1..4)')
+    parser.add_argument('--delay', type=float, default=0.06, help='Polite delay between HTTP requests')
+    parser.add_argument('--cache-dir', type=Path, default=None, help='Resumable checkpoint cache directory')
+    parser.add_argument('--champions', default='', help='Optional comma-separated champion ID subset')
+    parser.add_argument('--out', type=Path, default=ROOT / 'mvp-src/data/ranked-insights-dual.json',
+                        help='Output compact JSON path')
+    args = parser.parse_args(argv)
+
+    champ_ids = [int(p.strip()) for p in args.champions.split(',') if p.strip().isdigit()] or None
+    snapshot = sync_ranked_insights(
+        region=args.region,
+        tier=args.tier,
+        champion_ids=champ_ids,
+        min_solo_games=args.min_solo_games,
+        workers=args.workers,
+        delay=args.delay,
+        cache_dir=args.cache_dir,
+    )
+    write_snapshot_atomic(args.out, snapshot)
+    champs = snapshot['champions']
+    curve_lanes = sum(
+        1 for c in champs.values() for l in (c.get('lanes') or {}).values() if l.get('curve')
+    )
+    solo_pairs = sum(
+        len(l.get('soloKills') or {}) for c in champs.values() for l in (c.get('lanes') or {}).values()
+    )
+    print(
+        f"Wrote ranked insights snapshot: {len(champs)} champions, {curve_lanes} curves, "
+        f"{solo_pairs} soloKill pairs, {len(snapshot.get('itemPrices') or {})} item prices, "
+        f"{args.out.stat().st_size / 1024:.1f} KB -> {args.out}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -167,6 +167,15 @@ ULW_ALPHA, AC_SRC_ALPHA, AC_SRC_OVER = 0x02, 0x01, 0x00
 KEEP_TOP_S, GUARD_S = 0.5, 2.0
 MAX_SHOW_S = 0.0          # 0 = 不自动收起; 只有 close/game_end (选完了) 才消失
 BG = (9, 20, 27)
+RANKED_BP_VIEWS = (
+    'ranked-bp-left',
+    'ranked-bp-right',
+    'ranked-bp-dropdown',
+    'ranked-bp-runes',
+    'ranked-bp-rune-tip',
+    'ranked-bp-comp',
+    'ranked-bp-bans',
+)
 _class_seq = [0]
 _panels = []
 
@@ -564,12 +573,29 @@ class Panel:
             return []
         return pending
 
+    def owns_hwnd(self, hwnd):
+        """True if `hwnd` is this panel window or one of its interactive hotspot controls."""
+        return bool(hwnd and (hwnd == self.hwnd or hwnd in self._controls))
+
+    def _focus_matches_game(self, fg):
+        if not self.game or not fg:
+            return False
+        if fg == self.game:
+            return True
+        if getattr(self, 'target_kind', None) == 'client' and getattr(self, 'view_kind', None) in RANKED_BP_VIEWS:
+            return any(
+                p.visible and p.game == self.game and p.owns_hwnd(fg)
+                for p in _panels
+                if getattr(p, 'view_kind', None) in RANKED_BP_VIEWS
+            )
+        return False
+
     def _accepts_clicks(self):
         if not self.visible:
             return False
         if self.backgrounded:
             return self._background_draft_controls()
-        return not self.over_game or (self.game and foreground() == self.game)
+        return not self.over_game or (self.game and self._focus_matches_game(foreground()))
 
     def _background_draft_controls(self):
         return getattr(self,'target_kind',None) == 'client' and getattr(self,'view_kind',None) in ('draft', 'draft-right', 'strategy')
@@ -743,7 +769,8 @@ class Panel:
         """
         anchor=getattr(self,'inline_anchor',None)
         if anchor is not None and (getattr(self,'target_kind','game')=='game'
-                                   or getattr(self,'view_kind',None) in ('draft','draft-bench','draft-right','ranked-bp-left','ranked-bp-right')):
+                                   or getattr(self,'view_kind',None) in ('draft','draft-bench','draft-right',
+                                                                         *RANKED_BP_VIEWS)):
             rect=getattr(self,'target_rect',None)
             if rect:return rect[0]+anchor[0],rect[1]+anchor[1]
         from overlay_policy import panel_position
@@ -777,7 +804,8 @@ class Panel:
             if self.backgrounded and self.pos == self.place(*image.size) and self.update_retained_image(image):
                 return True
             return self.show_image(image, persistent=True) and self.visible
-        if self.visible and not self.backgrounded and self.game == self.target_hwnd and self.size == image.size:
+        if (self.visible and not self.backgrounded and self.game == self.target_hwnd
+                and self.size == image.size and not self._controls):
             self.pos = self.place(*image.size)
             self._upload(image)
             return (_topmost(self.hwnd) and self._above_game()) or self._present_foreground()
@@ -785,7 +813,7 @@ class Panel:
 
     def _present_foreground(self):
         # Keep the bitmap pending until Win32 actually promotes the layered window.
-        if self.over_game and self.game and foreground() != self.game:
+        if self.over_game and self.game and not self._focus_matches_game(foreground()):
             return False
         if (not u32.SetWindowPos(self.hwnd, HWND_TOPMOST, *self.pos, *self.size,
                                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)
@@ -795,7 +823,7 @@ class Panel:
 
     def keep_above(self, other):
         """Restore the small numerator above its backing text after a HUD refresh."""
-        if not other or foreground()!=self.target_hwnd:
+        if not other or (foreground() != self.target_hwnd and not self._focus_matches_game(foreground())):
             return
         window = u32.GetWindow(self.hwnd, 3)  # GW_HWNDPREV
         seen = set()
@@ -834,15 +862,15 @@ class Panel:
                 or (self._game_cursor and self._game_cursor[0] != self._painted_owner)):
             self._game_cursor = None
         self._painted_bounds = getattr(self, 'target_rect', None) or window_bounds(self.game)
-        passive = bool(self.over_game and self.game and self.game != fg_before)
+        passive = bool(self.over_game and self.game and not self._focus_matches_game(fg_before))
         if passive and not self._passive_game_visible():
             self.hide()
             return False
         old_pos = self.pos
         self.size = img.size
         self.pos = self.place(*img.size)
-        # A tooltip redraw must not tear down a live button or cancel its click.
-        stable_buttons = (self.preserve_game_cursor and self.visible and not passive
+        # A tooltip or hover redraw must not tear down a live button or cancel its click.
+        stable_buttons = (bool(hotspots) and self.visible and not passive
                           and previous_owner == self._painted_owner and old_pos == self.pos and self._controls
                           and dict(self._controls.values()) == hotspots)
         # Read before retiring the old buttons. During the gap Windows can
@@ -855,7 +883,7 @@ class Panel:
         if self._controls and not stable_buttons:
             self._hide_controls()
         self._upload(img)
-        self.hidden_by_focus = bool(self.over_game and self.game and foreground() != self.game)
+        self.hidden_by_focus = bool(self.over_game and self.game and not self._focus_matches_game(foreground()))
         if self.hidden_by_focus:
             # Focus can change while a bitmap is painted. Revalidate immediately
             # before showing it behind the user's active application.
@@ -912,9 +940,11 @@ class Panel:
         """盖在游戏上时每秒看一眼: 面板真的画出来了吗。连续两次看不到就停用, 不反复弹。"""
         # Draft bench readings are transparent lettering over the native portraits.
         # They deliberately have no solid panel background to sample.
-        if (getattr(self, 'view_kind', None) in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks',
-                                                 'loading-reading', 'ranked-bp-left', 'ranked-bp-right',
-                                                 'ranked-loading', 'ranked-tab') or not self.over_game
+        view_kind = getattr(self, 'view_kind', None) or ''
+        if (view_kind in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks',
+                          'loading-reading')
+                or str(view_kind).startswith('ranked-')
+                or not self.over_game
                 or self.disabled or now < self.last_check or not HEAVY_WORK.allow()):
             return
         self.last_check = now + 1.0
@@ -1025,7 +1055,7 @@ class Panel:
             game = self.game or find_game()[0]
             fg = foreground()
             # 只要没选完就一直挂着: 别人挡在前面时先收起来 (不让面板压着别人的窗口), 回到游戏立刻贴回去
-            if game and (fg != game or u32.IsIconic(game)):
+            if game and (not self._focus_matches_game(fg) or u32.IsIconic(game)):
                 self._game_cursor = None
                 if allow_background and self._retain_background(game):
                     return

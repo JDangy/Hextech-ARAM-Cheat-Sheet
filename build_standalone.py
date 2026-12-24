@@ -28,10 +28,25 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_stats.py',
     'mvp/vision/ranked_stats_views.py',
     'mvp/vision/ranked_bp_overlay.py',
+    'mvp/vision/ranked_runes.py',
+    'mvp/vision/ranked_rune_overlay.py',
+    'mvp/vision/ranked_insights.py',
+    'mvp/vision/ranked_comp_overlay.py',
+    'mvp/vision/ranked_matchup_overlay.py',
+    'mvp/vision/ranked_ledger.py',
+    'mvp/vision/ranked_ban_overlay.py',
     'mvp/data/ranked-counters-dual.json',
     'mvp/data/ranked-counters-qq101.json',
     'mvp/data/ranked-counters-opgg.json',
+    'mvp/data/ranked-runes-dual.json',
+    'mvp/data/ranked-insights-dual.json',
 })
+RANKED_PERK_ICON_PATTERN = re.compile(r'^mvp/assets/perks/[0-9]+\.png$')
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+def is_ranked_addition(name):
+    return name in RANKED_ADDITIONS or bool(RANKED_PERK_ICON_PATTERN.fullmatch(name))
 APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
 CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
@@ -50,8 +65,12 @@ def sources():
         ('src', 'mvp/vision', ('.py', '.manifest', '.ps1')),
         ('mvp-src', 'mvp', ('.js', '.json')),
         ('mvp-src/data', 'mvp/data', ('.js', '.json')),
+        ('mvp-src/assets/perks', 'mvp/assets/perks', ('.png',)),
     ):
-        for p in (ROOT / folder).iterdir():
+        root_dir = ROOT / folder
+        if not root_dir.is_dir():
+            continue
+        for p in root_dir.iterdir():
             if p.is_file() and p.suffix in kinds:
                 mapping[dest + '/' + p.name] = p
     return mapping
@@ -73,12 +92,13 @@ def check_paths(archive, replacements, seed_sha256):
             if name.endswith(('.py', '.ps1', '.js', '.manifest')) and name not in replacements:
                 raise ValueError('Missing source for ' + name)
     missing = set(replacements) - set(records)
-    allowed = set(RANKED_ADDITIONS)
+    allowed_exact = set(RANKED_ADDITIONS)
     # 0.1.87 adds one Python module to the otherwise compatible 0.1.86 payload.
     if seed_sha256 == SEED_086:
-        allowed.add(RESOURCE_UPDATE)
-    if missing and not missing <= allowed:
-        raise ValueError('Use the matching release for these sources: ' + ', '.join(sorted(missing)))
+        allowed_exact.add(RESOURCE_UPDATE)
+    disallowed = {name for name in missing if name not in allowed_exact and not is_ranked_addition(name)}
+    if disallowed:
+        raise ValueError('Use the matching release for these sources: ' + ', '.join(sorted(disallowed)))
     return manifest, missing
 
 
@@ -106,6 +126,10 @@ def rebuild_payload(image, work, seed_sha256):
                 data = files[name].read_bytes()
                 if name.endswith('.py'):
                     compile(data, name, 'exec')
+                elif name.endswith('.json'):
+                    json.loads(data)
+                elif name.endswith('.png') and not data.startswith(PNG_MAGIC):
+                    raise ValueError('Invalid PNG asset ' + name)
                 entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
             if name == 'resources/logo.ico':
                 (work / 'logo.ico').write_bytes(data)
@@ -118,6 +142,8 @@ def rebuild_payload(image, work, seed_sha256):
                 compile(data, name, 'exec')
             elif name.endswith('.json'):
                 json.loads(data)
+            elif name.endswith('.png') and not data.startswith(PNG_MAGIC):
+                raise ValueError('Invalid PNG asset ' + name)
             manifest['files'].append({'path': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
             dst.writestr(name, data, zipfile.ZIP_ZSTANDARD, compresslevel=8)
         dst.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2),

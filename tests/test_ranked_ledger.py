@@ -1,0 +1,781 @@
+"""Comprehensive offline unit tests for the pure-local Ranked 14-minute laning ledger,
+personal recommended Ban capsule, BP matchup micro-tags, and strict zero-in-game-I/O guarantees.
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+import sys
+import tempfile
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if not any(Path(p).name == 'vision' for p in sys.path):
+    sys.path.append(str(ROOT / 'src'))
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+import build_standalone
+import ranked_ban_overlay as ban_ui
+import ranked_bp_overlay as bp_ui
+import ranked_ledger as rl
+import ranked_stats as rs
+
+PUUID_ME = '11111111-1111-1111-1111-111111111111'
+PUUID_EN = '22222222-2222-2222-2222-222222222222'
+
+
+def _make_game(
+    game_id: int,
+    *,
+    queue_id: int = 420,
+    game_creation: int = 1_700_000_000_000,
+    game_duration: int = 1800,
+    patch: str = '16.8.123.456',
+    my_champ: int = 122,
+    enemy_champ: int = 114,
+    my_lane: str = 'TOP',
+    enemy_lane: str = 'TOP',
+    win: bool = True,
+    my_timeline: dict | None = None,
+    en_timeline: dict | None = None,
+    my_gold_total: int = 12000,
+    en_gold_total: int = 10500,
+    my_cs_total: int = 210,
+    en_cs_total: int = 180,
+    early_surrender: bool = False,
+) -> dict:
+    my_p = {
+        'participantId': 1,
+        'teamId': 100,
+        'puuid': PUUID_ME,
+        'championId': my_champ,
+        'individualPosition': my_lane,
+        'teamPosition': my_lane,
+        'stats': {
+            'win': win,
+            'goldEarned': my_gold_total,
+            'totalMinionsKilled': my_cs_total,
+            'neutralMinionsKilled': 0,
+            'gameEndedInEarlySurrender': early_surrender,
+        },
+        'timeline': my_timeline or {},
+    }
+    en_p = {
+        'participantId': 6,
+        'teamId': 200,
+        'puuid': PUUID_EN,
+        'championId': enemy_champ,
+        'individualPosition': enemy_lane,
+        'teamPosition': enemy_lane,
+        'stats': {
+            'win': not win,
+            'goldEarned': en_gold_total,
+            'totalMinionsKilled': en_cs_total,
+            'neutralMinionsKilled': 0,
+            'gameEndedInEarlySurrender': early_surrender,
+        },
+        'timeline': en_timeline or {},
+    }
+    return {
+        'gameId': game_id,
+        'queueId': queue_id,
+        'gameCreation': game_creation,
+        'gameDuration': game_duration,
+        'gameVersion': patch,
+        'participants': [my_p, en_p],
+        'participantIdentities': [
+            {'participantId': 1, 'player': {'puuid': PUUID_ME}},
+            {'participantId': 6, 'player': {'puuid': PUUID_EN}},
+        ],
+    }
+
+
+def _make_timeline(
+    *,
+    my_gold_14: int = 5600,
+    en_gold_14: int = 4400,
+    my_cs_14: int = 112,
+    en_cs_14: int = 90,
+    my_xp_14: int = 6200,
+    en_xp_14: int = 5400,
+    events: list[dict] | None = None,
+    frame_count: int = 16,
+) -> dict:
+    frames = []
+    for minute in range(frame_count):
+        ev_list = []
+        if minute == 10 and events:
+            ev_list = list(events)
+        if minute == 14 or (frame_count <= 14 and minute == frame_count - 1):
+            pframes = {
+                '1': {'participantId': 1, 'totalGold': my_gold_14, 'minionsKilled': my_cs_14, 'jungleMinionsKilled': 0, 'xp': my_xp_14},
+                '6': {'participantId': 6, 'totalGold': en_gold_14, 'minionsKilled': en_cs_14, 'jungleMinionsKilled': 0, 'xp': en_xp_14},
+            }
+        else:
+            pframes = {
+                '1': {'participantId': 1, 'totalGold': minute * 300, 'minionsKilled': minute * 7, 'jungleMinionsKilled': 0, 'xp': minute * 400},
+                '6': {'participantId': 6, 'totalGold': minute * 300, 'minionsKilled': minute * 7, 'jungleMinionsKilled': 0, 'xp': minute * 400},
+            }
+        frames.append({'timestamp': minute * 60_000, 'participantFrames': pframes, 'events': ev_list})
+    return {'frames': frames}
+
+
+class LaningMetricExtractionTests(unittest.TestCase):
+    def test_l1_exact_14m_frames_and_kill_cutoff(self):
+        game = _make_game(1001, win=False, my_champ=122, enemy_champ=114)
+        tl = _make_timeline(
+            my_gold_14=5600, en_gold_14=4400,
+            my_cs_14=112, en_cs_14=90,
+            my_xp_14=6200, en_xp_14=5400,
+            events=[
+                # Pre-14m solo kill by me (included)
+                {'type': 'CHAMPION_KILL', 'timestamp': 360_000, 'killerId': 1, 'victimId': 6, 'assistingParticipantIds': []},
+                # Pre-14m kill by me with assist (included)
+                {'type': 'CHAMPION_KILL', 'timestamp': 780_000, 'killerId': 1, 'victimId': 6, 'assistingParticipantIds': [2]},
+                # Pre-14m death by me (included)
+                {'type': 'CHAMPION_KILL', 'timestamp': 840_000, 'killerId': 6, 'victimId': 1, 'assistingParticipantIds': []},
+                # Post-14m (15:00 = 900,000ms) death MUST be ignored!
+                {'type': 'CHAMPION_KILL', 'timestamp': 900_000, 'killerId': 6, 'victimId': 1, 'assistingParticipantIds': []},
+            ],
+        )
+        rec = rl.extract_laning_14m_record(game, PUUID_ME, timeline=tl)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec['metric_source'], rl.METRIC_TIMELINE_FRAMES_14)
+        self.assertEqual(rec['my_lane'], 'top')
+        self.assertEqual(rec['win'], 0)
+        self.assertEqual(rec['gold_diff_14'], 1200.0)
+        self.assertEqual(rec['cs_diff_14'], 22.0)
+        self.assertEqual(rec['xp_diff_14'], 800.0)
+        self.assertEqual(rec['kills_14'], 2)
+        self.assertEqual(rec['deaths_14'], 1)
+        self.assertEqual(rec['enemy_deaths_14'], 2)
+        # Even though full game was lost (win=0), 14m lane_score_14 is strongly positive!
+        self.assertGreater(rec['lane_score_14'], 25.0)
+
+    def test_l2_weighted_14m_deltas_exact_formula(self):
+        # Exact formula: 10 * d("0-10") + 4 * d("10-20")
+        my_tl = {
+            'goldPerMinDeltas': {'0-10': 310.0, '10-20': 400.0},  # 3100 + 1600 = 4700
+            'csDiffPerMinDeltas': {'0-10': -1.2, '10-20': -2.0},  # -12 - 8 = -20
+            'xpDiffPerMinDeltas': {'0-10': -40.0, '10-20': -50.0},  # -400 - 200 = -600
+        }
+        en_tl = {
+            'goldPerMinDeltas': {'0-10': 350.0, '10-20': 450.0},  # 3500 + 1800 = 5300 -> diff = -600
+        }
+        game = _make_game(1002, win=True, my_timeline=my_tl, en_timeline=en_tl)
+        rec = rl.extract_laning_14m_record(game, PUUID_ME, timeline=None)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec['metric_source'], rl.METRIC_TIMELINE_DELTAS_14)
+        self.assertAlmostEqual(rec['gold_diff_14'], -600.0, places=1)
+        self.assertAlmostEqual(rec['cs_diff_14'], -20.0, places=1)
+        self.assertAlmostEqual(rec['xp_diff_14'], -600.0, places=1)
+        self.assertLess(rec['lane_score_14'], -10.0)
+
+    def test_l3_full_game_fallback_and_remake_non_ranked_filtering(self):
+        # 28-minute game -> scale_14 = 14 / 28 = 0.5
+        game = _make_game(
+            1003, game_duration=1680, my_gold_total=11000, en_gold_total=12200,
+            my_cs_total=180, en_cs_total=210,
+        )
+        rec = rl.extract_laning_14m_record(game, PUUID_ME, timeline=None)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec['metric_source'], rl.METRIC_FULL_GAME_FALLBACK)
+        self.assertAlmostEqual(rec['gold_diff_14'], -600.0, places=1)
+        self.assertAlmostEqual(rec['cs_diff_14'], -15.0, places=1)
+
+        # Non-ranked (ARAM 450) and remakes (<240s or early surrender) must return None.
+        self.assertIsNone(rl.extract_laning_14m_record(_make_game(1004, queue_id=450), PUUID_ME))
+        self.assertIsNone(rl.extract_laning_14m_record(_make_game(1005, game_duration=180), PUUID_ME))
+        self.assertIsNone(rl.extract_laning_14m_record(_make_game(1006, early_surrender=True), PUUID_ME))
+
+
+class LedgerStorageWindowDecayAndNemesisTests(unittest.TestCase):
+    def _rec(
+        self,
+        gid: int,
+        enemy: int,
+        *,
+        my_champ: int = 122,
+        lane: str = 'top',
+        win: int = 0,
+        gold: float = -600.0,
+        cs: float = -18.0,
+        xp: float = -400.0,
+        creation: int | None = None,
+        patch: str = '16.8',
+        source: str = rl.METRIC_TIMELINE_FRAMES_14,
+    ) -> dict:
+        return {
+            'game_id': gid,
+            'puuid': PUUID_ME,
+            'queue_id': 420,
+            'game_creation': creation if creation is not None else 1_700_000_000_000 + gid * 3_600_000,
+            'game_duration': 1800,
+            'patch': patch,
+            'my_champion_id': my_champ,
+            'my_lane': lane,
+            'enemy_champion_id': enemy,
+            'win': win,
+            'gold_diff_14': gold,
+            'cs_diff_14': cs,
+            'xp_diff_14': xp,
+            'kills_14': 0,
+            'deaths_14': 0,
+            'assists_14': 0,
+            'enemy_deaths_14': 0,
+            'lane_score_14': rl.compute_lane_score_14(gold, cs, xp),
+            'metric_source': source,
+        }
+
+    def test_sqlite_dedup_persistence_and_disentangled_loss_not_misclassified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'ledger.db'
+            store = rl.RankedLedgerStore(db)
+
+            # 1) Enemy 114 (Fiora): 4 games, genuine lane nemesis (-620g, -18cs, 1-3)
+            fiora_rows = [
+                self._rec(1, 114, win=0, gold=-650, cs=-20),
+                self._rec(2, 114, win=0, gold=-700, cs=-22),
+                self._rec(3, 114, win=1, gold=-500, cs=-14),
+                self._rec(4, 114, win=0, gold=-630, cs=-16),
+            ]
+            # 2) Enemy 86 (Garen): 5 games where player STOMPED lane (+1200g, +22cs) but LOST all 5 games due to team!
+            garen_rows = [
+                self._rec(10 + i, 86, win=0, gold=1200, cs=22, xp=700) for i in range(5)
+            ]
+            # 3) Enemy 164 (Camille): only 2 games (-900g) -> below strict min_games=3 floor -> MUST NOT appear!
+            camille_rows = [
+                self._rec(20, 164, win=0, gold=-900, cs=-25),
+                self._rec(21, 164, win=0, gold=-950, cs=-28),
+            ]
+
+            inserted_first = store.upsert_records(fiora_rows + garen_rows + camille_rows)
+            self.assertEqual(inserted_first, 11)
+            # Duplicate insert with same game_ids inserts 0 rows!
+            self.assertEqual(store.upsert_records(fiora_rows), 0)
+
+            # Re-open a fresh store instance on the same file to verify persistence across restarts!
+            store2 = rl.RankedLedgerStore(db)
+            bans = store2.query_personal_bans(PUUID_ME, 'top', banned_ids=(), limit=3, min_games=3)
+            self.assertEqual([b['championId'] for b in bans], [114])
+            self.assertLess(bans[0]['avgGoldDiff14'], -550)
+            # Garen (stomped lane +1200g despite 0-5 full-game record) MUST NOT be suggested as a nemesis ban!
+            self.assertNotIn(86, [b['championId'] for b in bans])
+            # Camille (<3 games) MUST NOT appear!
+            self.assertNotIn(164, [b['championId'] for b in bans])
+
+            # Real-time ban filtering removes Fiora when already banned.
+            self.assertEqual(store2.query_personal_bans(PUUID_ME, 'top', banned_ids={114}), [])
+
+            # Personal matchup query for Garen shows 'advantage' (+1200g) with honest 0-5 record!
+            garen_pm = store2.query_personal_matchup(PUUID_ME, 'top', 86, my_champ_id=122, min_games=3)
+            self.assertIsNotNone(garen_pm)
+            self.assertEqual(garen_pm['tone'], 'advantage')
+            self.assertEqual(garen_pm['tag'], '你14m +1200g · 0-5')
+
+            # Personal matchup query for Camille (<3 games) strictly returns None!
+            self.assertIsNone(store2.query_personal_matchup(PUUID_ME, 'top', 164, my_champ_id=122, min_games=3))
+
+            # Exact champion matchup preference vs lane fallback:
+            # Add 3 games playing Sett (875) vs Fiora (+400g) -> querying as Sett returns exact 'champion' scope,
+            # querying as Jax (24, 0 games vs Fiora) falls back to 'lane' scope!
+            store2.upsert_records([
+                self._rec(30 + i, 114, my_champ=875, win=1, gold=400, cs=12) for i in range(3)
+            ])
+            sett_vs_fiora = store2.query_personal_matchup(PUUID_ME, 'top', 114, my_champ_id=875, min_games=3)
+            self.assertEqual(sett_vs_fiora['scope'], 'champion')
+            self.assertEqual(sett_vs_fiora['tone'], 'advantage')
+            jax_vs_fiora = store2.query_personal_matchup(PUUID_ME, 'top', 114, my_champ_id=24, min_games=3)
+            self.assertEqual(jax_vs_fiora['scope'], 'lane')
+
+    def test_sliding_100_game_window_ignores_30_day_cutoff_and_applies_gentle_decay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rl.RankedLedgerStore(Path(tmp) / 'window.db')
+            # 3 old games from 90 DAYS ago (way past 30 days!) inside the recent 100-game window -> MUST STILL COUNT!
+            day_ms = 86_400_000
+            now_ms = 1_750_000_000_000
+            ancient_vs_teemo = [
+                self._rec(1 + i, 17, win=0, gold=-800, cs=-20, creation=now_ms - 90 * day_ms + i * 1000)
+                for i in range(3)
+            ]
+            # 60 filler games vs neutral champ (not negative)
+            filler = [
+                self._rec(100 + i, 54, win=1, gold=100, cs=2, xp=100, creation=now_ms - (80 - i) * day_ms)
+                for i in range(60)
+            ]
+            # Decay test vs Jax (24): 2 older games (-800g) + 2 very recent games (+800g) -> recent weight > older weight -> avg > 0!
+            jax_old = [
+                self._rec(200 + i, 24, win=0, gold=-800, cs=-20, xp=-500, creation=now_ms - 85 * day_ms + i * 1000)
+                for i in range(2)
+            ]
+            jax_recent = [
+                self._rec(300 + i, 24, win=1, gold=800, cs=20, xp=500, creation=now_ms - (2 - i) * 3_600_000)
+                for i in range(2)
+            ]
+            store.upsert_records(ancient_vs_teemo + filler + jax_old + jax_recent)
+
+            # Teemo from 90 days ago is within last 100 games -> shows up in bans!
+            bans = store.query_personal_bans(PUUID_ME, 'top', window_games=100, min_games=3)
+            self.assertIn(17, [b['championId'] for b in bans])
+            # Jax had equal magnitude old(-800) & recent(+800), so exponential recency decay makes weighted avg POSITIVE!
+            jax_pm = store.query_personal_matchup(PUUID_ME, 'top', 24, window_games=100, min_games=3)
+            self.assertGreater(jax_pm['avgGoldDiff14'], 0)
+            self.assertNotIn(24, [b['championId'] for b in bans])
+
+            # Now push 100 brand-new games -> the 90-day-old Teemo games slide cleanly OUT of the 100-game window!
+            newer = [
+                self._rec(500 + i, 54, win=1, gold=50, cs=1, xp=100, creation=now_ms + (i + 1) * 60_000)
+                for i in range(100)
+            ]
+            store.upsert_records(newer)
+            self.assertEqual(store.query_personal_bans(PUUID_ME, 'top', window_games=100, min_games=3), [])
+
+
+class PhaseGateZeroInGameIoAndAllowlistTests(unittest.TestCase):
+    def test_lcu_timeline_and_game_detail_readonly_allowlist(self):
+        # Valid pure-numeric GET paths
+        for ok_url in (
+            'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/1234567890',
+            'https://127.0.0.1:54321/lol-match-history/v1/games/987654321',
+            'https://127.0.0.1:54321/lol-summoner/v1/current-summoner',
+        ):
+            self.assertEqual(rs.validate_local_readonly_url(ok_url, 'GET'), ok_url)
+
+        # Illegal non-numeric / extra-segment / traversal / write methods MUST be rejected!
+        for bad_url in (
+            'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/',
+            'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/abc123',
+            'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/123/extra',
+            'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/123/../456',
+            'https://127.0.0.1:54321/lol-match-history/v1/games/not_digits',
+        ):
+            with self.assertRaises(ValueError, msg=bad_url):
+                rs.validate_local_readonly_url(bad_url, 'GET')
+
+        for method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            with self.assertRaises(ValueError):
+                rs.validate_local_readonly_url(
+                    'https://127.0.0.1:54321/lol-match-history/v1/game-timelines/123456',
+                    method,
+                )
+
+    def test_strict_zero_writes_and_zero_scans_in_progress_and_gamestart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'phase_gate.db'
+            store = rl.RankedLedgerStore(db)
+            now = [100.0]
+
+            game_end_payload = _make_game(8888, win=False, my_champ=122, enemy_champ=114)
+            tl_payload = _make_timeline(my_gold_14=4100, en_gold_14=4800, my_cs_14=85, en_cs_14=105)
+
+            fake_client = Mock()
+            fake_client.fetch_current_summoner.return_value = {'puuid': PUUID_ME}
+            fake_client.fetch_match_history_raw.return_value = {'games': {'games': [game_end_payload]}}
+            fake_client.fetch_game_detail.return_value = game_end_payload
+            fake_client.fetch_game_timeline.return_value = tl_payload
+
+            svc = rl.RankedLedgerService(
+                store=store,
+                client=fake_client,
+                backfill_interval=180.0,
+                clock=lambda: now[0],
+            )
+            try:
+                # 1. InProgress & GameStart & ChampSelect: STRICTLY 0 LCU calls and 0 DB writes!
+                for forbidden_phase in ('InProgress', 'GameStart', 'ChampSelect', 'Matchmaking'):
+                    res = svc.on_phase_update(forbidden_phase, enabled=True, wait=True)
+                    self.assertEqual(res, 'rejected_in_game')
+                self.assertFalse(db.exists(), 'SQLite DB must not even be created during InProgress/GameStart!')
+                fake_client.fetch_match_history_raw.assert_not_called()
+                fake_client.fetch_game_timeline.assert_not_called()
+
+                # Direct store.upsert_records with enforce_phase=True also blocks InProgress!
+                rec = rl.extract_laning_14m_record(game_end_payload, PUUID_ME, timeline=tl_payload)
+                self.assertEqual(store.upsert_records([rec], phase='InProgress', enforce_phase=True), 0)
+                self.assertFalse(db.exists())
+
+                # 2. Disabled toggle blocks sync even in Lobby / EndOfGame!
+                self.assertEqual(svc.on_phase_update('Lobby', enabled=False, wait=True), 'skipped_disabled')
+                self.assertFalse(db.exists())
+
+                # 3. EndOfGame: triggers single-match ingest ONCE, writes to SQLite, then deduplicates on repeat ticks!
+                self.assertEqual(svc.on_phase_update('EndOfGame', enabled=True, wait=True), 'endgame_sync')
+                self.assertTrue(db.is_file())
+                self.assertEqual(store.existing_game_ids(PUUID_ME), {8888})
+                calls_after_end = fake_client.fetch_match_history_raw.call_count
+                self.assertEqual(svc.on_phase_update('EndOfGame', enabled=True, wait=True), 'noop')
+                self.assertEqual(fake_client.fetch_match_history_raw.call_count, calls_after_end)
+
+                # 4. Lobby cold-start backfill runs once, then throttles within backfill_interval!
+                self.assertEqual(svc.on_phase_update('Lobby', enabled=True, wait=True), 'backfill_sync')
+                self.assertEqual(svc.on_phase_update('Lobby', enabled=True, wait=True), 'throttled')
+            finally:
+                svc.close()
+
+
+class BanOverlayMutualExclusionAndPackagingTests(unittest.TestCase):
+    def test_top_edge_mutual_exclusion_and_personal_ban_rendering(self):
+        bp_ban_phase = {
+            'isRanked': True, 'queueId': 420, 'timerPhase': 'BAN_PICK',
+            'hasPendingBans': True, 'bans': [], 'pickedIds': [],
+        }
+        bp_pick_done = {
+            'isRanked': True, 'queueId': 420, 'timerPhase': 'BAN_PICK',
+            'hasPendingBans': False, 'bans': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'pickedIds': [122, 114],
+        }
+        comp_inactive = {'active': False, 'pills': []}
+        comp_active = {'active': True, 'pills': [{'kind': 'damage', 'tone': 'warn', 'text': '⚠ 全物理(4AD)'}]}
+
+        # Ban phase + comp inactive -> show bans
+        self.assertTrue(ban_ui.should_show_personal_bans(bp_ban_phase, comp_inactive))
+        # Once comp triggers -> MUST yield immediately (never stack two rows!)
+        self.assertFalse(ban_ui.should_show_personal_bans(bp_ban_phase, comp_active))
+        # Once ban phase ends -> hide bans
+        self.assertFalse(ban_ui.should_show_personal_bans(bp_pick_done, comp_inactive))
+        # Disabled ledger -> hide bans
+        self.assertFalse(ban_ui.should_show_personal_bans(bp_ban_phase, comp_inactive, ledger_enabled=False))
+
+        # Empty nemeses -> render returns None (completely silent!)
+        self.assertIsNone(ban_ui.render_personal_ban_bar([], 'top'))
+
+        # Non-empty nemeses -> crisp top capsule with proper geometry clamping
+        bans = [
+            {'championId': 114, 'avgGoldDiff14': -620, 'goldLabel': '-620g', 'games': 5},
+            {'championId': 10, 'avgGoldDiff14': -480, 'goldLabel': '-480g', 'games': 4},
+            {'championId': 17, 'avgGoldDiff14': -390, 'goldLabel': '-390g', 'games': 3},
+        ]
+        img = ban_ui.render_personal_ban_bar(bans, 'top', scale=1.0)
+        self.assertIsNotNone(img)
+        self.assertTrue(34 <= img.height <= 50)
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        geo = ban_ui.compute_ban_bar_geometry(mon, (320, 180, 1600, 900), img.size)
+        self.assertEqual(geo['mode'], 'outer-top')
+        self.assertLess(geo['y'] + geo['height'], 180)
+
+    def test_enemy_slot_personal_matchup_micro_tag_renders_cleanly_within_card_bounds(self):
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        client = (320, 180, 1600, 900)
+        geo = bp_ui.compute_strip_geometry(mon, client, 'right')
+
+        slot_base = {
+            'slot': 0, 'championId': 114, 'locked': True, 'isSelf': False,
+            'lane': 'top', 'laneLabel': '上', 'isFlex': False,
+            'counters': [
+                {'championId': 54, 'delta': 0.041, 'consensus': True},
+                {'championId': 75, 'delta': 0.032, 'consensus': True},
+                {'championId': 122, 'delta': 0.018, 'consensus': False},
+            ],
+        }
+        img_plain = bp_ui.render_bp_counter_strip([slot_base], geo)
+        slot_with_disadv = dict(slot_base, personalMatchup={
+            'tone': 'disadvantage', 'tag': '你14m -620g · 1-4', 'games': 5,
+        })
+        slot_with_adv = dict(slot_base, personalMatchup={
+            'tone': 'advantage', 'tag': '你14m +540g · 4-1', 'games': 5,
+        })
+        img_disadv = bp_ui.render_bp_counter_strip([slot_with_disadv], geo)
+        img_adv = bp_ui.render_bp_counter_strip([slot_with_adv], geo)
+
+        # Strip dimensions remain identical (zero height bloat!), and tag pixels visibly render inside slot 0 band.
+        self.assertEqual(img_plain.size, img_disadv.size)
+        self.assertEqual(img_plain.size, img_adv.size)
+        self.assertNotEqual(img_plain.tobytes(), img_disadv.tobytes())
+        b0_top, b0_bot = geo['slotBands'][0]
+        disadv_pixels = list(img_disadv.crop((0, b0_top, img_disadv.width, b0_bot)).getdata())
+        adv_pixels = list(img_adv.crop((0, b0_top, img_adv.width, b0_bot)).getdata())
+        self.assertIn(bp_ui.HEX_LEDGER_TAG_STYLES['disadvantage'][1], disadv_pixels)
+        self.assertIn(bp_ui.HEX_LEDGER_TAG_STYLES['advantage'][1], adv_pixels)
+
+    def test_overlay_top_edge_mutual_exclusion_runtime_and_preference_sync(self):
+        stubs = {}
+        for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
+            if mod not in sys.modules:
+                m = types.ModuleType(mod)
+                if mod == 'cv2':
+                    m.setNumThreads = lambda *a: None
+                    m.error = RuntimeError
+                elif mod == 'mss.exception':
+                    m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+                elif mod == 'match_headliner':
+                    m.label = lambda *a, **kw: None
+                stubs[mod] = m
+
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmp:
+            import overlay
+            from playbook_overlay import GamePreferences, read_game_settings
+
+            # Preference default & override
+            self.assertTrue(GamePreferences().ranked_ledger_enabled)
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text(json.dumps({'ranked_ledger_enabled': False}), encoding='utf-8')
+            self.assertFalse(read_game_settings(cfg).ranked_ledger_enabled)
+
+            # Seed local SQLite ledger with 4 losing games vs Fiora (114) in top.
+            store = rl.RankedLedgerStore(Path(tmp) / 'runtime.db')
+            store.upsert_records([
+                {
+                    'game_id': 9000 + i, 'puuid': PUUID_ME, 'queue_id': 420,
+                    'game_creation': 1_750_000_000_000 + i * 1000, 'game_duration': 1800, 'patch': '16.8',
+                    'my_champion_id': 122, 'my_lane': 'top', 'enemy_champion_id': 114, 'win': 0,
+                    'gold_diff_14': -620.0, 'cs_diff_14': -18.0, 'xp_diff_14': -400.0,
+                    'kills_14': 0, 'deaths_14': 2, 'assists_14': 0, 'enemy_deaths_14': 0,
+                    'lane_score_14': -22.0, 'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+                }
+                for i in range(4)
+            ])
+            ledger_svc = rl.RankedLedgerService(store=store)
+            ledger_svc.set_local_puuid(PUUID_ME)
+
+            class _FakePanel:
+                def __init__(self, hwnd):
+                    self.hwnd = hwnd
+                    self._controls = {}
+                    self.visible = False
+                    self.desired = False
+                    self.last_img = None
+
+                def show_image(self, img, persistent=False, *, hotspots=None):
+                    self.visible = self.desired = True
+                    self.last_img = img
+                    return True
+
+                def show_decoration(self, img):
+                    self.visible = self.desired = True
+                    self.last_img = img
+                    return True
+
+                def keep_above(self, other):
+                    pass
+
+                def take_actions(self):
+                    return []
+
+                def hide(self):
+                    self.visible = self.desired = False
+
+            sh = object.__new__(overlay.Shower)
+            sh.settings = GamePreferences(
+                ranked_bp_counter_enabled=True, ranked_bp_runes_enabled=False,
+                ranked_bp_comp_enabled=True, ranked_ledger_enabled=True, ranked_stats_enabled=False,
+            )
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+            sh.panel = Mock(desired=False, mon=mon)
+            sh.draft_right = sh.draft_panel = None
+            sh.ranked_ledger = ledger_svc
+            sh.ranked_bp_left = _FakePanel(4001)
+            sh.ranked_bp_right = _FakePanel(4002)
+            sh.ranked_bp_dropdown = _FakePanel(4003)
+            sh.ranked_bp_runes = _FakePanel(4004)
+            sh.ranked_bp_rune_tip = _FakePanel(4005)
+            sh.ranked_bp_comp = _FakePanel(4006)
+            sh.ranked_bp_bans = _FakePanel(4007)
+            sh.ranked_bp_manual_lanes = {}
+            sh.ranked_bp_open_menu = None
+            sh.ranked_bp_hover_item = None
+            sh.ranked_bp_hover_btn = None
+            sh.ranked_bp_strip_meta = {}
+            sh.ranked_bp_dropdown_meta = None
+            sh.ranked_bp_key = None
+            sh.ranked_bp_dropdown_key = None
+            sh.ranked_bp_runes_key = None
+            sh.ranked_bp_rune_tip_key = None
+            sh.ranked_bp_comp_key = None
+            sh.ranked_bp_bans_key = None
+            sh.ranked_bp_rune_index = 0
+            sh.ranked_bp_rune_context = None
+            sh.ranked_bp_rune_bar_meta = None
+            sh.ranked_bp_rune_hover = None
+            sh.ranked_bp_session_sig = None
+            sh._bp_prev_keys = (False, False, False)
+            sh.visit = (777, None, 'champ_select', 1)
+
+            target = (777, (320, 180, 1600, 900), 'client')
+            # 1) Ban phase, comp inactive -> personal bans SHOW, comp HIDDEN!
+            bp_ban = {
+                'isRanked': True, 'queueId': 420, 'anonymous': True,
+                'timerPhase': 'BAN_PICK', 'hasPendingBans': True, 'bans': [],
+                'myTeam': [{'slot': 0, 'cellId': 0, 'championId': None, 'locked': False, 'assignedPosition': 'top', 'isSelf': True}],
+                'theirTeam': [],
+            }
+            with patch('ranked_insights.analyze_bp_comp', return_value={'active': False, 'pills': []}):
+                sh._refresh_ranked_bp_top_edge(target, mon, bp_ban, [], [])
+            self.assertTrue(sh.ranked_bp_bans.visible)
+            self.assertFalse(sh.ranked_bp_comp.visible)
+
+            # 2) Comp health pill triggers -> comp SHOWS, personal bans IMMEDIATELY YIELD/HIDE!
+            with patch('ranked_insights.analyze_bp_comp', return_value={
+                'active': True,
+                'pills': [{'kind': 'damage', 'tone': 'warn', 'text': '⚠ 全物理(4AD)'}],
+            }):
+                sh._refresh_ranked_bp_top_edge(target, mon, bp_ban, [], [])
+            self.assertTrue(sh.ranked_bp_comp.visible)
+            self.assertFalse(sh.ranked_bp_bans.visible)
+            ledger_svc.close()
+
+    def test_build_standalone_whitelist_and_pure_readonly_audit(self):
+        replacements = build_standalone.sources()
+        self.assertIn('mvp/vision/ranked_ledger.py', replacements)
+        self.assertIn('mvp/vision/ranked_ban_overlay.py', replacements)
+
+        base_files = [name for name in replacements if not build_standalone.is_ranked_addition(name)]
+        buf = io.BytesIO()
+        manifest = {'files': [{'path': name, 'bytes': 1, 'sha256': '0' * 64} for name in base_files]}
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('manifest.json', json.dumps(manifest))
+            for name in base_files:
+                zf.writestr(name, b'x')
+        buf.seek(0)
+        with zipfile.ZipFile(buf, 'r') as zf:
+            _, additions = build_standalone.check_paths(zf, replacements, seed_sha256='0' * 64)
+            self.assertIn('mvp/vision/ranked_ledger.py', additions)
+            self.assertIn('mvp/vision/ranked_ban_overlay.py', additions)
+
+        # Static pure-readonly audit on new modules
+        forbidden = re.compile(r"method\s*=\s*['\"](?:POST|PUT|PATCH|DELETE)['\"]", re.IGNORECASE)
+        for rel in ('src/ranked_ledger.py', 'src/ranked_ban_overlay.py'):
+            text = (ROOT / rel).read_text(encoding='utf-8')
+            self.assertIsNone(forbidden.search(text), rel)
+
+    def test_m2_champ_select_tracker_emits_when_has_pending_bans_flips_on_empty_ban(self):
+        """M2: Empty-ban completion flips hasPendingBans True->False and immediately emits a new state."""
+        import game_states as gs
+
+        def _payload(pending: bool) -> dict:
+            return {
+                'state': gs.CHAMP_SELECT,
+                'heroId': None,
+                'hero': None,
+                'source': 'lcu-champ-select',
+                'draft': {
+                    'queueId': 420,
+                    'team': [],
+                    'bench': [],
+                    'bp': {
+                        'queueId': 420,
+                        'isRanked': True,
+                        'hasPendingBans': pending,
+                        'bans': [114, 157],
+                        'myTeam': [{'slot': 0, 'championId': None, 'locked': False, 'assignedPosition': 'top'}],
+                        'theirTeam': [],
+                    },
+                },
+            }
+
+        tracker = gs.ChampSelectTracker()
+        with patch.object(gs, 'champ_select_payload', return_value=_payload(True)):
+            first = tracker.poll(100.0)
+            self.assertIsNotNone(first)
+            # Identical payload is deduplicated
+            self.assertIsNone(tracker.poll(100.4))
+        # Ban phase ends with an empty 10th ban -> bans/teams identical, ONLY hasPendingBans flips to False!
+        with patch.object(gs, 'champ_select_payload', return_value=_payload(False)):
+            second = tracker.poll(100.8)
+            self.assertIsNotNone(second)
+            self.assertFalse(second['draft']['bp']['hasPendingBans'])
+
+    def test_m5_composite_primary_key_multi_account_and_lossless_legacy_migration(self):
+        """M5: Composite PRIMARY KEY (game_id, puuid) supports shared-device Flex games & lossless migration."""
+        import contextlib
+        import sqlite3
+
+        puuid_a = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        puuid_b = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+
+        def _mk_rec(gid: int, puuid: str, gold: float) -> dict:
+            return {
+                'game_id': gid,
+                'puuid': puuid,
+                'queue_id': 440,
+                'game_creation': 1_710_000_000_000 + gid,
+                'game_duration': 1800,
+                'patch': '16.24',
+                'my_champion_id': 122,
+                'my_lane': 'top',
+                'enemy_champion_id': 114,
+                'win': 1 if gold > 0 else 0,
+                'gold_diff_14': gold,
+                'cs_diff_14': 10.0,
+                'xp_diff_14': 200.0,
+                'kills_14': 1,
+                'deaths_14': 0,
+                'assists_14': 0,
+                'enemy_deaths_14': 1,
+                'lane_score_14': rl.compute_lane_score_14(gold, 10.0, 200.0),
+                'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Fresh DB: same game_id for two different accounts both persist; same (game_id, puuid) deduplicates.
+            fresh_db = Path(tmp) / 'fresh.db'
+            store = rl.RankedLedgerStore(fresh_db)
+            self.assertEqual(store.upsert_records([_mk_rec(9001, puuid_a, -500.0)]), 1)
+            self.assertEqual(store.upsert_records([_mk_rec(9001, puuid_b, 400.0)]), 1)
+            self.assertEqual(store.upsert_records([_mk_rec(9001, puuid_a, -500.0)]), 0)
+            self.assertEqual(len(store.recent_records(puuid_a)), 1)
+            self.assertEqual(len(store.recent_records(puuid_b)), 1)
+            self.assertEqual(store.recent_records(puuid_a)[0]['gold_diff_14'], -500.0)
+            self.assertEqual(store.recent_records(puuid_b)[0]['gold_diff_14'], 400.0)
+
+            # 2) Legacy DB with old single-column `game_id INTEGER PRIMARY KEY`:
+            legacy_db = Path(tmp) / 'legacy.db'
+            with contextlib.closing(sqlite3.connect(str(legacy_db))) as conn:
+                conn.executescript("""
+                    CREATE TABLE ranked_matchups (
+                        game_id INTEGER PRIMARY KEY,
+                        puuid TEXT NOT NULL,
+                        queue_id INTEGER NOT NULL,
+                        game_creation INTEGER NOT NULL,
+                        game_duration INTEGER NOT NULL,
+                        patch TEXT NOT NULL DEFAULT '',
+                        my_champion_id INTEGER NOT NULL,
+                        my_lane TEXT NOT NULL,
+                        enemy_champion_id INTEGER NOT NULL,
+                        win INTEGER NOT NULL,
+                        gold_diff_14 REAL NOT NULL,
+                        cs_diff_14 REAL NOT NULL,
+                        xp_diff_14 REAL NOT NULL,
+                        kills_14 INTEGER NOT NULL DEFAULT 0,
+                        deaths_14 INTEGER NOT NULL DEFAULT 0,
+                        assists_14 INTEGER NOT NULL DEFAULT 0,
+                        enemy_deaths_14 INTEGER NOT NULL DEFAULT 0,
+                        lane_score_14 REAL NOT NULL,
+                        metric_source TEXT NOT NULL,
+                        created_at INTEGER NOT NULL DEFAULT 0
+                    );
+                """)
+                conn.execute(
+                    """
+                    INSERT INTO ranked_matchups VALUES (
+                        8888, ?, 440, 1710000000000, 1800, '16.24',
+                        122, 'top', 114, 0, -650.0, -15.0, -300.0,
+                        0, 2, 0, 0, -15.0, 'timeline_frames_14', 100
+                    )
+                    """,
+                    (puuid_a,),
+                )
+                conn.commit()
+
+            migrated = rl.RankedLedgerStore(legacy_db)
+            # Read-only query works safely on legacy schema before migration
+            self.assertEqual(len(migrated.recent_records(puuid_a)), 1)
+            # Writing a second account's record for the SAME game_id triggers atomic lossless migration!
+            self.assertEqual(migrated.upsert_records([_mk_rec(8888, puuid_b, 350.0)]), 1)
+            self.assertEqual(len(migrated.recent_records(puuid_a)), 1)
+            self.assertEqual(migrated.recent_records(puuid_a)[0]['gold_diff_14'], -650.0)
+            self.assertEqual(len(migrated.recent_records(puuid_b)), 1)
+            self.assertEqual(migrated.recent_records(puuid_b)[0]['gold_diff_14'], 350.0)
+
+            with contextlib.closing(sqlite3.connect(str(legacy_db))) as conn:
+                cols = conn.execute('PRAGMA table_info(ranked_matchups)').fetchall()
+                pk_cols = [r[1] for r in sorted((r for r in cols if r[5] > 0), key=lambda r: r[5])]
+                self.assertEqual(pk_cols, ['game_id', 'puuid'])
+
+
+if __name__ == '__main__':
+    unittest.main()

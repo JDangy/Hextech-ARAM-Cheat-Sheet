@@ -893,6 +893,7 @@ class ChampSelectTracker:
         if isinstance(bp, dict):
             bp_key = (
                 bp.get('queueId'),
+                bp.get('hasPendingBans'),
                 tuple(bp.get('bans') or ()),
                 tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
                       for s in (bp.get('myTeam') or ())),
@@ -934,6 +935,9 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             payload = dict(payload, draftUnavailable=True)
         if confirmed_lobby:
             payload = dict(payload, lobbyConfirmed=True)
+        lcu_ph = _pt_cache.get('phase')
+        if lcu_ph and 'lcuPhase' not in payload:
+            payload = dict(payload, lcuPhase=lcu_ph)
         with open(out_path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(payload, ensure_ascii=False) + '\n')
         last_write, last_state = payload.get('wall') or time.time(), payload.get('state')

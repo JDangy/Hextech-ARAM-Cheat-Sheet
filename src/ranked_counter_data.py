@@ -36,6 +36,13 @@ LANE_LABELS_ZH = {
     'bottom': '下',
     'utility': '辅',
 }
+LANE_FULL_LABELS_ZH = {
+    'top': '上单',
+    'jungle': '打野',
+    'middle': '中单',
+    'bottom': '下路',
+    'utility': '辅助',
+}
 LANE_TO_OPGG = {
     'top': 'top',
     'jungle': 'jungle',

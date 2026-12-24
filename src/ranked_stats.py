@@ -38,12 +38,18 @@ _LOCAL_HOSTS = frozenset(('127.0.0.1', 'localhost'))
 _ALLOWED_EXACT_PATHS = frozenset((
     '/lol-gameflow/v1/session',
     '/lol-champ-select/v1/session',
+    '/lol-summoner/v1/current-summoner',
     '/liveclientdata/playerlist',
 ))
 _ALLOWED_PREFIX_PATHS = (
     '/lol-ranked/v1/ranked-stats/',
     '/lol-match-history/v1/products/lol/',
     '/lol-summoner/v1/summoners/',
+)
+# Strict numeric-gameId read-only GET patterns for local match detail & timeline inspection.
+_ALLOWED_REGEX_PATHS = (
+    re.compile(r'^/lol-match-history/v1/game-timelines/[0-9]+$'),
+    re.compile(r'^/lol-match-history/v1/games/[0-9]+$'),
 )
 
 # Zero/placeholder PUUIDs emitted for anonymous or bot slots.
@@ -119,6 +125,7 @@ def validate_local_readonly_url(url: str, method: str = 'GET') -> str:
     if (
         unquoted not in _ALLOWED_EXACT_PATHS
         and not any(unquoted.startswith(prefix) and len(unquoted) > len(prefix) for prefix in _ALLOWED_PREFIX_PATHS)
+        and not any(pat.fullmatch(unquoted) for pat in _ALLOWED_REGEX_PATHS)
     ):
         raise ValueError(f'Refusing non-allowlisted local endpoint path: {path}')
     return url
@@ -643,6 +650,39 @@ class LocalRankedClient:
         status, data = self._local_get_json('/lol-champ-select/v1/session')
         return data if status == 200 and isinstance(data, dict) else None
 
+    def fetch_current_summoner(self) -> dict[str, Any] | None:
+        status, data = self._local_get_json('/lol-summoner/v1/current-summoner')
+        return data if status == 200 and isinstance(data, dict) else None
+
+    def fetch_match_history_raw(
+        self,
+        puuid: str,
+        *,
+        beg_index: int = 0,
+        end_index: int = 19,
+    ) -> dict[str, Any] | None:
+        if not is_valid_puuid(puuid):
+            return None
+        b = max(0, int(beg_index))
+        e = max(b, int(end_index))
+        quoted = urllib.parse.quote(puuid.strip(), safe='-')
+        status, data = self._local_get_json(
+            f'/lol-match-history/v1/products/lol/{quoted}/matches?begIndex={b}&endIndex={e}'
+        )
+        return data if status == 200 and isinstance(data, dict) else None
+
+    def fetch_game_detail(self, game_id: int) -> dict[str, Any] | None:
+        if type(game_id) is not int or game_id <= 0:
+            return None
+        status, data = self._local_get_json(f'/lol-match-history/v1/games/{game_id}')
+        return data if status == 200 and isinstance(data, dict) else None
+
+    def fetch_game_timeline(self, game_id: int) -> dict[str, Any] | None:
+        if type(game_id) is not int or game_id <= 0:
+            return None
+        status, data = self._local_get_json(f'/lol-match-history/v1/game-timelines/{game_id}')
+        return data if status == 200 and isinstance(data, dict) else None
+
     def resolve_summoner_puuid(self, summoner_id: int) -> str | None:
         if type(summoner_id) is not int or summoner_id <= 0:
             return None
@@ -905,18 +945,70 @@ class RankedStatsService:
         self.client = client or LocalRankedClient()
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ranked-stats-bg')
+        self._live_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ranked-live-bg')
         self._active_key: Any = None
         self._snapshot: dict[str, Any] | None = None
         self._in_flight: bool = False
         self._last_requested_at: float = 0.0
+        self._live_in_flight: bool = False
+        self._live_fetched_at: float = 0.0
+        self._live_playerlist: list[dict[str, Any]] | None = None
+        self._live_item_gold: dict[str, Any] | None = None
 
     def reset(self) -> None:
         with self._lock:
             self._active_key = None
             self._snapshot = None
+            self._live_playerlist = None
+            self._live_item_gold = None
+            self._live_fetched_at = 0.0
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._live_executor.shutdown(wait=False, cancel_futures=True)
+
+    def current_live_playerlist(self) -> list[dict[str, Any]] | None:
+        with self._lock:
+            return self._live_playerlist
+
+    def current_item_gold(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._live_item_gold
+
+    def request_live_item_gold(self, *, min_interval: float = 1.5) -> dict[str, Any] | None:
+        """Throttled non-blocking poll of local 2999 `liveclientdata/playerlist` for visible item gold.
+
+        Only invoke while the user is holding Tab or `~` in Ranked so idle frames pay 0 cost.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if self._live_in_flight or (self._live_item_gold is not None and now - self._live_fetched_at < min_interval):
+                return self._live_item_gold
+            if now - self._live_fetched_at < min_interval:
+                return self._live_item_gold
+            self._live_in_flight = True
+            self._live_fetched_at = now
+
+        def _work() -> None:
+            playerlist = None
+            gold_summary = None
+            try:
+                playerlist = self.client.fetch_live_playerlist()
+                if playerlist:
+                    from ranked_insights import compute_live_teams_item_gold
+                    gold_summary = compute_live_teams_item_gold(playerlist)
+            except Exception:
+                playerlist = None
+                gold_summary = None
+            with self._lock:
+                self._live_in_flight = False
+                if playerlist is not None:
+                    self._live_playerlist = playerlist
+                if gold_summary is not None:
+                    self._live_item_gold = gold_summary
+
+        self._live_executor.submit(_work)
+        return self.current_item_gold()
 
     def current(self) -> dict[str, Any] | None:
         with self._lock:

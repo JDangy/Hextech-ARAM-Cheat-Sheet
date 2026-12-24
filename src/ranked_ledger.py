@@ -1,0 +1,1156 @@
+"""Pure-local Ranked first-14-minute laning ledger (SQLite) & personal nemesis queries.
+
+Design & Anti-Ban / Zero-In-Game-Overhead Redlines:
+  1. 100% pure-local read-only LCU GET only (never POST/PUT/PATCH/DELETE, never breaks Solo/Duo anonymity).
+  2. Strict zero in-game disk I/O & scan law:
+       - SQLite writes and LCU match-history / timeline fetches are ONLY permitted when
+         `phase in ('None', 'Lobby', 'EndOfGame', 'PreEndOfGame')`.
+       - Cold-start backfill runs ONLY in idle lobby (`None` / `Lobby`), throttled.
+       - Single-match ingest runs ONLY once upon `EndOfGame` / `PreEndOfGame`.
+       - During `InProgress` / `GameStart`, ALL write/backfill requests are strictly rejected.
+  3. Disentangled 14-minute laning score (`lane_score_14`):
+       - Computed strictly from pre-14m gold/CS/XP/early-death differentials against the
+         same-lane enemy opponent; NEVER mixes full-game win/loss into laning performance.
+  4. Sliding match-count window (default recent 100 ranked games, NO 30-day hard cutoff)
+     with gentle exponential recency decay + strict `min_games = 3` noise floor.
+"""
+from __future__ import annotations
+
+import contextlib
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+from ranked_counter import RANKED_QUEUES
+from ranked_counter_data import CANONICAL_LANES, normalize_lane
+from ranked_stats import REMAKE_MIN_DURATION_SEC, is_valid_puuid
+from runtime_paths import PROBE
+
+# Strict phase allowlists enforcing zero in-game SQLite writes / LCU history scans.
+ALLOWED_WRITE_PHASES: frozenset[str] = frozenset(('None', 'Lobby', 'EndOfGame', 'PreEndOfGame'))
+IDLE_BACKFILL_PHASES: frozenset[str] = frozenset(('None', 'Lobby'))
+ENDGAME_SYNC_PHASES: frozenset[str] = frozenset(('EndOfGame', 'PreEndOfGame'))
+
+METRIC_TIMELINE_FRAMES_14 = 'timeline_frames_14'
+METRIC_TIMELINE_DELTAS_14 = 'timeline_deltas_14'
+METRIC_FULL_GAME_FALLBACK = 'full_game_fallback'
+
+METRIC_CONFIDENCE_WEIGHTS: dict[str, float] = {
+    METRIC_TIMELINE_FRAMES_14: 1.00,
+    METRIC_TIMELINE_DELTAS_14: 0.85,
+    METRIC_FULL_GAME_FALLBACK: 0.45,
+}
+
+DEFAULT_WINDOW_GAMES = 100
+DEFAULT_MIN_GAMES = 3
+DEFAULT_DECAY_RATE = 0.0075  # rank 0 -> 1.00, rank 79 -> ~0.553, rank 99 -> ~0.476
+CROSS_PATCH_WEIGHT = 0.85
+PLATE_CUTOFF_MS = 14 * 60 * 1000  # 840,000 ms (14:00 turret plate drop)
+
+_PATCH_RE = re.compile(r'^(\d+\.\d+)')
+
+_SCHEMA_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS ranked_matchups (
+    game_id           INTEGER NOT NULL,
+    puuid             TEXT    NOT NULL,
+    queue_id          INTEGER NOT NULL,
+    game_creation     INTEGER NOT NULL,
+    game_duration     INTEGER NOT NULL,
+    patch             TEXT    NOT NULL DEFAULT '',
+    my_champion_id    INTEGER NOT NULL,
+    my_lane           TEXT    NOT NULL,
+    enemy_champion_id INTEGER NOT NULL,
+    win               INTEGER NOT NULL,
+    gold_diff_14      REAL    NOT NULL,
+    cs_diff_14        REAL    NOT NULL,
+    xp_diff_14        REAL    NOT NULL,
+    kills_14          INTEGER NOT NULL DEFAULT 0,
+    deaths_14         INTEGER NOT NULL DEFAULT 0,
+    assists_14        INTEGER NOT NULL DEFAULT 0,
+    enemy_deaths_14   INTEGER NOT NULL DEFAULT 0,
+    lane_score_14     REAL    NOT NULL,
+    metric_source     TEXT    NOT NULL,
+    created_at        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (game_id, puuid)
+)
+"""
+
+_SCHEMA_INDEX_STMTS = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_rm_puuid_creation
+        ON ranked_matchups (puuid, game_creation DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_rm_puuid_lane_creation
+        ON ranked_matchups (puuid, my_lane, game_creation DESC)
+    """,
+)
+
+_SCHEMA_SQL = _SCHEMA_TABLE_SQL + ';\n' + ';\n'.join(stmt.strip() for stmt in _SCHEMA_INDEX_STMTS) + ';\n'
+
+
+def default_ledger_db_path() -> Path:
+    """Return default local SQLite path under runtime directory, supporting env override."""
+    override = os.environ.get('LOL_RANKED_LEDGER_DB')
+    if override and override.strip():
+        return Path(override.strip())
+    return PROBE / 'ranked_ledger.db'
+
+
+def is_write_phase_allowed(phase: str | None) -> bool:
+    """True strictly in idle / post-game phases; False during InProgress / GameStart / BP."""
+    return isinstance(phase, str) and phase in ALLOWED_WRITE_PHASES
+
+
+def is_backfill_phase_allowed(phase: str | None) -> bool:
+    """True strictly in idle client lobby phases (`None` / `Lobby`)."""
+    return isinstance(phase, str) and phase in IDLE_BACKFILL_PHASES
+
+
+def is_endgame_phase(phase: str | None) -> bool:
+    """True strictly in post-game settlement phases (`EndOfGame` / `PreEndOfGame`)."""
+    return isinstance(phase, str) and phase in ENDGAME_SYNC_PHASES
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v if math.isfinite(v) else None
+    if isinstance(value, str):
+        try:
+            v = float(value.strip())
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_patch(game: dict[str, Any]) -> str:
+    raw = str(game.get('gameVersion') or game.get('patch') or '').strip()
+    m = _PATCH_RE.match(raw)
+    return m.group(1) if m else raw[:12]
+
+
+def normalize_participant_lane(participant: dict[str, Any] | None) -> str | None:
+    """Normalize a match participant's position from individualPosition / teamPosition / timeline."""
+    if not isinstance(participant, dict):
+        return None
+    for field in ('individualPosition', 'teamPosition', 'selectedPosition', 'assignedPosition'):
+        lane = normalize_lane(participant.get(field))
+        if lane in CANONICAL_LANES:
+            return lane
+    tl = participant.get('timeline') if isinstance(participant.get('timeline'), dict) else {}
+    raw_lane = str(tl.get('lane') or participant.get('lane') or '').strip().upper()
+    raw_role = str(tl.get('role') or participant.get('role') or '').strip().upper()
+    if raw_lane == 'TOP':
+        return 'top'
+    if raw_lane == 'JUNGLE':
+        return 'jungle'
+    if raw_lane in ('MID', 'MIDDLE'):
+        return 'middle'
+    if raw_lane in ('BOT', 'BOTTOM'):
+        if raw_role in ('SUPPORT', 'DUO_SUPPORT', 'UTILITY'):
+            return 'utility'
+        if raw_role in ('CARRY', 'DUO_CARRY', 'BOTTOM', 'ADC', 'DUO', 'SOLO', 'NONE', ''):
+            return 'bottom'
+        return 'bottom'
+    if raw_role in ('SUPPORT', 'DUO_SUPPORT', 'UTILITY'):
+        return 'utility'
+    return None
+
+
+def _find_my_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
+    participants = game.get('participants')
+    if not isinstance(participants, list) or not participants:
+        return None
+    for p in participants:
+        if isinstance(p, dict) and p.get('puuid') == puuid:
+            return p
+    identities = game.get('participantIdentities')
+    target_pid = None
+    if isinstance(identities, list):
+        for ident in identities:
+            if not isinstance(ident, dict):
+                continue
+            player = ident.get('player') if isinstance(ident.get('player'), dict) else {}
+            if player.get('puuid') == puuid:
+                target_pid = ident.get('participantId')
+                break
+    if target_pid is not None:
+        for p in participants:
+            if isinstance(p, dict) and p.get('participantId') == target_pid:
+                return p
+    return None
+
+
+def _pair_enemy_opponent(
+    participants: list[dict[str, Any]],
+    my_part: dict[str, Any],
+    my_lane: str,
+) -> dict[str, Any] | None:
+    """Find the enemy participant on the opposite team sharing `my_lane`."""
+    my_team = my_part.get('teamId')
+    my_pid = my_part.get('participantId')
+    candidates: list[dict[str, Any]] = []
+    for p in participants:
+        if not isinstance(p, dict):
+            continue
+        if p is my_part or (my_pid is not None and p.get('participantId') == my_pid):
+            continue
+        if my_team is not None and p.get('teamId') == my_team:
+            continue
+        if normalize_participant_lane(p) == my_lane:
+            candidates.append(p)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        # Prefer exact individualPosition/teamPosition match over coarse timeline lane.
+        exact = [
+            c for c in candidates
+            if normalize_lane(c.get('individualPosition')) == my_lane
+            or normalize_lane(c.get('teamPosition')) == my_lane
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        return candidates[0]
+    return None
+
+
+def compute_lane_score_14(
+    gold_diff_14: float,
+    cs_diff_14: float,
+    xp_diff_14: float = 0.0,
+    *,
+    deaths_14: int = 0,
+    enemy_deaths_14: int = 0,
+    has_14m_events: bool = False,
+) -> float:
+    """Pure first-14-minute laning dominance score.
+
+    CRITICAL INVARIANT: Full-game win/loss is intentionally NOT an input!
+    Winning lane (+1200g, +22 CS at 14m) yields a strongly positive score even if
+    the overall match was lost due to other lanes collapsing.
+    """
+    score = (
+        (float(gold_diff_14) / 100.0) * 1.8
+        + (float(cs_diff_14) / 10.0) * 2.5
+        + (float(xp_diff_14) / 500.0) * 2.0
+    )
+    if has_14m_events:
+        score += (int(enemy_deaths_14) - int(deaths_14)) * 3.5
+    return round(score, 2)
+
+
+def _extract_l1_timeline_frames(
+    timeline: dict[str, Any] | None,
+    my_pid: int | None,
+    enemy_pid: int | None,
+) -> dict[str, Any] | None:
+    """L1: Extract exact 14:00 (turret plate drop) frame diffs & <= 840000ms kill events."""
+    if not isinstance(timeline, dict) or my_pid is None or enemy_pid is None:
+        return None
+    frames = timeline.get('frames')
+    if not isinstance(frames, list) or len(frames) < 2:
+        return None
+
+    target_frame = frames[min(14, len(frames) - 1)]
+    if not isinstance(target_frame, dict):
+        return None
+    pframes = target_frame.get('participantFrames')
+    if not isinstance(pframes, dict):
+        return None
+    my_pf = pframes.get(str(my_pid)) or pframes.get(my_pid)
+    en_pf = pframes.get(str(enemy_pid)) or pframes.get(enemy_pid)
+    if not isinstance(my_pf, dict) or not isinstance(en_pf, dict):
+        return None
+
+    my_gold = _finite_float(my_pf.get('totalGold'))
+    en_gold = _finite_float(en_pf.get('totalGold'))
+    if my_gold is None or en_gold is None:
+        return None
+
+    my_cs = (_finite_float(my_pf.get('minionsKilled')) or 0.0) + (_finite_float(my_pf.get('jungleMinionsKilled')) or 0.0)
+    en_cs = (_finite_float(en_pf.get('minionsKilled')) or 0.0) + (_finite_float(en_pf.get('jungleMinionsKilled')) or 0.0)
+    my_xp = _finite_float(my_pf.get('xp')) or 0.0
+    en_xp = _finite_float(en_pf.get('xp')) or 0.0
+
+    kills_14 = 0
+    deaths_14 = 0
+    assists_14 = 0
+    enemy_deaths_14 = 0
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        for ev in frame.get('events') or ():
+            if not isinstance(ev, dict):
+                continue
+            if ev.get('type') != 'CHAMPION_KILL':
+                continue
+            ts = _finite_float(ev.get('timestamp'))
+            if ts is None or ts > PLATE_CUTOFF_MS:
+                continue
+            killer = ev.get('killerId')
+            victim = ev.get('victimId')
+            assists = ev.get('assistingParticipantIds') or ()
+            if killer == my_pid:
+                kills_14 += 1
+            if victim == my_pid:
+                deaths_14 += 1
+            if victim == enemy_pid:
+                enemy_deaths_14 += 1
+            if isinstance(assists, (list, tuple)) and my_pid in assists:
+                assists_14 += 1
+
+    gold_diff = round(my_gold - en_gold, 1)
+    cs_diff = round(my_cs - en_cs, 1)
+    xp_diff = round(my_xp - en_xp, 1)
+    return {
+        'gold_diff_14': gold_diff,
+        'cs_diff_14': cs_diff,
+        'xp_diff_14': xp_diff,
+        'kills_14': kills_14,
+        'deaths_14': deaths_14,
+        'assists_14': assists_14,
+        'enemy_deaths_14': enemy_deaths_14,
+        'lane_score_14': compute_lane_score_14(
+            gold_diff, cs_diff, xp_diff,
+            deaths_14=deaths_14, enemy_deaths_14=enemy_deaths_14, has_14m_events=True,
+        ),
+        'metric_source': METRIC_TIMELINE_FRAMES_14,
+    }
+
+
+def _weighted_14m_delta(deltas: Any) -> float | None:
+    """Compute exact 14-minute weighted sum `10 * d('0-10') + 4 * d('10-20')`."""
+    if not isinstance(deltas, dict):
+        return None
+    d0 = _finite_float(deltas.get('0-10'))
+    d1 = _finite_float(deltas.get('10-20'))
+    if d0 is None or d1 is None:
+        return None
+    return 10.0 * d0 + 4.0 * d1
+
+
+def _extract_l2_timeline_deltas(
+    my_part: dict[str, Any],
+    en_part: dict[str, Any],
+) -> dict[str, Any] | None:
+    """L2: Synthesize exact first-14m metrics via `10 * d('0-10') + 4 * d('10-20')`."""
+    my_tl = my_part.get('timeline') if isinstance(my_part.get('timeline'), dict) else {}
+    en_tl = en_part.get('timeline') if isinstance(en_part.get('timeline'), dict) else {}
+    if not my_tl:
+        return None
+
+    my_gold_14 = _weighted_14m_delta(my_tl.get('goldPerMinDeltas'))
+    en_gold_14 = _weighted_14m_delta(en_tl.get('goldPerMinDeltas'))
+    if my_gold_14 is None or en_gold_14 is None:
+        return None
+    gold_diff = round(my_gold_14 - en_gold_14, 1)
+
+    cs_diff_raw = _weighted_14m_delta(my_tl.get('csDiffPerMinDeltas'))
+    if cs_diff_raw is None:
+        my_cs_14 = _weighted_14m_delta(my_tl.get('creepsPerMinDeltas'))
+        en_cs_14 = _weighted_14m_delta(en_tl.get('creepsPerMinDeltas'))
+        cs_diff_raw = (my_cs_14 - en_cs_14) if (my_cs_14 is not None and en_cs_14 is not None) else 0.0
+    cs_diff = round(cs_diff_raw, 1)
+
+    xp_diff_raw = _weighted_14m_delta(my_tl.get('xpDiffPerMinDeltas'))
+    if xp_diff_raw is None:
+        my_xp_14 = _weighted_14m_delta(my_tl.get('xpPerMinDeltas'))
+        en_xp_14 = _weighted_14m_delta(en_tl.get('xpPerMinDeltas'))
+        xp_diff_raw = (my_xp_14 - en_xp_14) if (my_xp_14 is not None and en_xp_14 is not None) else 0.0
+    xp_diff = round(xp_diff_raw, 1)
+
+    return {
+        'gold_diff_14': gold_diff,
+        'cs_diff_14': cs_diff,
+        'xp_diff_14': xp_diff,
+        'kills_14': 0,
+        'deaths_14': 0,
+        'assists_14': 0,
+        'enemy_deaths_14': 0,
+        'lane_score_14': compute_lane_score_14(gold_diff, cs_diff, xp_diff, has_14m_events=False),
+        'metric_source': METRIC_TIMELINE_DELTAS_14,
+    }
+
+
+def _extract_l3_full_game_fallback(
+    my_part: dict[str, Any],
+    en_part: dict[str, Any],
+    game_duration: int,
+) -> dict[str, Any] | None:
+    """L3: Fallback scaling full-game per-minute gold/CS differentials to 14 minutes."""
+    my_stats = my_part.get('stats') if isinstance(my_part.get('stats'), dict) else {}
+    en_stats = en_part.get('stats') if isinstance(en_part.get('stats'), dict) else {}
+    my_gold = _finite_float(my_stats.get('goldEarned'))
+    en_gold = _finite_float(en_stats.get('goldEarned'))
+    if my_gold is None or en_gold is None:
+        return None
+    dur_min = max(1.0, float(game_duration) / 60.0)
+    scale_14 = min(14.0, dur_min) / dur_min
+
+    gold_diff = round((my_gold - en_gold) * scale_14, 1)
+    my_cs = (_finite_float(my_stats.get('totalMinionsKilled')) or 0.0) + (_finite_float(my_stats.get('neutralMinionsKilled')) or 0.0)
+    en_cs = (_finite_float(en_stats.get('totalMinionsKilled')) or 0.0) + (_finite_float(en_stats.get('neutralMinionsKilled')) or 0.0)
+    cs_diff = round((my_cs - en_cs) * scale_14, 1)
+
+    my_xp = _finite_float(my_stats.get('champExperience'))
+    en_xp = _finite_float(en_stats.get('champExperience'))
+    xp_diff = round((my_xp - en_xp) * scale_14, 1) if (my_xp is not None and en_xp is not None) else 0.0
+
+    return {
+        'gold_diff_14': gold_diff,
+        'cs_diff_14': cs_diff,
+        'xp_diff_14': xp_diff,
+        'kills_14': 0,
+        'deaths_14': 0,
+        'assists_14': 0,
+        'enemy_deaths_14': 0,
+        'lane_score_14': compute_lane_score_14(gold_diff, cs_diff, xp_diff, has_14m_events=False),
+        'metric_source': METRIC_FULL_GAME_FALLBACK,
+    }
+
+
+def extract_laning_14m_record(
+    game: dict[str, Any] | None,
+    puuid: str,
+    timeline: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Extract one normalized first-14-minute ranked lane-matchup record from LCU game + timeline."""
+    if not isinstance(game, dict) or not is_valid_puuid(puuid):
+        return None
+    game_id = _positive_int(game.get('gameId'))
+    queue_id = _positive_int(game.get('queueId'))
+    if not game_id or queue_id not in RANKED_QUEUES:
+        return None
+    duration = _positive_int(game.get('gameDuration'))
+    if not duration or duration < REMAKE_MIN_DURATION_SEC:
+        return None
+
+    my_part = _find_my_participant(game, puuid)
+    if not isinstance(my_part, dict):
+        return None
+    my_stats = my_part.get('stats') if isinstance(my_part.get('stats'), dict) else {}
+    if my_stats.get('gameEndedInEarlySurrender') is True:
+        return None
+    win = my_stats.get('win')
+    if not isinstance(win, bool):
+        return None
+
+    my_champ_id = _positive_int(my_part.get('championId'))
+    my_lane = normalize_participant_lane(my_part)
+    if not my_champ_id or not my_lane:
+        return None
+
+    participants = [p for p in (game.get('participants') or ()) if isinstance(p, dict)]
+    enemy_part = _pair_enemy_opponent(participants, my_part, my_lane)
+    if not isinstance(enemy_part, dict):
+        return None
+    enemy_champ_id = _positive_int(enemy_part.get('championId'))
+    if not enemy_champ_id:
+        return None
+
+    my_pid = _positive_int(my_part.get('participantId'))
+    en_pid = _positive_int(enemy_part.get('participantId'))
+
+    metrics = (
+        _extract_l1_timeline_frames(timeline, my_pid, en_pid)
+        or _extract_l2_timeline_deltas(my_part, enemy_part)
+        or _extract_l3_full_game_fallback(my_part, enemy_part, duration)
+    )
+    if metrics is None:
+        return None
+
+    raw_creation = game.get('gameCreation')
+    game_creation = int(raw_creation) if isinstance(raw_creation, (int, float)) and raw_creation > 0 else 0
+
+    return {
+        'game_id': game_id,
+        'puuid': puuid.strip(),
+        'queue_id': queue_id,
+        'game_creation': game_creation,
+        'game_duration': duration,
+        'patch': _extract_patch(game),
+        'my_champion_id': my_champ_id,
+        'my_lane': my_lane,
+        'enemy_champion_id': enemy_champ_id,
+        'win': 1 if win else 0,
+        'gold_diff_14': float(metrics['gold_diff_14']),
+        'cs_diff_14': float(metrics['cs_diff_14']),
+        'xp_diff_14': float(metrics['xp_diff_14']),
+        'kills_14': int(metrics['kills_14']),
+        'deaths_14': int(metrics['deaths_14']),
+        'assists_14': int(metrics['assists_14']),
+        'enemy_deaths_14': int(metrics['enemy_deaths_14']),
+        'lane_score_14': float(metrics['lane_score_14']),
+        'metric_source': str(metrics['metric_source']),
+    }
+
+
+def _row_weight(
+    recency_rank: int,
+    metric_source: str,
+    row_patch: str,
+    *,
+    current_patch: str | None = None,
+    decay_rate: float = DEFAULT_DECAY_RATE,
+) -> float:
+    """Gentle exponential recency decay x metric-source confidence x mild cross-patch factor."""
+    w_recency = math.exp(-float(decay_rate) * max(0, int(recency_rank)))
+    w_source = METRIC_CONFIDENCE_WEIGHTS.get(metric_source, 0.5)
+    w_patch = 1.0
+    if current_patch and row_patch and row_patch != current_patch:
+        w_patch = CROSS_PATCH_WEIGHT
+    return w_recency * w_source * w_patch
+
+
+def _aggregate_matchup_rows(
+    weighted_rows: list[tuple[dict[str, Any], float]],
+) -> dict[str, Any]:
+    games = len(weighted_rows)
+    wins = sum(1 for row, _ in weighted_rows if int(row.get('win') or 0) == 1)
+    losses = games - wins
+    w_sum = sum(w for _, w in weighted_rows) or 1.0
+    w_gold = sum(float(row['gold_diff_14']) * w for row, w in weighted_rows) / w_sum
+    w_cs = sum(float(row['cs_diff_14']) * w for row, w in weighted_rows) / w_sum
+    w_xp = sum(float(row['xp_diff_14']) * w for row, w in weighted_rows) / w_sum
+    w_score = sum(float(row['lane_score_14']) * w for row, w in weighted_rows) / w_sum
+    return {
+        'games': games,
+        'wins': wins,
+        'losses': losses,
+        'winRate': round(wins / games, 4) if games > 0 else 0.0,
+        'avgGoldDiff14': int(round(w_gold)),
+        'avgCsDiff14': round(w_cs, 1),
+        'avgXpDiff14': int(round(w_xp)),
+        'laneScore14': round(w_score, 2),
+        'goldLabel': f'{int(round(w_gold)):+d}g',
+    }
+
+
+class RankedLedgerStore:
+    """Thread-safe local SQLite store for personal first-14m ranked laning records."""
+
+    def __init__(self, db_path: str | Path | None = None):
+        self.db_path = Path(db_path) if db_path is not None else default_ledger_db_path()
+        self._lock = threading.RLock()
+        self._initialized = False
+        self._migrated = False
+
+    @staticmethod
+    def _migrate_composite_pk(conn: sqlite3.Connection) -> None:
+        """Losslessly upgrade legacy single-PK `ranked_matchups(game_id)` to `PRIMARY KEY (game_id, puuid)`."""
+        cols = conn.execute('PRAGMA table_info(ranked_matchups)').fetchall()
+        if not cols:
+            return
+        pk_cols = [row[1] for row in sorted((r for r in cols if r[5] > 0), key=lambda r: r[5])]
+        if pk_cols == ['game_id', 'puuid']:
+            return
+        if pk_cols != ['game_id']:
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            conn.execute('DROP TABLE IF EXISTS ranked_matchups_v2')
+            conn.execute(
+                _SCHEMA_TABLE_SQL.replace(
+                    'CREATE TABLE IF NOT EXISTS ranked_matchups',
+                    'CREATE TABLE ranked_matchups_v2',
+                    1,
+                )
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO ranked_matchups_v2 (
+                    game_id, puuid, queue_id, game_creation, game_duration, patch,
+                    my_champion_id, my_lane, enemy_champion_id, win,
+                    gold_diff_14, cs_diff_14, xp_diff_14,
+                    kills_14, deaths_14, assists_14, enemy_deaths_14,
+                    lane_score_14, metric_source, created_at
+                )
+                SELECT
+                    game_id, puuid, queue_id, game_creation, game_duration, patch,
+                    my_champion_id, my_lane, enemy_champion_id, win,
+                    gold_diff_14, cs_diff_14, xp_diff_14,
+                    kills_14, deaths_14, assists_14, enemy_deaths_14,
+                    lane_score_14, metric_source, created_at
+                FROM ranked_matchups
+                """
+            )
+            conn.execute('DROP TABLE ranked_matchups')
+            conn.execute('ALTER TABLE ranked_matchups_v2 RENAME TO ranked_matchups')
+            for stmt in _SCHEMA_INDEX_STMTS:
+                conn.execute(stmt)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def _connect(self, *, allow_migrate: bool = False) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA synchronous=NORMAL')
+        if not self._initialized:
+            conn.executescript(_SCHEMA_SQL)
+            self._initialized = True
+        if allow_migrate and not self._migrated:
+            self._migrate_composite_pk(conn)
+            self._migrated = True
+        return conn
+
+    def ensure_schema(self) -> None:
+        with self._lock:
+            with contextlib.closing(self._connect(allow_migrate=True)) as conn:
+                conn.commit()
+
+    def existing_game_ids(self, puuid: str | None = None) -> set[int]:
+        if not self.db_path.is_file():
+            return set()
+        with self._lock:
+            with contextlib.closing(self._connect(allow_migrate=False)) as conn:
+                if puuid:
+                    cur = conn.execute('SELECT game_id FROM ranked_matchups WHERE puuid = ?', (puuid,))
+                else:
+                    cur = conn.execute('SELECT game_id FROM ranked_matchups')
+                return {int(row[0]) for row in cur.fetchall()}
+
+    def upsert_record(self, record: dict[str, Any], *, phase: str | None = None, enforce_phase: bool = False) -> bool:
+        """Insert a single record with `(game_id, puuid)` composite PRIMARY KEY deduplication.
+
+        Returns True if newly inserted, False if duplicate or phase-rejected.
+        """
+        if enforce_phase and not is_write_phase_allowed(phase):
+            return False
+        return self.upsert_records([record], phase=phase, enforce_phase=enforce_phase) > 0
+
+    def upsert_records(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        phase: str | None = None,
+        enforce_phase: bool = False,
+    ) -> int:
+        """Batch-insert records with `INSERT OR IGNORE` deduplication on `(game_id, puuid)`."""
+        if enforce_phase and not is_write_phase_allowed(phase):
+            return 0
+        if not records:
+            return 0
+        now_ms = int(time.time() * 1000)
+        inserted = 0
+        with self._lock:
+            with contextlib.closing(self._connect(allow_migrate=True)) as conn:
+                for rec in records:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO ranked_matchups (
+                            game_id, puuid, queue_id, game_creation, game_duration, patch,
+                            my_champion_id, my_lane, enemy_champion_id, win,
+                            gold_diff_14, cs_diff_14, xp_diff_14,
+                            kills_14, deaths_14, assists_14, enemy_deaths_14,
+                            lane_score_14, metric_source, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(rec['game_id']),
+                            str(rec['puuid']),
+                            int(rec['queue_id']),
+                            int(rec.get('game_creation') or 0),
+                            int(rec.get('game_duration') or 0),
+                            str(rec.get('patch') or ''),
+                            int(rec['my_champion_id']),
+                            str(rec['my_lane']),
+                            int(rec['enemy_champion_id']),
+                            1 if int(rec.get('win') or 0) else 0,
+                            float(rec['gold_diff_14']),
+                            float(rec['cs_diff_14']),
+                            float(rec.get('xp_diff_14') or 0.0),
+                            int(rec.get('kills_14') or 0),
+                            int(rec.get('deaths_14') or 0),
+                            int(rec.get('assists_14') or 0),
+                            int(rec.get('enemy_deaths_14') or 0),
+                            float(rec['lane_score_14']),
+                            str(rec.get('metric_source') or METRIC_FULL_GAME_FALLBACK),
+                            now_ms,
+                        ),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        inserted += 1
+                conn.commit()
+        return inserted
+
+    def recent_records(
+        self,
+        puuid: str,
+        *,
+        window_games: int = DEFAULT_WINDOW_GAMES,
+    ) -> list[dict[str, Any]]:
+        """Read the latest `window_games` ranked records for `puuid` (sliding count window, no 30-day cutoff)."""
+        if not puuid or not self.db_path.is_file():
+            return []
+        limit = max(1, int(window_games))
+        with self._lock:
+            with contextlib.closing(self._connect()) as conn:
+                cur = conn.execute(
+                    """
+                    SELECT game_id, puuid, queue_id, game_creation, game_duration, patch,
+                           my_champion_id, my_lane, enemy_champion_id, win,
+                           gold_diff_14, cs_diff_14, xp_diff_14,
+                           kills_14, deaths_14, assists_14, enemy_deaths_14,
+                           lane_score_14, metric_source
+                    FROM ranked_matchups
+                    WHERE puuid = ?
+                    ORDER BY game_creation DESC, game_id DESC
+                    LIMIT ?
+                    """,
+                    (puuid, limit),
+                )
+                return [dict(row) for row in cur.fetchall()]
+
+    def query_personal_bans(
+        self,
+        puuid: str,
+        lane: str | None,
+        banned_ids: set[int] | list[int] | tuple[int, ...] | frozenset[int] = (),
+        *,
+        limit: int = 3,
+        min_games: int = DEFAULT_MIN_GAMES,
+        window_games: int = DEFAULT_WINDOW_GAMES,
+        current_patch: str | None = None,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return Top 2~3 personal nemesis bans in `lane` from the sliding recent-games window.
+
+        Strictly requires `games >= min_games` (default 3) AND negative 14m laning performance
+        (`laneScore14 < 0` or `avgGoldDiff14 < -150`). Excludes already `banned_ids`.
+        """
+        norm_lane = normalize_lane(lane) if lane else None
+        if not puuid or not norm_lane:
+            return []
+        window_rows = rows if rows is not None else self.recent_records(puuid, window_games=window_games)
+        if not window_rows:
+            return []
+
+        eff_patch = current_patch
+        if eff_patch is None and window_rows:
+            eff_patch = str(window_rows[0].get('patch') or '') or None
+
+        banned_set = {int(cid) for cid in (banned_ids or ()) if isinstance(cid, int) and cid > 0}
+        grouped: dict[int, list[tuple[dict[str, Any], float]]] = {}
+        for rank_idx, row in enumerate(window_rows):
+            if row.get('my_lane') != norm_lane:
+                continue
+            eid = int(row['enemy_champion_id'])
+            if eid in banned_set:
+                continue
+            w = _row_weight(rank_idx, str(row.get('metric_source') or ''), str(row.get('patch') or ''), current_patch=eff_patch)
+            grouped.setdefault(eid, []).append((row, w))
+
+        candidates: list[dict[str, Any]] = []
+        min_g = max(1, int(min_games))
+        for eid, items in grouped.items():
+            if len(items) < min_g:
+                continue
+            agg = _aggregate_matchup_rows(items)
+            if agg['laneScore14'] < 0.0 or agg['avgGoldDiff14'] < -150:
+                candidates.append({
+                    'championId': eid,
+                    'lane': norm_lane,
+                    **agg,
+                })
+
+        candidates.sort(key=lambda c: (c['laneScore14'], c['avgGoldDiff14'], -c['games'], c['championId']))
+        return candidates[:max(1, int(limit))]
+
+    def query_personal_matchup(
+        self,
+        puuid: str,
+        lane: str | None,
+        enemy_champ_id: int | None,
+        *,
+        my_champ_id: int | None = None,
+        min_games: int = DEFAULT_MIN_GAMES,
+        window_games: int = DEFAULT_WINDOW_GAMES,
+        current_patch: str | None = None,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Query personal 14m matchup history against `enemy_champ_id` in `lane`.
+
+        Prefers exact `(my_champ_id vs enemy_champ_id)` if `>= min_games`;
+        otherwise falls back to all matches in `lane` against `enemy_champ_id` if `>= min_games`.
+        Returns `None` if fewer than `min_games` games exist.
+        """
+        norm_lane = normalize_lane(lane) if lane else None
+        eid = _positive_int(enemy_champ_id)
+        if not puuid or not norm_lane or eid is None:
+            return None
+        window_rows = rows if rows is not None else self.recent_records(puuid, window_games=window_games)
+        if not window_rows:
+            return None
+
+        eff_patch = current_patch
+        if eff_patch is None and window_rows:
+            eff_patch = str(window_rows[0].get('patch') or '') or None
+
+        min_g = max(1, int(min_games))
+        exact_items: list[tuple[dict[str, Any], float]] = []
+        lane_items: list[tuple[dict[str, Any], float]] = []
+        my_cid = _positive_int(my_champ_id)
+
+        for rank_idx, row in enumerate(window_rows):
+            if row.get('my_lane') != norm_lane or int(row['enemy_champion_id']) != eid:
+                continue
+            w = _row_weight(rank_idx, str(row.get('metric_source') or ''), str(row.get('patch') or ''), current_patch=eff_patch)
+            lane_items.append((row, w))
+            if my_cid is not None and int(row['my_champion_id']) == my_cid:
+                exact_items.append((row, w))
+
+        if len(exact_items) >= min_g:
+            chosen, scope = exact_items, 'champion'
+        elif len(lane_items) >= min_g:
+            chosen, scope = lane_items, 'lane'
+        else:
+            return None
+
+        agg = _aggregate_matchup_rows(chosen)
+        if agg['laneScore14'] <= -4.0 or agg['avgGoldDiff14'] <= -200:
+            tone = 'disadvantage'
+        elif agg['laneScore14'] >= 4.0 or agg['avgGoldDiff14'] >= 200:
+            tone = 'advantage'
+        else:
+            tone = 'even'
+
+        tag = f"你14m {agg['goldLabel']} · {agg['wins']}-{agg['losses']}"
+        return {
+            'championId': eid,
+            'myChampionId': my_cid if scope == 'champion' else None,
+            'lane': norm_lane,
+            'scope': scope,
+            'tone': tone,
+            'tag': tag,
+            **agg,
+        }
+
+
+class RankedLedgerService:
+    """Background phase-gated sync & zero-disk-I/O BP query service for the local ledger.
+
+    Enforces:
+      - Zero SQLite writes and zero LCU history/timeline requests during `InProgress` / `GameStart`.
+      - Cold-start backfill ONLY in idle lobby (`None` / `Lobby`), throttled.
+      - Single-match ingest ONLY once per `EndOfGame` / `PreEndOfGame` transition.
+      - In-memory window cache for sub-millisecond read-only BP queries.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: RankedLedgerStore | None = None,
+        client: Any | None = None,
+        backfill_interval: float = 180.0,
+        backfill_max_games: int = 20,
+        window_games: int = DEFAULT_WINDOW_GAMES,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.store = store or RankedLedgerStore()
+        self._client = client
+        self.backfill_interval = float(backfill_interval)
+        self.backfill_max_games = max(1, int(backfill_max_games))
+        self.window_games = max(10, int(window_games))
+        self._clock = clock
+
+        self._lock = threading.RLock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._current_phase: str | None = None
+        self._local_puuid: str | None = None
+        self._cached_puuid: str | None = None
+        self._cached_rows: list[dict[str, Any]] = []
+        self._cache_loaded: bool = False
+        self._in_flight: bool = False
+        self._last_backfill_at: float = float('-inf')
+        self._endgame_synced: bool = False
+        self._puuid_probed_at: float = float('-inf')
+
+    def _lcu_client(self) -> Any:
+        if self._client is None:
+            from ranked_stats import LocalRankedClient
+            self._client = LocalRankedClient()
+        return self._client
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ranked-ledger-bg')
+            return self._executor
+
+    def close(self) -> None:
+        with self._lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    def current_phase(self) -> str | None:
+        with self._lock:
+            return self._current_phase
+
+    def local_puuid(self) -> str | None:
+        with self._lock:
+            return self._local_puuid
+
+    def set_local_puuid(self, puuid: str | None) -> None:
+        if not is_valid_puuid(puuid):
+            return
+        with self._lock:
+            if self._local_puuid != puuid:
+                self._local_puuid = puuid
+                self._cache_loaded = False
+
+    def _reload_cache_locked(self, puuid: str) -> list[dict[str, Any]]:
+        rows = self.store.recent_records(puuid, window_games=self.window_games)
+        self._cached_puuid = puuid
+        self._cached_rows = rows
+        self._cache_loaded = True
+        return rows
+
+    def cached_window_rows(self, puuid: str | None = None) -> list[dict[str, Any]]:
+        """Read cached sliding window rows (loads from SQLite once on demand, zero writes)."""
+        with self._lock:
+            target = puuid or self._local_puuid
+            if not is_valid_puuid(target):
+                return []
+            if self._cache_loaded and self._cached_puuid == target:
+                return list(self._cached_rows)
+            return list(self._reload_cache_locked(target))
+
+    def query_personal_bans(
+        self,
+        lane: str | None,
+        banned_ids: set[int] | list[int] | tuple[int, ...] | frozenset[int] = (),
+        *,
+        puuid: str | None = None,
+        limit: int = 3,
+        min_games: int = DEFAULT_MIN_GAMES,
+    ) -> list[dict[str, Any]]:
+        target = puuid or self.local_puuid()
+        if not is_valid_puuid(target) or not lane:
+            return []
+        rows = self.cached_window_rows(target)
+        return self.store.query_personal_bans(
+            target, lane, banned_ids, limit=limit, min_games=min_games, rows=rows,
+        )
+
+    def query_personal_matchup(
+        self,
+        lane: str | None,
+        enemy_champ_id: int | None,
+        *,
+        my_champ_id: int | None = None,
+        puuid: str | None = None,
+        min_games: int = DEFAULT_MIN_GAMES,
+    ) -> dict[str, Any] | None:
+        target = puuid or self.local_puuid()
+        if not is_valid_puuid(target) or not lane or not enemy_champ_id:
+            return None
+        rows = self.cached_window_rows(target)
+        return self.store.query_personal_matchup(
+            target, lane, enemy_champ_id, my_champ_id=my_champ_id, min_games=min_games, rows=rows,
+        )
+
+    def ensure_local_puuid_async(self, *, min_interval: float = 10.0) -> str | None:
+        """Non-blocking read-only probe for local player's PUUID when not yet known (never during InProgress)."""
+        with self._lock:
+            if is_valid_puuid(self._local_puuid):
+                return self._local_puuid
+            if self._current_phase in ('InProgress', 'GameStart'):
+                return None
+            if not self.store.db_path.is_file():
+                # No local ledger rows exist yet; cold-start backfill in Lobby/None will populate DB & PUUID.
+                return None
+            now = self._clock()
+            if self._in_flight or now - self._puuid_probed_at < min_interval:
+                return None
+            self._in_flight = True
+            self._puuid_probed_at = now
+
+        def _probe() -> None:
+            puuid = None
+            try:
+                cur = self._lcu_client().fetch_current_summoner()
+                if isinstance(cur, dict) and is_valid_puuid(cur.get('puuid')):
+                    puuid = str(cur['puuid']).strip()
+            except Exception:
+                puuid = None
+            with self._lock:
+                self._in_flight = False
+                if puuid:
+                    self._local_puuid = puuid
+                    self._cache_loaded = False
+
+        self._get_executor().submit(_probe)
+        return None
+
+    def _sync_worker(self, *, mode: str, max_games: int) -> int:
+        """Background sync worker; re-verifies phase before EVERY LCU call & SQLite write."""
+        inserted = 0
+        try:
+            with self._lock:
+                phase_now = self._current_phase
+            if mode == 'backfill' and not is_backfill_phase_allowed(phase_now):
+                return 0
+            if mode == 'endgame' and not is_endgame_phase(phase_now):
+                return 0
+            if not is_write_phase_allowed(phase_now):
+                return 0
+
+            client = self._lcu_client()
+            puuid = self.local_puuid()
+            if not is_valid_puuid(puuid):
+                summ = client.fetch_current_summoner()
+                if isinstance(summ, dict) and is_valid_puuid(summ.get('puuid')):
+                    puuid = str(summ['puuid']).strip()
+                    with self._lock:
+                        self._local_puuid = puuid
+            if not is_valid_puuid(puuid):
+                return 0
+
+            # Re-verify phase before history pull.
+            if not is_write_phase_allowed(self.current_phase()):
+                return 0
+
+            end_idx = max(0, max_games - 1)
+            raw_hist = client.fetch_match_history_raw(puuid, beg_index=0, end_index=end_idx)
+            if not isinstance(raw_hist, dict):
+                return 0
+
+            outer = raw_hist.get('games')
+            games_list = (
+                outer.get('games') if isinstance(outer, dict) and isinstance(outer.get('games'), list)
+                else outer if isinstance(outer, list) else []
+            )
+            if not games_list:
+                return 0
+
+            existing = self.store.existing_game_ids(puuid)
+            new_records: list[dict[str, Any]] = []
+            for raw_game in games_list:
+                if not is_write_phase_allowed(self.current_phase()):
+                    return inserted
+                if not isinstance(raw_game, dict):
+                    continue
+                gid = _positive_int(raw_game.get('gameId'))
+                qid = _positive_int(raw_game.get('queueId'))
+                dur = _positive_int(raw_game.get('gameDuration'))
+                if not gid or gid in existing or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                    continue
+
+                game_obj = raw_game
+                parts = game_obj.get('participants')
+                # Per-PUUID match-history list often includes only 1 participant; fetch full 10-player detail when needed.
+                if not isinstance(parts, list) or len(parts) < 2:
+                    if not is_write_phase_allowed(self.current_phase()):
+                        return inserted
+                    detail = client.fetch_game_detail(gid)
+                    if isinstance(detail, dict):
+                        game_obj = detail
+
+                # Fetch pure-local read-only timeline for exact L1 14:00 plate metrics.
+                if not is_write_phase_allowed(self.current_phase()):
+                    return inserted
+                timeline = client.fetch_game_timeline(gid)
+                rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
+                if rec is not None:
+                    new_records.append(rec)
+                    existing.add(gid)
+                    if mode == 'endgame':
+                        break
+
+            # Final strict phase gate right before touching SQLite on disk!
+            final_phase = self.current_phase()
+            if new_records and is_write_phase_allowed(final_phase):
+                inserted = self.store.upsert_records(new_records, phase=final_phase, enforce_phase=True)
+                with self._lock:
+                    self._reload_cache_locked(puuid)
+            return inserted
+        finally:
+            with self._lock:
+                self._in_flight = False
+
+    def on_phase_update(self, phase: str | None, *, enabled: bool = True, wait: bool = False) -> str:
+        """React to LCU gameflow phase transitions with strict zero-in-game-I/O guarantees.
+
+        Returns action taken: `'skipped_disabled'`, `'rejected_in_game'`, `'busy'`,
+        `'throttled'`, `'endgame_sync'`, `'backfill_sync'`, or `'noop'`.
+        """
+        with self._lock:
+            self._current_phase = phase
+            if not is_endgame_phase(phase):
+                self._endgame_synced = False
+            if not enabled:
+                return 'skipped_disabled'
+            if not is_write_phase_allowed(phase):
+                return 'rejected_in_game'
+            if self._in_flight:
+                return 'busy'
+
+            now = self._clock()
+            if is_endgame_phase(phase):
+                if self._endgame_synced:
+                    return 'noop'
+                self._endgame_synced = True
+                self._in_flight = True
+                mode = 'endgame'
+                max_games = 5
+            elif is_backfill_phase_allowed(phase):
+                if now - self._last_backfill_at < self.backfill_interval:
+                    return 'throttled'
+                self._last_backfill_at = now
+                self._in_flight = True
+                mode = 'backfill'
+                max_games = self.backfill_max_games
+            else:
+                return 'noop'
+
+        fut = self._get_executor().submit(self._sync_worker, mode=mode, max_games=max_games)
+        if wait:
+            fut.result(timeout=10.0)
+        return f'{mode}_sync'
+
+
+__all__ = [
+    'ALLOWED_WRITE_PHASES',
+    'DEFAULT_MIN_GAMES',
+    'DEFAULT_WINDOW_GAMES',
+    'ENDGAME_SYNC_PHASES',
+    'IDLE_BACKFILL_PHASES',
+    'METRIC_FULL_GAME_FALLBACK',
+    'METRIC_TIMELINE_DELTAS_14',
+    'METRIC_TIMELINE_FRAMES_14',
+    'RankedLedgerService',
+    'RankedLedgerStore',
+    'compute_lane_score_14',
+    'default_ledger_db_path',
+    'extract_laning_14m_record',
+    'is_backfill_phase_allowed',
+    'is_endgame_phase',
+    'is_write_phase_allowed',
+    'normalize_participant_lane',
+]

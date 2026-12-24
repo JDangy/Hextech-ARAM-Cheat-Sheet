@@ -34,6 +34,11 @@ reader=CardReader(METRICS)
 HEARTBEAT = 5.0    # 空闲时的心跳间隔 (秒)
 
 
+def should_hibernate_watch(state):
+    """Hibernate all mss screen capture, OpenCV scanning, and OCR outside Hextech ARAM (KIWI)."""
+    return not isinstance(state, dict) or state.get('gameMode') != 'KIWI'
+
+
 def live():
     try:
         with urllib.request.urlopen('https://127.0.0.1:2999/liveclientdata/allgamedata', context=CTX, timeout=.35) as r:
@@ -148,6 +153,15 @@ with mss.MSS() as sct:
                     in_game, gate, sm, next_capture, next_probe, last_ocr_t, last_mode = False, ScanGate(), PopupStateMachine(), 0.0, 0.0, None, 'idle'
                 time.sleep(.5)
                 continue
+            if should_hibernate_watch(st):
+                # Ranked (420/440) & non-KIWI hard guarantee: zero mss grabs, zero OpenCV, zero OCR.
+                scan_window.clear()
+                reader.clear()
+                names_schedule.clear()
+                frames = []
+                publish_names(now)
+                time.sleep(.5)
+                continue
             front = foreground_target()
             focused = bool(front and front[2] == 'game')
             if focused and not foreground_game:
@@ -180,7 +194,7 @@ with mss.MSS() as sct:
                 gate.observe(now,st['lv'],st['dead'])
                 reader.clear();names_schedule.clear();next_probe=0.
                 last_page_probe = None
-            if st['gameMode']!='KIWI':
+            if should_hibernate_watch(st):
                 publish_names(now)
                 time.sleep(.5)
                 continue

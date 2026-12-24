@@ -11,6 +11,7 @@ from typing import Any
 from ranked_counter_data import (
     CANONICAL_LANES,
     DEFAULT_SOURCE,
+    LANE_FULL_LABELS_ZH,
     LANE_LABELS_ZH,
     load_counter_snapshot,
     normalize_lane,
@@ -84,6 +85,8 @@ def parse_bp_session(
     completed_pick_by_cell: dict[int, int] = {}
     has_any_pick_action: set[int] = set()
     bans_set: set[int] = set()
+    has_pending_bans = timer_phase == 'PLANNING'
+    saw_ban_action = False
 
     for group in actions:
         if not isinstance(group, list):
@@ -95,8 +98,12 @@ def parse_bp_session(
             cid = _positive_int(action.get('championId'))
             actor = action.get('actorCellId')
             done = action.get('completed') is True
-            if atype == 'ban' and done and cid:
-                bans_set.add(cid)
+            if atype == 'ban':
+                saw_ban_action = True
+                if done and cid:
+                    bans_set.add(cid)
+                elif not done:
+                    has_pending_bans = True
             elif atype == 'pick' and type(actor) is int:
                 has_any_pick_action.add(actor)
                 if done and cid:
@@ -164,6 +171,9 @@ def parse_bp_session(
         'isRanked': is_ranked,
         'anonymous': queue_id == RANKED_SOLO_QUEUE,
         'timerPhase': timer_phase,
+        'hasPendingBans': bool(has_pending_bans) if (saw_ban_action or timer_phase == 'PLANNING') else (
+            timer_phase not in ('FINALIZATION', 'GAME_STARTING') and not picked_ids and len(bans_set) < 10
+        ),
         'myTeam': my_team,
         'theirTeam': their_team,
         'bans': sorted(bans_set),
@@ -209,31 +219,188 @@ def primary_lane(champion_id: int, snapshot: dict[str, Any]) -> str | None:
     return max(rates.items(), key=lambda item: (item[1], -CANONICAL_LANES.index(item[0])))[0]
 
 
+def champion_available_lanes(champion_id: int, snapshot: dict[str, Any]) -> list[str]:
+    """Return canonical lanes that have non-empty counter rows for `champion_id`."""
+    entry = ((snapshot or {}).get('champions') or {}).get(str(champion_id))
+    if not isinstance(entry, dict):
+        return []
+    lanes = entry.get('lanes') or {}
+    return [
+        lane for lane in CANONICAL_LANES
+        if isinstance(lanes.get(lane), dict) and bool(lanes[lane].get('counters'))
+    ]
+
+
+def _normalize_side_name(side: Any) -> str | None:
+    if side in ('myTeam', 'left', 'ally', 'allies'):
+        return 'myTeam'
+    if side in ('theirTeam', 'right', 'enemy', 'enemies'):
+        return 'theirTeam'
+    return None
+
+
+def _unpack_manual_entry(value: Any) -> tuple[int | None, str | None, int | None]:
+    """Accept `(champion_id, lane)`, `{'championId', 'lane', 'cellId'}`, or bare lane string."""
+    if isinstance(value, str):
+        return None, normalize_lane(value), None
+    if isinstance(value, (tuple, list)) and len(value) >= 2:
+        cid = _positive_int(value[0])
+        lane = normalize_lane(value[1])
+        cell_id = value[2] if len(value) >= 3 and type(value[2]) is int else None
+        return cid, lane, cell_id
+    if isinstance(value, dict):
+        cid = _positive_int(value.get('championId'))
+        lane = normalize_lane(value.get('lane'))
+        raw_cell = value.get('cellId')
+        cell_id = raw_cell if type(raw_cell) is int else None
+        return cid, lane, cell_id
+    return None, None, None
+
+
+def prune_manual_lanes(
+    manual_lanes: dict[Any, Any] | None,
+    bp_state: dict[str, Any] | None,
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Keep only valid manual lane overrides matching currently locked slots & championIds.
+
+    Automatically drops overrides when a slot unlocks, swaps to a different championId,
+    or belongs to a different cellId/lobby.
+    """
+    if not isinstance(manual_lanes, dict) or not isinstance(bp_state, dict):
+        return {}
+    by_side_slot: dict[tuple[str, int], dict[str, Any]] = {}
+    by_side_cell: dict[tuple[str, int], dict[str, Any]] = {}
+    for side in ('myTeam', 'theirTeam'):
+        for idx, slot in enumerate((bp_state.get(side) or [])[:5]):
+            if not isinstance(slot, dict):
+                continue
+            slot_idx = int(slot.get('slot', idx))
+            by_side_slot[(side, slot_idx)] = slot
+            cid_cell = slot.get('cellId')
+            if type(cid_cell) is int:
+                by_side_cell[(side, cid_cell)] = slot
+
+    cleaned: dict[tuple[str, int], dict[str, Any]] = {}
+    for raw_key, raw_val in manual_lanes.items():
+        if not isinstance(raw_key, (tuple, list)) or len(raw_key) != 2:
+            continue
+        side = _normalize_side_name(raw_key[0])
+        if side is None or type(raw_key[1]) is not int:
+            continue
+        slot_ref = raw_key[1]
+        saved_cid, lane, saved_cell = _unpack_manual_entry(raw_val)
+        if lane not in CANONICAL_LANES:
+            continue
+        slot = by_side_slot.get((side, slot_ref))
+        if slot is None and (side, slot_ref) in by_side_cell:
+            slot = by_side_cell[(side, slot_ref)]
+        if slot is None or not slot.get('locked'):
+            continue
+        cur_cid = _positive_int(slot.get('championId'))
+        if not cur_cid:
+            continue
+        if saved_cid is not None and saved_cid != cur_cid:
+            continue
+        cur_cell = slot.get('cellId') if type(slot.get('cellId')) is int else None
+        if saved_cell is not None and cur_cell is not None and saved_cell != cur_cell:
+            continue
+        slot_idx = int(slot.get('slot', slot_ref))
+        cleaned[(side, slot_idx)] = {
+            'championId': cur_cid,
+            'lane': lane,
+            'cellId': cur_cell,
+        }
+    return cleaned
+
+
+def _extract_side_manual_lanes(
+    team_slots: list[dict[str, Any]],
+    manual_lanes: dict[Any, Any] | None,
+) -> dict[int, str]:
+    """Resolve slot-indexed manual lanes `{slot_idx: lane}` for one team."""
+    if not isinstance(manual_lanes, dict) or not manual_lanes:
+        return {}
+    by_slot: dict[int, dict[str, Any]] = {}
+    by_cell: dict[int, dict[str, Any]] = {}
+    for idx, slot in enumerate(team_slots[:5]):
+        if not isinstance(slot, dict):
+            continue
+        s_idx = int(slot.get('slot', idx))
+        by_slot[s_idx] = slot
+        cell = slot.get('cellId')
+        if type(cell) is int:
+            by_cell[cell] = slot
+
+    resolved: dict[int, str] = {}
+    for raw_key, raw_val in manual_lanes.items():
+        if type(raw_key) is not int:
+            continue
+        saved_cid, lane, saved_cell = _unpack_manual_entry(raw_val)
+        if lane not in CANONICAL_LANES:
+            continue
+        slot = by_slot.get(raw_key) or by_cell.get(raw_key)
+        if not slot or not slot.get('locked'):
+            continue
+        cur_cid = _positive_int(slot.get('championId'))
+        if not cur_cid or (saved_cid is not None and saved_cid != cur_cid):
+            continue
+        cur_cell = slot.get('cellId') if type(slot.get('cellId')) is int else None
+        if saved_cell is not None and cur_cell is not None and saved_cell != cur_cell:
+            continue
+        resolved[int(slot.get('slot', raw_key))] = lane
+    return resolved
+
+
 def infer_team_lanes(
     team_slots: list[dict[str, Any]],
     snapshot: dict[str, Any],
     *,
     trust_assigned: bool = False,
+    manual_lanes: dict[Any, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Infer most likely lane for every locked champion in a team.
 
-    - For allies (`trust_assigned=True`): honor LCU `assignedPosition` when present and
-      supported by counter data (or not clearly a role swap); fall back to primary lane /
-      joint inference otherwise.
-    - For enemies (`trust_assigned=False`): solve exact maximum-log-likelihood injective
-      assignment over the 5 canonical lanes using each champion's fused role rates.
+    Priority order:
+      1. Manual user overrides (`manual_lanes`) ALWAYS win (even if two slots intentionally
+         share the same lane). Manually pinned lanes are marked occupied (`taken_lanes`) so
+         remaining non-manual slots automatically re-solve without colliding.
+      2. For allies (`trust_assigned=True`): honor LCU `assignedPosition` when present,
+         unoccupied (or not clearly swappable), and supported by counter data; fall back to
+         primary lane / joint inference otherwise.
+      3. For remaining slots (including all non-manual enemies): solve exact maximum-log-
+         likelihood injective assignment over the unoccupied canonical lanes.
     """
     locked = [slot for slot in team_slots if slot.get('locked') and slot.get('championId')]
     if not locked:
         return {}
 
     champions_map = (snapshot or {}).get('champions') or {}
+    manual_map = _extract_side_manual_lanes(team_slots, manual_lanes)
     resolved: dict[int, dict[str, Any]] = {}
     taken_lanes: set[str] = set()
     to_infer: list[dict[str, Any]] = []
 
+    # Pass 1: Lock in all user manual overrides first so their lanes propagate as occupied.
     for slot in locked:
         idx = int(slot['slot'])
+        cid = int(slot['championId'])
+        if idx in manual_map:
+            m_lane = manual_map[idx]
+            flex = is_flex_champion(cid, snapshot)
+            resolved[idx] = {
+                'lane': m_lane,
+                'source': 'manual',
+                'isFlex': flex,
+                'isManual': True,
+                'showLaneBadge': True,
+            }
+            taken_lanes.add(m_lane)
+
+    # Pass 2: Resolve non-manual slots (assigned positions for allies, or queue for joint inference).
+    for slot in locked:
+        idx = int(slot['slot'])
+        if idx in resolved:
+            continue
         cid = int(slot['championId'])
         assigned = normalize_lane(slot.get('assignedPosition')) if trust_assigned else None
         rates = champion_lane_rates(cid, snapshot)
@@ -248,11 +415,19 @@ def infer_team_lanes(
             # Detect obvious role swap: assigned lane has 0% presence and no counter data,
             # while champion overwhelmingly belongs to another lane (>= 70%).
             obvious_swap = (not has_assigned_counters and assigned_rate < 0.03 and top_lane is not None and top_rate >= 0.70)
-            if not obvious_swap:
+            # If another ally was manually placed in this lane, defer to joint inference when
+            # this champion has another viable lane so role swaps propagate smoothly.
+            other_viable = any(
+                lane != assigned and lane not in taken_lanes and rate >= FLEX_SECOND_LANE_MIN_RATE
+                for lane, rate in rates.items()
+            )
+            taken_conflict = assigned in taken_lanes and (other_viable or assigned_rate < 0.70)
+            if not obvious_swap and not taken_conflict:
                 resolved[idx] = {
                     'lane': assigned,
                     'source': 'assigned',
                     'isFlex': flex,
+                    'isManual': False,
                     'showLaneBadge': False,
                 }
                 taken_lanes.add(assigned)
@@ -260,7 +435,7 @@ def infer_team_lanes(
         to_infer.append(slot)
 
     if to_infer:
-        # Exact optimal injective matching over remaining lanes (at most 5! = 120 permutations).
+        # Exact optimal injective matching over unoccupied lanes (at most 5! = 120 permutations).
         available_lanes = [lane for lane in CANONICAL_LANES if lane not in taken_lanes]
         if len(to_infer) > len(available_lanes):
             available_lanes = list(CANONICAL_LANES)
@@ -300,6 +475,7 @@ def infer_team_lanes(
                 'lane': chosen_lane,
                 'source': 'swap-fallback' if was_swapped else 'inferred',
                 'isFlex': flex,
+                'isManual': False,
                 'showLaneBadge': bool(flex or was_swapped),
             }
 
@@ -353,12 +529,15 @@ def compute_bp_counters(
     *,
     source: str = DEFAULT_SOURCE,
     limit: int = 3,
+    manual_lanes: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute Top 3 counter recommendations for both sides of a Ranked BP session.
 
     Semantics on BOTH sides: "who counters this locked champion most".
     Excludes all banned champions and all locked champions across both teams,
     dynamically backfilling from the Top 10~15 offline list.
+    Supports per-slot `manual_lanes` overrides with automatic stale pruning and
+    constraint propagation for remaining non-manual slots.
     """
     if not isinstance(bp_state, dict):
         return {'active': False, 'myTeam': [], 'theirTeam': [], 'excludedIds': []}
@@ -375,10 +554,37 @@ def compute_bp_counters(
     }
     excluded = bans | picked
 
-    my_lanes = infer_team_lanes(my_slots, snap, trust_assigned=True)
-    their_lanes = infer_team_lanes(their_slots, snap, trust_assigned=False)
+    pruned_manual = prune_manual_lanes(manual_lanes, bp_state)
+    my_manual = {slot_idx: entry for (side, slot_idx), entry in pruned_manual.items() if side == 'myTeam'}
+    their_manual = {slot_idx: entry for (side, slot_idx), entry in pruned_manual.items() if side == 'theirTeam'}
 
-    def _build_side(slots: list[dict[str, Any]], lane_map: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    my_lanes = infer_team_lanes(my_slots, snap, trust_assigned=True, manual_lanes=my_manual)
+    their_lanes = infer_team_lanes(their_slots, snap, trust_assigned=False, manual_lanes=their_manual)
+
+    def _auto_lane_for(
+        slots: list[dict[str, Any]],
+        side_manual: dict[int, dict[str, Any]],
+        idx: int,
+        lane_meta: dict[str, Any],
+        *,
+        trust_assigned: bool,
+    ) -> str | None:
+        if not lane_meta.get('isManual'):
+            return lane_meta.get('lane')
+        # Compute exact lane this slot would revert to if switched back to 'auto'
+        # while keeping other manual pins intact.
+        without_self = {k: v for k, v in side_manual.items() if k != idx}
+        reverted = infer_team_lanes(slots, snap, trust_assigned=trust_assigned, manual_lanes=without_self)
+        return (reverted.get(idx) or {}).get('lane')
+
+    def _build_side(
+        side_name: str,
+        slots: list[dict[str, Any]],
+        lane_map: dict[int, dict[str, Any]],
+        side_manual: dict[int, dict[str, Any]],
+        *,
+        trust_assigned: bool,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for idx in range(5):
             slot = slots[idx] if idx < len(slots) else {'slot': idx, 'championId': None, 'locked': False}
@@ -386,25 +592,40 @@ def compute_bp_counters(
             cid = int(slot['championId']) if locked else None
             lane_meta = lane_map.get(idx) or {}
             lane = lane_meta.get('lane')
+            is_manual = bool(lane_meta.get('isManual'))
+            is_flex = bool(lane_meta.get('isFlex'))
+            auto_lane = (
+                _auto_lane_for(slots, side_manual, idx, lane_meta, trust_assigned=trust_assigned)
+                if locked and cid else None
+            )
+            avail_lanes = champion_available_lanes(cid, snap) if locked and cid else []
             counters = (
                 top_counters_for_champion(cid, lane, snap, excluded_ids=excluded, limit=limit)
                 if locked and cid else []
             )
             out.append({
                 'slot': idx,
+                'cellId': slot.get('cellId'),
                 'championId': cid,
                 'locked': locked,
                 'isSelf': bool(slot.get('isSelf')),
                 'lane': lane,
                 'laneLabel': LANE_LABELS_ZH.get(lane, '') if lane else '',
-                'isFlex': bool(lane_meta.get('isFlex')),
+                'laneFullLabel': LANE_FULL_LABELS_ZH.get(lane, '') if lane else '',
+                'autoLane': auto_lane,
+                'autoLaneLabel': LANE_LABELS_ZH.get(auto_lane, '') if auto_lane else '',
+                'laneSource': lane_meta.get('source'),
+                'isManualLane': is_manual,
+                'isFlex': is_flex,
+                'isFlexUnpinned': bool(side_name == 'theirTeam' and is_flex and not is_manual),
+                'availableLanes': avail_lanes,
                 'showLaneBadge': bool(lane_meta.get('showLaneBadge')),
                 'counters': counters,
             })
         return out
 
-    my_out = _build_side(my_slots, my_lanes)
-    their_out = _build_side(their_slots, their_lanes)
+    my_out = _build_side('myTeam', my_slots, my_lanes, my_manual, trust_assigned=True)
+    their_out = _build_side('theirTeam', their_slots, their_lanes, their_manual, trust_assigned=False)
     has_any_locked = any(s['locked'] for s in (*my_out, *their_out))
     return {
         'active': has_any_locked,

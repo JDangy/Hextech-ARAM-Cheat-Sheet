@@ -605,6 +605,22 @@ SOFTWARE.
          </StackPanel>
         </Grid>
         <Grid Height="44">
+         <TextBlock Text="BP 底部极简推荐符文条" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedBpRunes" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 底部极简推荐符文条"/>
+        </Grid>
+        <Grid Height="44">
+         <TextBlock Text="BP 顶边阵容体检与发力期" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedBpComp" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 顶边阵容体检与发力期"/>
+        </Grid>
+        <Grid Height="44">
+         <TextBlock Text="局内按住 ~ 对线单杀与发力期" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedMatchupCard" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位局内按住波浪键对线单杀与发力期"/>
+        </Grid>
+        <Grid Height="44">
+         <TextBlock Text="本地14分钟对位黑账本与个人推荐Ban" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedLedger" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="本地14分钟对位黑账本与个人推荐Ban"/>
+        </Grid>
+        <Grid Height="44">
          <TextBlock Text="本地只读排位查战绩（不破匿名）" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
          <CheckBox x:Name="RankedStats" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="本地只读排位查战绩"/>
         </Grid>

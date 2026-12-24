@@ -386,6 +386,339 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
                 path.write_text(json.dumps({'ranked_counter_source': 'invalid_src'}), encoding='utf-8')
                 self.assertEqual(read_game_settings(path).ranked_counter_source, 'dual')
 
+    def test_lane_button_states_hotspots_and_dropdown_clamping(self):
+        """All locked slots emit lane trigger hotspots with 3 visual states; dropdown flips up/down and clamps."""
+        monitor = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        client = (320, 180, 1600, 900)
+        geo = bp_ui.compute_strip_geometry(monitor, client, 'right')
+
+        slots = [
+            {
+                'slot': 0, 'championId': 80, 'locked': True, 'isSelf': False,
+                'lane': 'utility', 'laneLabel': '辅', 'autoLane': 'utility', 'autoLaneLabel': '辅',
+                'isFlex': True, 'isFlexUnpinned': True, 'isManualLane': False,
+                'availableLanes': ['top', 'jungle', 'utility'],
+                'counters': [{'championId': 25, 'delta': 0.04, 'consensus': True}],
+            },
+            {
+                'slot': 1, 'championId': 79, 'locked': True, 'isSelf': False,
+                'lane': 'top', 'laneLabel': '上', 'autoLane': 'jungle', 'autoLaneLabel': '野',
+                'isFlex': True, 'isFlexUnpinned': False, 'isManualLane': True,
+                'availableLanes': ['top', 'jungle'],
+                'counters': [{'championId': 122, 'delta': 0.035, 'consensus': True}],
+            },
+            {
+                'slot': 2, 'championId': 157, 'locked': True, 'isSelf': False,
+                'lane': 'middle', 'laneLabel': '中', 'autoLane': 'middle', 'autoLaneLabel': '中',
+                'isFlex': False, 'isFlexUnpinned': False, 'isManualLane': False,
+                'availableLanes': ['middle', 'top'],
+                'counters': [{'championId': 84, 'delta': 0.03, 'consensus': False}],
+            },
+            {'slot': 3, 'locked': False, 'championId': None, 'counters': []},
+            {'slot': 4, 'locked': False, 'championId': None, 'counters': []},
+        ]
+        rendered = bp_ui.render_bp_counter_strip(slots, geo, active_slot=0, return_hotspots=True)
+        self.assertIsNotNone(rendered)
+        img, hotspots = rendered
+        # Locked slots 0, 1, 2 have hotspots; unlocked slots 3, 4 have NONE.
+        self.assertEqual(set(hotspots.keys()), {'lane-btn:theirTeam:0', 'lane-btn:theirTeam:1', 'lane-btn:theirTeam:2'})
+        for idx in (0, 1, 2):
+            bl, bt, br, bb = hotspots[f'lane-btn:theirTeam:{idx}']
+            b_top, b_bot = geo['slotBands'][idx]
+            self.assertGreaterEqual(bl, 0)
+            self.assertLessEqual(br, img.width)
+            self.assertGreaterEqual(bt, b_top)
+            self.assertLessEqual(bb, b_bot)
+
+        # Verify distinct pixel colors for the 3 visual states: flex amber, manual cyan (#0ac8b9), auto dark-gold.
+        px0 = list(img.crop(hotspots['lane-btn:theirTeam:0']).getdata())
+        px1 = list(img.crop(hotspots['lane-btn:theirTeam:1']).getdata())
+        px2 = list(img.crop(hotspots['lane-btn:theirTeam:2']).getdata())
+        self.assertIn(bp_ui.HEX_FLEX_BORDER, px0)
+        self.assertIn(bp_ui.HEX_MANUAL_BORDER, px1)
+        self.assertIn(bp_ui.HEX_BADGE_BORDER, px2)
+
+        # Render dropdown for slot 0 (Pantheon: top/jungle/utility available; middle/bottom unavailable).
+        dd_img, dd_spots, dd_rows = bp_ui.render_lane_dropdown(slots[0], geo['scale'], hover_key='top')
+        self.assertEqual(dd_img.size, bp_ui.dropdown_dimensions(geo['scale']))
+        self.assertEqual(len(dd_rows), 6)
+        self.assertIn('lane-select:auto', dd_spots)
+        self.assertIn('lane-select:top', dd_spots)
+        self.assertIn('lane-select:jungle', dd_spots)
+        self.assertIn('lane-select:utility', dd_spots)
+        self.assertIn('lane-disabled:middle', dd_spots)
+        self.assertIn('lane-disabled:bottom', dd_spots)
+        self.assertIn(bp_ui.HEX_DD_HOVER_BG, list(dd_img.getdata()))
+
+        # Hit-test mapping: center of 'top' returns 'top'; center of disabled 'middle' returns None; outside returns None.
+        tl, tt, tr, tb = dd_spots['lane-select:top']
+        self.assertEqual(bp_ui.hit_test_dropdown_row(dd_rows, (tl + tr) // 2, (tt + tb) // 2), 'top')
+        ml, mt, mr, mb = dd_spots['lane-disabled:middle']
+        self.assertIsNone(bp_ui.hit_test_dropdown_row(dd_rows, (ml + mr) // 2, (mt + mb) // 2))
+        self.assertIsNone(bp_ui.hit_test_dropdown_row(dd_rows, -5, 10))
+
+        # Downward expansion for top slot (slot 0) on centered client.
+        dd_down = bp_ui.compute_dropdown_geometry(monitor, geo, hotspots['lane-btn:theirTeam:0'], dd_img.size, client)
+        self.assertEqual(dd_down['direction'], 'down')
+        self.assertGreaterEqual(dd_down['x'], monitor['left'])
+        self.assertLessEqual(dd_down['x'] + dd_down['width'], monitor['width'])
+        self.assertGreaterEqual(dd_down['y'], monitor['top'])
+        self.assertLessEqual(dd_down['y'] + dd_down['height'], monitor['height'])
+
+        # Upward expansion for 5th slot (slot 4) when client sits near bottom of monitor!
+        low_client = (320, 560, 1600, 1280)
+        low_geo = bp_ui.compute_strip_geometry(monitor, low_client, 'right')
+        b4_top, b4_bot = low_geo['slotBands'][4]
+        slot4_btn = (low_geo['width'] - 38, b4_top + 6, low_geo['width'] - 4, b4_top + 22)
+        dd_up = bp_ui.compute_dropdown_geometry(monitor, low_geo, slot4_btn, dd_img.size, low_client)
+        self.assertEqual(dd_up['direction'], 'up')
+        self.assertLessEqual(dd_up['y'] + dd_up['height'], low_geo['y'] + slot4_btn[1])
+        self.assertGreaterEqual(dd_up['y'], monitor['top'])
+        self.assertLessEqual(dd_up['y'] + dd_up['height'], monitor['height'])
+
+        # Hard clamp on negative-coordinate monitor flush against left edge.
+        neg_mon = {'left': -1920, 'top': 0, 'width': 1920, 'height': 1080}
+        neg_client = (-1920, 340, -640, 1060)
+        neg_geo = bp_ui.compute_strip_geometry(neg_mon, neg_client, 'left')
+        dd_neg = bp_ui.compute_dropdown_geometry(neg_mon, neg_geo, (4, b4_top + 6, 38, b4_top + 22), dd_img.size, neg_client)
+        self.assertGreaterEqual(dd_neg['x'], neg_mon['left'])
+        self.assertLessEqual(dd_neg['x'] + dd_neg['width'], neg_mon['left'] + neg_mon['width'])
+        self.assertGreaterEqual(dd_neg['y'], neg_mon['top'])
+        self.assertLessEqual(dd_neg['y'] + dd_neg['height'], neg_mon['top'] + neg_mon['height'])
+
+    def test_non_activating_window_styles_and_overlay_focus_whitelist(self):
+        """Verify WS_EX_NOACTIVATE, WM_MOUSEACTIVATE->MA_NOACTIVATE, focus whitelist, and dropdown dismissal."""
+        import types
+        from unittest.mock import Mock
+        import win_overlay as wo
+
+        # 1. Verify Panel and its hotspot controls ALWAYS use WS_EX_NOACTIVATE and return MA_NOACTIVATE.
+        created_ex_styles = []
+        fake_hwnds = iter([1001, 2001, 2002])
+
+        def fake_create(ex, cls, title, style, *rest):
+            created_ex_styles.append(ex)
+            return next(fake_hwnds)
+
+        with (patch.object(wo.u32, 'RegisterClassW', return_value=1),
+              patch.object(wo.u32, 'CreateWindowExW', side_effect=fake_create),
+              patch.object(wo.u32, 'SetLayeredWindowAttributes', return_value=1),
+              patch.object(wo.u32, 'SetWindowPos', return_value=1),
+              patch.object(wo.u32, 'DestroyWindow', return_value=1),
+              patch.object(wo.u32, 'ShowWindow', return_value=1)):
+            panel = wo.Panel({'left': 0, 'top': 0, 'width': 1920, 'height': 1080})
+            try:
+                panel.size = (180, 400)
+                panel.visible = True
+                panel.game = 777
+                panel.target_hwnd = 777
+                panel.target_kind = 'client'
+                panel.view_kind = 'ranked-bp-dropdown'
+                panel.target_rect = (320, 180, 1600, 900)
+                panel.inline_anchor = (1284, 90)
+                self.assertEqual(panel.place(116, 160), (1604, 270))
+
+                # Add 2 hotspot controls and verify ex-styles & WM_MOUSEACTIVATE handling!
+                panel._set_controls({'lane-select:auto': (4, 5, 112, 29), 'lane-select:top': (4, 36, 112, 60)})
+                self.assertEqual(len(created_ex_styles), 3)
+                for ex in created_ex_styles:
+                    self.assertTrue(ex & wo.WS_EX_NOACTIVATE)
+                    self.assertTrue(ex & wo.WS_EX_TOOLWINDOW)
+
+                # Main panel AND every control hwnd return MA_NOACTIVATE on WM_MOUSEACTIVATE.
+                self.assertEqual(panel._wndproc(panel.hwnd, wo.WM_MOUSEACTIVATE, 0, 0), wo.MA_NOACTIVATE)
+                for ctrl_hwnd in panel._controls:
+                    self.assertEqual(panel._wndproc(ctrl_hwnd, wo.WM_MOUSEACTIVATE, 0, 0), wo.MA_NOACTIVATE)
+
+                # Panel._focus_matches_game accepts client hwnd AND our own dropdown/control hwnds!
+                self.assertTrue(panel._focus_matches_game(777))
+                self.assertTrue(panel._focus_matches_game(panel.hwnd))
+                for ctrl_hwnd in panel._controls:
+                    self.assertTrue(panel._focus_matches_game(ctrl_hwnd))
+                self.assertFalse(panel._focus_matches_game(99999))
+            finally:
+                panel.close()
+
+        # 2. Verify overlay.py focus whitelist includes strip + dropdown + control hwnds AND full interaction flow.
+        stubs = {}
+        for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
+            if mod not in sys.modules:
+                m = types.ModuleType(mod)
+                if mod == 'cv2':
+                    m.setNumThreads = lambda *a: None
+                    m.error = RuntimeError
+                elif mod == 'mss.exception':
+                    m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+                elif mod == 'match_headliner':
+                    m.label = lambda *a, **kw: None
+                stubs[mod] = m
+        with patch.dict(sys.modules, stubs):
+            import overlay
+
+            class _FakeInteractivePanel:
+                def __init__(self, hwnd, ctrl_hwnds=()):
+                    self.hwnd = hwnd
+                    self._controls = {h: ('act', (0, 0, 10, 10)) for h in ctrl_hwnds}
+                    self.visible = False
+                    self.desired = False
+                    self.actions = []
+                    self.hotspots = {}
+                    self.shown_count = 0
+
+                def show_image(self, img, persistent=False, *, hotspots=None):
+                    self.visible = self.desired = True
+                    self.hotspots = dict(hotspots or {})
+                    self.shown_count += 1
+                    return True
+
+                def show_decoration(self, img):
+                    self.visible = self.desired = True
+                    self.shown_count += 1
+                    return True
+
+                def keep_above(self, other):
+                    pass
+
+                def take_actions(self):
+                    out, self.actions = self.actions, []
+                    return out
+
+                def hide(self):
+                    self.visible = self.desired = False
+                    self.actions.clear()
+
+            sh = object.__new__(overlay.Shower)
+            sh.settings = overlay.GamePreferences(ranked_bp_counter_enabled=True, ranked_stats_enabled=False)
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+            sh.panel = Mock(desired=False, mon=mon)
+            sh.draft_right = sh.draft_panel = None
+            sh.ranked_bp_left = _FakeInteractivePanel(3001, (3101,))
+            sh.ranked_bp_right = _FakeInteractivePanel(3002, (3102,))
+            sh.ranked_bp_dropdown = _FakeInteractivePanel(3003, (3103, 3104))
+            sh.ranked_bp_manual_lanes = {}
+            sh.ranked_bp_open_menu = None
+            sh.ranked_bp_hover_item = None
+            sh.ranked_bp_hover_btn = None
+            sh.ranked_bp_strip_meta = {}
+            sh.ranked_bp_dropdown_meta = None
+            sh.ranked_bp_key = None
+            sh.ranked_bp_dropdown_key = None
+            sh.ranked_bp_session_sig = None
+            sh._bp_prev_keys = (False, False, False)
+            sh.visit = (777, None, 'champ_select', 1)
+
+            target = (777, (320, 180, 1600, 900), 'client')
+            # Focus whitelist check: client, left strip, right strip, dropdown, and their control hwnds!
+            hwnds = sh.ranked_bp_hwnds()
+            self.assertEqual(hwnds, {3001, 3101, 3002, 3102, 3003, 3103, 3104})
+            self.assertTrue(sh.is_ranked_bp_focused(target, fg=777))
+            self.assertTrue(sh.is_ranked_bp_focused(target, fg=3003))   # dropdown panel hwnd
+            self.assertTrue(sh.is_ranked_bp_focused(target, fg=3103))   # dropdown option control hwnd
+            self.assertTrue(sh.is_ranked_bp_focused(target, fg=3102))   # right strip button control hwnd
+            self.assertFalse(sh.is_ranked_bp_focused(target, fg=88888)) # external app
+
+            # Snapshot with Pantheon (80) + Gragas (79) on enemy team.
+            snap = {
+                'schemaVersion': 1, 'source': 'dual',
+                'champions': {
+                    '80': {'id': 80, 'lanes': {
+                        'utility': {'roleRate': 0.55, 'counters': [{'championId': 25, 'delta': 0.04, 'consensus': True}]},
+                        'top': {'roleRate': 0.30, 'counters': [{'championId': 54, 'delta': 0.05, 'consensus': True}]},
+                    }},
+                    '79': {'id': 79, 'lanes': {
+                        'top': {'roleRate': 0.52, 'counters': [{'championId': 122, 'delta': 0.04, 'consensus': True}]},
+                        'jungle': {'roleRate': 0.48, 'counters': [{'championId': 121, 'delta': 0.045, 'consensus': True}]},
+                    }},
+                },
+            }
+            bp_ev = {'draft': {'bp': {
+                'queueId': 420, 'isRanked': True, 'anonymous': True, 'bans': [],
+                'myTeam': [],
+                'theirTeam': [
+                    {'slot': 0, 'cellId': 5, 'championId': 80, 'locked': True},
+                    {'slot': 1, 'cellId': 6, 'championId': 79, 'locked': True},
+                ],
+            }}}
+
+            with patch('ranked_counter.load_counter_snapshot', return_value=snap):
+                sh.refresh_ranked_bp(target, bp_ev, True)
+                self.assertTrue(sh.ranked_bp_right.visible)
+                self.assertFalse(sh.ranked_bp_dropdown.visible)
+
+                # Click right strip slot 0 lane button -> opens dropdown!
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                self.assertTrue(sh.consume_ranked_bp_actions())
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                self.assertTrue(sh.ranked_bp_dropdown.visible)
+                self.assertEqual(sh.ranked_bp_open_menu['slot'], 0)
+
+                # Hover over 'top' row inside dropdown updates hover item.
+                dd_geo = sh.ranked_bp_dropdown_meta['geo']
+                tl, tt, tr, tb = sh.ranked_bp_dropdown_meta['hotspots']['lane-select:top']
+                sh.poll_ranked_bp_dropdown(
+                    True, key_state=lambda vk: 0,
+                    cursor_pos=(dd_geo['x'] + (tl + tr) // 2, dd_geo['y'] + (tt + tb) // 2),
+                )
+                self.assertEqual(sh.ranked_bp_hover_item, 'top')
+
+                # Click 'lane-select:top' -> locks Pantheon to top, closes dropdown, propagates Gragas to jungle!
+                sh.ranked_bp_dropdown.actions.append('lane-select:top')
+                self.assertTrue(sh.consume_ranked_bp_actions())
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                self.assertFalse(sh.ranked_bp_dropdown.visible)
+                self.assertEqual(sh.ranked_bp_manual_lanes[('theirTeam', 0)]['lane'], 'top')
+                right_slots = sh.ranked_bp_strip_meta['theirTeam']['slots']
+                self.assertEqual(right_slots[0]['lane'], 'top')
+                self.assertTrue(right_slots[0]['isManualLane'])
+                self.assertEqual(right_slots[1]['lane'], 'jungle')
+
+                # Re-open dropdown -> press Esc -> closes dropdown!
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                sh.consume_ranked_bp_actions()
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                self.assertTrue(sh.ranked_bp_dropdown.visible)
+                sh._bp_prev_keys = (False, False, False)
+                self.assertTrue(sh.poll_ranked_bp_dropdown(
+                    True, key_state=lambda vk: 0x8000 if vk == 0x1B else 0, cursor_pos=(10, 10),
+                ))
+                self.assertIsNone(sh.ranked_bp_open_menu)
+                self.assertFalse(sh.ranked_bp_dropdown.visible)
+
+                # Re-open dropdown -> click outside dropdown & buttons -> closes dropdown!
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                sh.consume_ranked_bp_actions()
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                self.assertTrue(sh.ranked_bp_dropdown.visible)
+                sh._bp_prev_keys = (False, False, False)
+                self.assertTrue(sh.poll_ranked_bp_dropdown(
+                    True, key_state=lambda vk: 0x8000 if vk == 0x01 else 0, cursor_pos=(500, 500),
+                ))
+                self.assertIsNone(sh.ranked_bp_open_menu)
+
+                # Re-open dropdown -> click SAME button again -> toggles closed!
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                sh.consume_ranked_bp_actions()
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                self.assertTrue(sh.ranked_bp_dropdown.visible)
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                sh.consume_ranked_bp_actions()
+                self.assertIsNone(sh.ranked_bp_open_menu)
+                self.assertFalse(sh.ranked_bp_dropdown.visible)
+
+                # Focus loss closes open dropdown & hides strips, while preserving manual overrides for same session!
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                sh.consume_ranked_bp_actions()
+                sh.refresh_ranked_bp(target, bp_ev, True, force=True)
+                sh.refresh_ranked_bp(target, bp_ev, False)
+                self.assertIsNone(sh.ranked_bp_open_menu)
+                self.assertFalse(sh.ranked_bp_right.visible)
+                self.assertIn(('theirTeam', 0), sh.ranked_bp_manual_lanes)
+
+                # Exiting ChampSelect (hide_draft) clears ALL manual overrides so next game starts fresh!
+                sh.mode = 'draft'
+                sh.hide_draft()
+                self.assertEqual(sh.ranked_bp_manual_lanes, {})
+
 
 if __name__ == '__main__':
     unittest.main()

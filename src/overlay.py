@@ -9,6 +9,7 @@
 """
 import argparse
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import subprocess
@@ -232,6 +233,13 @@ def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusi
         return None
 
 
+RANKED_PANEL_ATTRS = (
+    'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes',
+    'ranked_bp_rune_tip', 'ranked_bp_comp', 'ranked_bp_bans',
+    'ranked_tab_panel', 'ranked_matchup_panel',
+)
+
+
 def _is_ranked_event(ev):
     """True strictly for Ranked Solo/Duo (420) or Ranked Flex (440)."""
     if not isinstance(ev, dict):
@@ -245,6 +253,23 @@ def _is_ranked_event(ev):
         bp = draft.get('bp')
         if isinstance(bp, dict) and bp.get('isRanked'):
             return True
+    return False
+
+
+def _is_non_kiwi_match_event(ev):
+    """True when Ranked (420/440) or any non-KIWI in-match/loading state.
+
+    Guarantees hard hibernation of mss screen capture, OpenCV template/edge probes,
+    Windows OCR, and choice-light animations so Ranked FPS never degrades.
+    """
+    if not isinstance(ev, dict):
+        return False
+    if _is_ranked_event(ev):
+        return True
+    mode = ev.get('gameMode')
+    state = ev.get('state')
+    if state in ('loading', 'waiting', 'in_game', 'death') and mode not in (None, '', 'KIWI'):
+        return True
     return False
 
 
@@ -295,14 +320,66 @@ class Shower:
         self.draft_route = 0
         self.draft_bench_open = False
         self.ranked_stats = None
-        self.ranked_bp_left = self.ranked_bp_right = None
+        self.ranked_ledger = None
+        self.ranked_bp_left = self.ranked_bp_right = self.ranked_bp_dropdown = None
+        self.ranked_bp_runes = None
+        self.ranked_bp_rune_tip = None
+        self.ranked_bp_comp = None
+        self.ranked_bp_bans = None
         self.ranked_bp_key = None
+        self.ranked_bp_dropdown_key = None
+        self.ranked_bp_runes_key = None
+        self.ranked_bp_rune_tip_key = None
+        self.ranked_bp_comp_key = None
+        self.ranked_bp_bans_key = None
+        self.ranked_bp_rune_index = 0
+        self.ranked_bp_rune_context = None
+        self.ranked_bp_rune_bar_meta = None
+        self.ranked_bp_rune_hover = None
+        self.ranked_bp_manual_lanes = {}
+        self.ranked_bp_final_lanes = None
+        self.ranked_bp_open_menu = None
+        self.ranked_bp_hover_item = None
+        self.ranked_bp_hover_btn = None
+        self.ranked_bp_strip_meta = {}
+        self.ranked_bp_dropdown_meta = None
+        self.ranked_bp_session_sig = None
+        self._bp_prev_keys = (False, False, False)
         self.ranked_loading_windows = [None, None]
         self.ranked_loading_key = None
         self.ranked_tab_panel = None
         self.ranked_tab_key = None
+        self.ranked_matchup_panel = None
+        self.ranked_matchup_key = None
+        self.capture_dormant = False
         self.visit = None
         self.dismissed_views = {}
+
+    def sync_capture_dormancy(self, ev):
+        """Hibernate all screen grabs, OpenCV probes, OCR, and choice animations in Ranked / non-KIWI."""
+        dormant = _is_non_kiwi_match_event(ev)
+        was_dormant = getattr(self, 'capture_dormant', False)
+        self.capture_dormant = dormant
+        if dormant and not was_dormant:
+            self.cancel_exit_probe()
+            self._pending_choice_probe = None
+            self.choice_probe = None
+            glow = getattr(self, 'choice_glow', None)
+            if glow is not None:
+                glow.hide()
+            hover = getattr(self, 'choice_hover', None)
+            if hover is not None:
+                hover.hide()
+            readings = getattr(self, 'loading_readings', None)
+            if readings is not None:
+                readings.hide()
+            if getattr(self, '_choice_capture', None) is not None:
+                try:
+                    self._choice_capture.close()
+                except Exception:
+                    pass
+                self._choice_capture = None
+        return dormant
 
     def paint_panel(self,panel,image,hotspots=None,*,retained=False):
         from PIL import Image, ImageDraw
@@ -361,6 +438,8 @@ class Shower:
             self.refresh_draft(force=True)
 
     def guide_choice_frames(self, panel, count, epoch):
+        if getattr(self, 'capture_dormant', False):
+            return None
         from scan_flow import page_frames
         key = (panel.target_hwnd, tuple(panel.target_rect), count, epoch)
         now = time.monotonic()
@@ -381,6 +460,8 @@ class Shower:
 
     def reroll_layout(self, geometry_key, rect, heights):
         """Reuse only card positions from this offer, after checking its live rails."""
+        if getattr(self, 'capture_dormant', False):
+            return None
         if not self.measured_choice or self.measured_choice[0] != geometry_key:
             return None
         import choice_layout
@@ -413,6 +494,10 @@ class Shower:
         if stats_svc is not None:
             stats_svc.close()
             self.ranked_stats = None
+        ledger_svc = getattr(self, 'ranked_ledger', None)
+        if ledger_svc is not None:
+            ledger_svc.close()
+            self.ranked_ledger = None
 
     def panel_for(self):
         target = foreground_target() if self.frame_target is _UNBOUND else self.frame_target
@@ -446,6 +531,8 @@ class Shower:
         return self.scale(height, width,state)
 
     def show(self, ev, *, retry_footer=False, resume_choice_entry=False):
+        if getattr(self, 'capture_dormant', False) or _is_non_kiwi_match_event(ev):
+            return False
         if not self.owner_visible():
             return False
         p = self.panel_for()
@@ -665,12 +752,394 @@ class Shower:
             svc = self.ranked_stats = RankedStatsService()
         return svc
 
-    def hide_ranked_bp(self):
+    def _ranked_ledger_service(self):
+        svc = getattr(self, 'ranked_ledger', None)
+        if svc is None:
+            from ranked_ledger import RankedLedgerService
+            client = getattr(getattr(self, 'ranked_stats', None), 'client', None)
+            svc = self.ranked_ledger = RankedLedgerService(client=client)
+        return svc
+
+    def sync_ranked_ledger_phase(self, state):
+        """Notify the pure-local 14m ledger of current LCU phase (zero I/O in InProgress/GameStart)."""
+        if not isinstance(state, dict):
+            return 'noop'
+        st = state.get('state')
+        lcu_phase = state.get('lcuPhase')
+        if st in ('in_game', 'death'):
+            effective_phase = 'InProgress'
+        elif st in ('loading', 'waiting'):
+            effective_phase = 'GameStart'
+        elif st == 'champ_select':
+            effective_phase = 'ChampSelect'
+        else:
+            effective_phase = lcu_phase
+        if not effective_phase:
+            return 'noop'
+        enabled = getattr(self.settings, 'ranked_ledger_enabled', True)
+        if not enabled and getattr(self, 'ranked_ledger', None) is None:
+            return 'skipped_disabled'
+        return self._ranked_ledger_service().on_phase_update(effective_phase, enabled=enabled)
+
+    def ranked_bp_hwnds(self):
+        """Return all live Win32 HWNDs belonging to Ranked BP strips, lane dropdown, and rune bar."""
+        hwnds = set()
+        for attr in ('ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes'):
+            panel = getattr(self, attr, None)
+            if panel is None:
+                continue
+            hwnd = getattr(panel, 'hwnd', None)
+            if hwnd:
+                hwnds.add(hwnd)
+            controls = getattr(panel, '_controls', None)
+            if isinstance(controls, dict):
+                hwnds.update(h for h in controls if h)
+        return hwnds
+
+    def is_ranked_bp_focused(self, target, fg=None):
+        """True when LeagueClientUx or one of our own Ranked BP strips/dropdown holds focus."""
+        if not target or target[2] != 'client':
+            return False
+        fg_hwnd = foreground() if fg is None else fg
+        if not fg_hwnd:
+            return False
+        if fg_hwnd == target[0]:
+            return True
+        return fg_hwnd in self.ranked_bp_hwnds()
+
+    def close_ranked_bp_dropdown(self):
+        dd = getattr(self, 'ranked_bp_dropdown', None)
+        if dd is not None and dd.desired:
+            dd.hide()
+        had_open = getattr(self, 'ranked_bp_open_menu', None) is not None
+        self.ranked_bp_open_menu = None
+        self.ranked_bp_hover_item = None
+        self.ranked_bp_dropdown_key = None
+        self.ranked_bp_dropdown_meta = None
+        if had_open:
+            self.ranked_bp_key = None
+
+    def hide_ranked_bp_rune_tip(self):
+        panel = getattr(self, 'ranked_bp_rune_tip', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_rune_tip_key = None
+
+    def hide_ranked_bp_runes(self, *, reset_selection=False):
+        self.hide_ranked_bp_rune_tip()
+        panel = getattr(self, 'ranked_bp_runes', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_runes_key = None
+        self.ranked_bp_rune_bar_meta = None
+        self.ranked_bp_rune_hover = None
+        if reset_selection:
+            self.ranked_bp_rune_index = 0
+            self.ranked_bp_rune_context = None
+
+    def hide_ranked_bp_comp(self):
+        panel = getattr(self, 'ranked_bp_comp', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_comp_key = None
+
+    def hide_ranked_bp_bans(self):
+        panel = getattr(self, 'ranked_bp_bans', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_bp_bans_key = None
+
+    def hide_ranked_bp(self, *, clear_manual=False):
+        self.close_ranked_bp_dropdown()
+        self.hide_ranked_bp_runes(reset_selection=clear_manual)
+        self.hide_ranked_bp_comp()
+        self.hide_ranked_bp_bans()
         for attr in ('ranked_bp_left', 'ranked_bp_right'):
             panel = getattr(self, attr, None)
             if panel is not None and panel.desired:
                 panel.hide()
         self.ranked_bp_key = None
+        self.ranked_bp_hover_btn = None
+        self.ranked_bp_strip_meta = {}
+        if clear_manual:
+            manual = getattr(self, 'ranked_bp_manual_lanes', None)
+            if isinstance(manual, dict):
+                manual.clear()
+            else:
+                self.ranked_bp_manual_lanes = {}
+            self.ranked_bp_session_sig = None
+
+    def consume_ranked_bp_actions(self):
+        """Process clicks from Ranked BP lane buttons and dropdown options. Returns True if state changed."""
+        from ranked_counter_data import CANONICAL_LANES
+
+        changed = False
+        strip_meta = getattr(self, 'ranked_bp_strip_meta', None) or {}
+        if not isinstance(getattr(self, 'ranked_bp_manual_lanes', None), dict):
+            self.ranked_bp_manual_lanes = {}
+
+        # Handle dropdown selection first so picking an option closes cleanly.
+        dd = getattr(self, 'ranked_bp_dropdown', None)
+        if dd is not None and dd.visible:
+            for action in dd.take_actions():
+                if not isinstance(action, str):
+                    continue
+                if action.startswith('lane-select:'):
+                    choice = action.removeprefix('lane-select:')
+                    menu = getattr(self, 'ranked_bp_open_menu', None)
+                    if isinstance(menu, dict):
+                        key = (menu['side'], int(menu['slot']))
+                        if choice == 'auto':
+                            self.ranked_bp_manual_lanes.pop(key, None)
+                        elif choice in CANONICAL_LANES:
+                            self.ranked_bp_manual_lanes[key] = {
+                                'championId': int(menu['championId']),
+                                'lane': choice,
+                                'cellId': menu.get('cellId'),
+                            }
+                    self.close_ranked_bp_dropdown()
+                    self.ranked_bp_key = None
+                    changed = True
+
+        # Handle trigger button clicks on both left and right strips.
+        for attr in ('ranked_bp_left', 'ranked_bp_right'):
+            panel = getattr(self, attr, None)
+            if panel is None or not panel.visible:
+                continue
+            for action in panel.take_actions():
+                if not isinstance(action, str) or not action.startswith('lane-btn:'):
+                    continue
+                parts = action.split(':')
+                if len(parts) != 3 or not parts[2].isdigit():
+                    continue
+                side_name, slot_idx = parts[1], int(parts[2])
+                cur_open = getattr(self, 'ranked_bp_open_menu', None)
+                if cur_open and cur_open.get('side') == side_name and cur_open.get('slot') == slot_idx:
+                    self.close_ranked_bp_dropdown()
+                    changed = True
+                    continue
+                side_info = strip_meta.get(side_name) or {}
+                slots = side_info.get('slots') or ()
+                slot = slots[slot_idx] if 0 <= slot_idx < len(slots) else None
+                if slot and slot.get('locked') and slot.get('championId'):
+                    self.ranked_bp_open_menu = {
+                        'side': side_name,
+                        'slot': slot_idx,
+                        'championId': int(slot['championId']),
+                        'cellId': slot.get('cellId'),
+                    }
+                    self.ranked_bp_hover_item = None
+                    self.ranked_bp_dropdown_key = None
+                    self.ranked_bp_key = None
+                    changed = True
+
+        # Handle page switcher clicks (1 / 2 / 3) on the bottom recommended rune bar.
+        rune_panel = getattr(self, 'ranked_bp_runes', None)
+        if rune_panel is not None and rune_panel.visible:
+            for action in rune_panel.take_actions():
+                if not isinstance(action, str) or not action.startswith('rune-page:'):
+                    continue
+                raw_idx = action.removeprefix('rune-page:')
+                if raw_idx.isdigit():
+                    new_idx = int(raw_idx)
+                    if new_idx != getattr(self, 'ranked_bp_rune_index', 0):
+                        self.ranked_bp_rune_index = new_idx
+                        self.ranked_bp_runes_key = None
+                        changed = True
+        return changed
+
+    def poll_ranked_bp_dropdown(self, focused, *, key_state=None, cursor_pos=None):
+        """Handle hover highlights, Esc dismissal, and outside-click dismissal for Ranked BP dropdown."""
+        from ranked_bp_overlay import hit_test_dropdown_row
+
+        if key_state is None:
+            key_state = ctypes.windll.user32.GetAsyncKeyState
+        l_down = bool(key_state(0x01) & 0x8000)
+        r_down = bool(key_state(0x02) & 0x8000)
+        esc_down = bool(key_state(0x1B) & 0x8000)
+        prev_l, prev_r, prev_esc = getattr(self, '_bp_prev_keys', (False, False, False))
+        self._bp_prev_keys = (l_down, r_down, esc_down)
+        l_edge = l_down and not prev_l
+        r_edge = r_down and not prev_r
+        esc_edge = esc_down and not prev_esc
+
+        menu = getattr(self, 'ranked_bp_open_menu', None)
+        if not focused:
+            changed_unfocused = False
+            if menu is not None:
+                self.close_ranked_bp_dropdown()
+                changed_unfocused = True
+            if getattr(self, 'ranked_bp_hover_btn', None) is not None:
+                self.ranked_bp_hover_btn = None
+                changed_unfocused = True
+            if getattr(self, 'ranked_bp_rune_hover', None) is not None:
+                self.ranked_bp_rune_hover = None
+                self.hide_ranked_bp_rune_tip()
+                changed_unfocused = True
+            return changed_unfocused
+
+        if cursor_pos is None:
+            pt = ctypes.wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                cursor_pos = (pt.x, pt.y)
+
+        changed = False
+        strip_meta = getattr(self, 'ranked_bp_strip_meta', None) or {}
+
+        def _cursor_in_any_trigger(pos):
+            if pos is None:
+                return None
+            cx, cy = pos
+            for sname, sinfo in strip_meta.items():
+                geo = sinfo.get('geo')
+                if not geo:
+                    continue
+                sx, sy = geo['x'], geo['y']
+                for act, (bl, bt, br, bb) in (sinfo.get('hotspots') or {}).items():
+                    if sx + bl <= cx < sx + br and sy + bt <= cy < sy + bb:
+                        parts = act.split(':')
+                        if len(parts) == 3 and parts[2].isdigit():
+                            return (sname, int(parts[2]))
+            return None
+
+        if menu is not None:
+            if esc_edge:
+                self.close_ranked_bp_dropdown()
+                return True
+
+            dd_meta = getattr(self, 'ranked_bp_dropdown_meta', None)
+            inside_dd = False
+            new_hover = None
+            if dd_meta and cursor_pos is not None:
+                dgeo = dd_meta['geo']
+                lx = cursor_pos[0] - dgeo['x']
+                ly = cursor_pos[1] - dgeo['y']
+                if 0 <= lx < dgeo['width'] and 0 <= ly < dgeo['height']:
+                    inside_dd = True
+                    new_hover = hit_test_dropdown_row(dd_meta.get('rows'), lx, ly)
+
+            if new_hover != getattr(self, 'ranked_bp_hover_item', None):
+                self.ranked_bp_hover_item = new_hover
+                changed = True
+
+            if not inside_dd:
+                if r_edge:
+                    self.close_ranked_bp_dropdown()
+                    return True
+                if l_edge and _cursor_in_any_trigger(cursor_pos) is None:
+                    self.close_ranked_bp_dropdown()
+                    return True
+
+        # Track subtle hover state on strip lane buttons.
+        hovered_btn = _cursor_in_any_trigger(cursor_pos)
+        if hovered_btn != getattr(self, 'ranked_bp_hover_btn', None):
+            self.ranked_bp_hover_btn = hovered_btn
+            changed = True
+
+        # Track hover on the minimalist bottom rune capsule & its 1/2/3 page switcher dots.
+        new_rune_hover = None
+        rune_meta = getattr(self, 'ranked_bp_rune_bar_meta', None)
+        rune_panel = getattr(self, 'ranked_bp_runes', None)
+        if (isinstance(rune_meta, dict) and cursor_pos is not None
+                and rune_panel is not None and rune_panel.visible):
+            rgeo = rune_meta.get('geo')
+            if isinstance(rgeo, dict):
+                rx = cursor_pos[0] - int(rgeo['x'])
+                ry = cursor_pos[1] - int(rgeo['y'])
+                if 0 <= rx < int(rgeo['width']) and 0 <= ry < int(rgeo['height']):
+                    new_rune_hover = 'bar'
+                    for act, (hl, ht, hr, hb) in (rune_meta.get('hotspots') or {}).items():
+                        if act.startswith('rune-page:') and hl <= rx < hr and ht <= ry < hb:
+                            raw_i = act.removeprefix('rune-page:')
+                            if raw_i.isdigit():
+                                new_rune_hover = int(raw_i)
+                                break
+        if new_rune_hover != getattr(self, 'ranked_bp_rune_hover', None):
+            self.ranked_bp_rune_hover = new_rune_hover
+            if new_rune_hover is None:
+                self.hide_ranked_bp_rune_tip()
+            changed = True
+        return changed
+
+    def _refresh_ranked_bp_dropdown(self, target, mon, *, force=False):
+        from ranked_bp_overlay import compute_dropdown_geometry, dropdown_dimensions, render_lane_dropdown
+
+        menu = getattr(self, 'ranked_bp_open_menu', None)
+        if not isinstance(menu, dict):
+            dd = getattr(self, 'ranked_bp_dropdown', None)
+            if dd is not None and dd.desired:
+                dd.hide()
+            self.ranked_bp_dropdown_key = None
+            self.ranked_bp_dropdown_meta = None
+            return
+
+        side_name = menu.get('side')
+        slot_idx = int(menu.get('slot', -1))
+        side_info = (getattr(self, 'ranked_bp_strip_meta', None) or {}).get(side_name) or {}
+        slots = side_info.get('slots') or ()
+        strip_geo = side_info.get('geo')
+        hotspots = side_info.get('hotspots') or {}
+        btn_rect = hotspots.get(f'lane-btn:{side_name}:{slot_idx}')
+        slot = slots[slot_idx] if 0 <= slot_idx < len(slots) else None
+
+        if (not slot or not slot.get('locked') or slot.get('championId') != menu.get('championId')
+                or not strip_geo or not btn_rect):
+            self.close_ranked_bp_dropdown()
+            return
+
+        scale = float(strip_geo['scale'])
+        hover_key = getattr(self, 'ranked_bp_hover_item', None)
+        dd_size = dropdown_dimensions(scale)
+        dd_geo = compute_dropdown_geometry(mon, strip_geo, btn_rect, dd_size, client_rect=target[1])
+
+        dd_key = (
+            target, (mon['left'], mon['top'], mon['width'], mon['height']),
+            side_name, slot_idx, slot.get('championId'), slot.get('lane'),
+            slot.get('autoLane'), bool(slot.get('isManualLane')),
+            tuple(slot.get('availableLanes') or ()),
+            hover_key, dd_geo['x'], dd_geo['y'],
+        )
+        dd_panel = getattr(self, 'ranked_bp_dropdown', None)
+        if not force and dd_key == getattr(self, 'ranked_bp_dropdown_key', None) and dd_panel and dd_panel.visible:
+            self._keep_ranked_bp_popups_above()
+            return
+
+        dd_img, dd_hotspots, dd_rows = render_lane_dropdown(slot, scale, hover_key=hover_key)
+        if dd_panel is None:
+            dd_panel = self.ranked_bp_dropdown = Panel(mon, log_path=SELFCHECK_LOG)
+        dd_panel.mon = mon
+        dd_panel.target_hwnd, dd_panel.target_rect, dd_panel.target_kind = target
+        dd_panel.view_kind = 'ranked-bp-dropdown'
+        dd_panel.inline_anchor = dd_geo['anchor']
+        dd_panel.show_image(dd_img, persistent=True, hotspots=dd_hotspots)
+        for attr in ('ranked_bp_left', 'ranked_bp_right'):
+            peer = getattr(self, attr, None)
+            if peer is not None and peer.visible and getattr(peer, 'hwnd', None):
+                dd_panel.keep_above(peer.hwnd)
+        self.ranked_bp_dropdown_key = dd_key
+        self.ranked_bp_dropdown_meta = {'geo': dd_geo, 'hotspots': dd_hotspots, 'rows': dd_rows}
+
+    def _keep_ranked_bp_popups_above(self):
+        dd_panel = getattr(self, 'ranked_bp_dropdown', None)
+        if dd_panel is not None and dd_panel.visible and getattr(dd_panel, 'hwnd', None):
+            for attr in ('ranked_bp_left', 'ranked_bp_right'):
+                peer = getattr(self, attr, None)
+                if peer is not None and peer.visible and getattr(peer, 'hwnd', None):
+                    dd_panel.keep_above(peer.hwnd)
+        tip_panel = getattr(self, 'ranked_bp_rune_tip', None)
+        rune_panel = getattr(self, 'ranked_bp_runes', None)
+        if (tip_panel is not None and tip_panel.visible and getattr(tip_panel, 'hwnd', None)
+                and rune_panel is not None and rune_panel.visible and getattr(rune_panel, 'hwnd', None)):
+            tip_panel.keep_above(rune_panel.hwnd)
+
+    def close_ranked_panels(self):
+        for attr in RANKED_PANEL_ATTRS:
+            win = getattr(self, attr, None)
+            if win is not None:
+                win.close()
+        for win in getattr(self, 'ranked_loading_windows', ()) or ():
+            if win is not None:
+                win.close()
 
     def hide_ranked_tab(self):
         panel = getattr(self, 'ranked_tab_panel', None)
@@ -678,16 +1147,242 @@ class Shower:
             panel.hide()
         self.ranked_tab_key = None
 
+    def hide_ranked_matchup(self):
+        panel = getattr(self, 'ranked_matchup_panel', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_matchup_key = None
+
     def clear_ranked_loading(self):
         for window in getattr(self, 'ranked_loading_windows', ()) or ():
             if window is not None and window.desired:
                 window.hide()
         self.ranked_loading_key = None
 
+    def _refresh_ranked_bp_top_edge(self, target, mon, bp, my_slots, their_slots, *, force=False):
+        """Coordinate the top-outside centered slot: Comp Health Pills XOR Personal Nemesis Bans.
+
+        Strict mutual exclusion guarantees the top edge NEVER stacks two rows.
+        """
+        from ranked_ban_overlay import (
+            compute_ban_bar_geometry,
+            render_personal_ban_bar,
+            should_show_personal_bans,
+        )
+        from ranked_comp_overlay import compute_comp_bar_geometry, monitor_work_area, render_bp_comp_pills
+        from ranked_insights import analyze_bp_comp
+
+        comp_enabled = getattr(self.settings, 'ranked_bp_comp_enabled', True)
+        ledger_enabled = getattr(self.settings, 'ranked_ledger_enabled', True)
+        analysis = analyze_bp_comp(my_slots, their_slots) if comp_enabled else {'active': False, 'pills': []}
+
+        cl, ct, cr, cb = target[1]
+        scale = max(0.45, min((cb - ct) / 720.0, 2.5))
+        work_area = monitor_work_area(mon)
+        work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+
+        if comp_enabled and analysis.get('active'):
+            # Comp health pills take priority once triggered -> immediately yield/hide Ban capsule!
+            self.hide_ranked_bp_bans()
+            pills_sig = tuple((p.get('kind'), p.get('tone'), p.get('text')) for p in (analysis.get('pills') or ()))
+            comp_key = (target, mon_rect, work_rect, pills_sig)
+            panel = getattr(self, 'ranked_bp_comp', None)
+            if not force and comp_key == getattr(self, 'ranked_bp_comp_key', None) and panel is not None and panel.visible:
+                return
+            img = render_bp_comp_pills(analysis, scale=scale)
+            if img is None:
+                self.hide_ranked_bp_comp()
+                return
+            geo = compute_comp_bar_geometry(mon, target[1], img.size, work_area=work_area)
+            if panel is None:
+                panel = self.ranked_bp_comp = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+            panel.mon = mon
+            panel.target_hwnd, panel.target_rect, panel.target_kind = target
+            panel.view_kind = 'ranked-bp-comp'
+            panel.inline_anchor = geo['anchor']
+            panel.show_decoration(img)
+            self.ranked_bp_comp_key = comp_key
+            return
+
+        # Comp pills inactive -> hide comp panel and check if personal ban capsule qualifies.
+        self.hide_ranked_bp_comp()
+        if not should_show_personal_bans(bp, analysis, ledger_enabled=ledger_enabled, comp_enabled=comp_enabled):
+            self.hide_ranked_bp_bans()
+            return
+
+        self_lane = self._ranked_bp_self_lane(bp, my_slots)
+        if not self_lane:
+            self.hide_ranked_bp_bans()
+            return
+
+        ledger = self._ranked_ledger_service()
+        ledger.ensure_local_puuid_async()
+        personal_bans = ledger.query_personal_bans(
+            self_lane,
+            bp.get('bans') or (),
+            limit=3,
+            min_games=3,
+        )
+        if not personal_bans:
+            self.hide_ranked_bp_bans()
+            return
+
+        bans_sig = tuple(
+            (b['championId'], b['avgGoldDiff14'], b['games']) for b in personal_bans
+        )
+        bans_key = (target, mon_rect, work_rect, self_lane, bans_sig)
+        ban_panel = getattr(self, 'ranked_bp_bans', None)
+        if not force and bans_key == getattr(self, 'ranked_bp_bans_key', None) and ban_panel is not None and ban_panel.visible:
+            return
+        img = render_personal_ban_bar(personal_bans, self_lane, scale=scale)
+        if img is None:
+            self.hide_ranked_bp_bans()
+            return
+        geo = compute_ban_bar_geometry(mon, target[1], img.size, work_area=work_area)
+        if ban_panel is None:
+            ban_panel = self.ranked_bp_bans = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+        ban_panel.mon = mon
+        ban_panel.target_hwnd, ban_panel.target_rect, ban_panel.target_kind = target
+        ban_panel.view_kind = 'ranked-bp-bans'
+        ban_panel.inline_anchor = geo['anchor']
+        ban_panel.show_decoration(img)
+        self.ranked_bp_bans_key = bans_key
+
+    @staticmethod
+    def _ranked_bp_self_lane(bp, my_slots):
+        self_locked = next((s for s in (my_slots or ()) if isinstance(s, dict) and s.get('isSelf') and s.get('lane')), None)
+        if self_locked:
+            return self_locked.get('lane')
+        raw_self = next((s for s in (bp.get('myTeam') or ()) if isinstance(s, dict) and s.get('isSelf')), None)
+        if raw_self and raw_self.get('assignedPosition'):
+            return raw_self.get('assignedPosition')
+        return None
+
+    def _refresh_ranked_bp_rune_tip(self, target, mon, work_area, *, force=False):
+        from ranked_rune_overlay import compute_rune_tooltip_geometry, render_rune_hover_tooltip
+        from ranked_runes import get_champion_base_winrate
+
+        hover = getattr(self, 'ranked_bp_rune_hover', None)
+        meta = getattr(self, 'ranked_bp_rune_bar_meta', None)
+        rune_panel = getattr(self, 'ranked_bp_runes', None)
+        if hover is None or not isinstance(meta, dict) or rune_panel is None or not rune_panel.visible:
+            self.hide_ranked_bp_rune_tip()
+            return
+
+        pages = meta.get('pages') or ()
+        if not pages:
+            self.hide_ranked_bp_rune_tip()
+            return
+        active_idx = int(getattr(self, 'ranked_bp_rune_index', 0))
+        tip_idx = hover if (isinstance(hover, int) and 0 <= hover < len(pages)) else active_idx
+        if not (0 <= tip_idx < len(pages)):
+            self.hide_ranked_bp_rune_tip()
+            return
+
+        champ_id = meta.get('champ_id')
+        lane = meta.get('lane')
+        bar_geo = meta['geo']
+        scale = float(bar_geo.get('scale', 1.0))
+        base_wr = get_champion_base_winrate(champ_id, lane)
+        work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        tip_key = (target, mon_rect, work_rect, champ_id, lane, tip_idx, base_wr, bar_geo['x'], bar_geo['y'])
+
+        tip_panel = getattr(self, 'ranked_bp_rune_tip', None)
+        if not force and tip_key == getattr(self, 'ranked_bp_rune_tip_key', None) and tip_panel is not None and tip_panel.visible:
+            if getattr(rune_panel, 'hwnd', None):
+                tip_panel.keep_above(rune_panel.hwnd)
+            return
+
+        tip_img = render_rune_hover_tooltip(pages, tip_idx, base_winrate=base_wr, scale=scale)
+        if tip_img is None:
+            self.hide_ranked_bp_rune_tip()
+            return
+        tip_geo = compute_rune_tooltip_geometry(mon, bar_geo, tip_img.size, target[1], work_area=work_area)
+        if tip_panel is None:
+            tip_panel = self.ranked_bp_rune_tip = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+        tip_panel.mon = mon
+        tip_panel.target_hwnd, tip_panel.target_rect, tip_panel.target_kind = target
+        tip_panel.view_kind = 'ranked-bp-rune-tip'
+        tip_panel.inline_anchor = tip_geo['anchor']
+        tip_panel.show_decoration(tip_img)
+        if getattr(rune_panel, 'hwnd', None):
+            tip_panel.keep_above(rune_panel.hwnd)
+        self.ranked_bp_rune_tip_key = tip_key
+
+    def _refresh_ranked_bp_runes(self, target, mon, my_slots, *, force=False):
+        from ranked_rune_overlay import compute_rune_bar_geometry, monitor_work_area, render_rune_bar
+        from ranked_runes import get_recommended_runes
+
+        if not getattr(self.settings, 'ranked_bp_runes_enabled', True):
+            self.hide_ranked_bp_runes(reset_selection=False)
+            return
+
+        self_slot = next((s for s in (my_slots or ()) if isinstance(s, dict) and s.get('isSelf')), None)
+        if not self_slot or not self_slot.get('locked') or not self_slot.get('championId'):
+            self.hide_ranked_bp_runes(reset_selection=True)
+            return
+
+        champ_id = int(self_slot['championId'])
+        lane = self_slot.get('lane')
+        ctx = (champ_id, lane)
+        if ctx != getattr(self, 'ranked_bp_rune_context', None):
+            self.ranked_bp_rune_context = ctx
+            self.ranked_bp_rune_index = 0
+            self.ranked_bp_runes_key = None
+            self.ranked_bp_rune_tip_key = None
+
+        pages = get_recommended_runes(champ_id, lane)
+        if not pages:
+            self.hide_ranked_bp_runes(reset_selection=False)
+            return
+
+        idx = int(getattr(self, 'ranked_bp_rune_index', 0))
+        if not 0 <= idx < len(pages):
+            idx = self.ranked_bp_rune_index = 0
+
+        cl, ct, cr, cb = target[1]
+        scale = max(0.45, min((cb - ct) / 720.0, 2.5))
+        work_area = monitor_work_area(mon)
+        work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        hover_raw = getattr(self, 'ranked_bp_rune_hover', None)
+        hover_dot = hover_raw if isinstance(hover_raw, int) else None
+        runes_key = (target, mon_rect, work_rect, champ_id, lane, idx, len(pages), hover_dot)
+
+        panel = getattr(self, 'ranked_bp_runes', None)
+        if not force and runes_key == getattr(self, 'ranked_bp_runes_key', None) and panel is not None and panel.visible:
+            self._refresh_ranked_bp_rune_tip(target, mon, work_area, force=False)
+            return
+
+        rendered = render_rune_bar(pages, active_index=idx, scale=scale, hover_index=hover_dot)
+        if rendered is None:
+            self.hide_ranked_bp_runes(reset_selection=False)
+            return
+        img, spots = rendered
+        geo = compute_rune_bar_geometry(mon, target[1], img.size, work_area=work_area)
+        if panel is None:
+            panel = self.ranked_bp_runes = Panel(mon, log_path=SELFCHECK_LOG)
+        panel.mon = mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = target
+        panel.view_kind = 'ranked-bp-runes'
+        panel.inline_anchor = geo['anchor']
+        panel.show_image(img, persistent=True, hotspots=spots or None)
+        self.ranked_bp_runes_key = runes_key
+        self.ranked_bp_rune_bar_meta = {
+            'geo': geo,
+            'hotspots': spots,
+            'pages': pages,
+            'champ_id': champ_id,
+            'lane': lane,
+        }
+        self._refresh_ranked_bp_rune_tip(target, mon, work_area, force=force)
+
     def refresh_ranked_bp(self, target, ev, focused, *, force=False):
-        """Render click-through outer Counter strips (and Flex teammate stats) in Ranked BP."""
+        """Render interactive non-activating outer Counter strips, lane dropdown, and bottom rune bar."""
         from ranked_bp_overlay import compute_strip_geometry, render_bp_counter_strip
-        from ranked_counter import compute_bp_counters
+        from ranked_counter import compute_bp_counters, prune_manual_lanes
 
         p = self.panel
         if p is not None and p.desired:
@@ -697,20 +1392,88 @@ class Shower:
             self.draft_panel.hide()
 
         bp = (ev.get('draft') or {}).get('bp')
-        if not focused or not target or target[2] != 'client' or not isinstance(bp, dict) or not bp.get('isRanked'):
-            self.hide_ranked_bp()
+        if not isinstance(bp, dict) or not bp.get('isRanked'):
+            self.hide_ranked_bp(clear_manual=True)
+            return
+
+        # Detect new BP lobby / phase reset so manual overrides never leak across games.
+        my_cells = tuple(s.get('cellId') for s in (bp.get('myTeam') or ()) if s.get('cellId') is not None)
+        their_cells = tuple(s.get('cellId') for s in (bp.get('theirTeam') or ()) if s.get('cellId') is not None)
+        session_sig = (getattr(self, 'visit', None), bp.get('queueId'), my_cells, their_cells)
+        prev_sig = getattr(self, 'ranked_bp_session_sig', None)
+        if prev_sig is not None and prev_sig != session_sig:
+            if isinstance(getattr(self, 'ranked_bp_manual_lanes', None), dict):
+                self.ranked_bp_manual_lanes.clear()
+            else:
+                self.ranked_bp_manual_lanes = {}
+            self.close_ranked_bp_dropdown()
+            self.hide_ranked_bp_runes(reset_selection=True)
+        self.ranked_bp_session_sig = session_sig
+
+        # Automatically prune overrides whose slot unlocked or swapped championId.
+        raw_manual = getattr(self, 'ranked_bp_manual_lanes', None)
+        manual_lanes = prune_manual_lanes(raw_manual, bp) if isinstance(raw_manual, dict) else {}
+        self.ranked_bp_manual_lanes = manual_lanes
+
+        if not focused or not target or target[2] != 'client':
+            self.hide_ranked_bp(clear_manual=False)
             return
 
         bp_enabled = getattr(self.settings, 'ranked_bp_counter_enabled', True)
+        runes_enabled = getattr(self.settings, 'ranked_bp_runes_enabled', True)
+        comp_enabled = getattr(self.settings, 'ranked_bp_comp_enabled', True)
+        ledger_enabled = getattr(self.settings, 'ranked_ledger_enabled', True)
         stats_enabled = getattr(self.settings, 'ranked_stats_enabled', True) and not bp.get('anonymous')
-        if not bp_enabled and not stats_enabled:
-            self.hide_ranked_bp()
+        if not bp_enabled and not stats_enabled and not runes_enabled and not comp_enabled and not ledger_enabled:
+            self.hide_ranked_bp(clear_manual=False)
             return
 
         source = getattr(self.settings, 'ranked_counter_source', 'dual')
-        counters = compute_bp_counters(bp, source=source) if bp_enabled else {
-            'active': False, 'myTeam': [], 'theirTeam': [], 'source': source,
+        counters = (
+            compute_bp_counters(bp, source=source, manual_lanes=manual_lanes)
+            if (bp_enabled or runes_enabled or comp_enabled or ledger_enabled) else {
+                'active': False, 'myTeam': [], 'theirTeam': [], 'source': source,
+            }
+        )
+        # Remember final/manual BP lane assignments for in-game `~` 1v1 matchup card.
+        _my_c = counters.get('myTeam') or []
+        _their_c = counters.get('theirTeam') or []
+        _self_slot = next((s for s in _my_c if isinstance(s, dict) and s.get('isSelf') and s.get('locked')), None)
+        _enemy_lanes = {
+            int(s['championId']): s['lane']
+            for s in _their_c
+            if isinstance(s, dict) and s.get('locked') and s.get('championId') and s.get('lane')
         }
+        if _self_slot or _enemy_lanes:
+            self.ranked_bp_final_lanes = {
+                'myChampionId': int(_self_slot['championId']) if (_self_slot and _self_slot.get('championId')) else None,
+                'myLane': _self_slot.get('lane') if _self_slot else None,
+                'enemyLanes': _enemy_lanes,
+            }
+
+        # Attach local 14m personal matchup micro-tags onto matching-lane enemy slots (strictly >= 3 games).
+        personal_matchup_sig = ()
+        if bp_enabled and ledger_enabled:
+            self_lane_eff = self._ranked_bp_self_lane(bp, _my_c)
+            self_champ_eff = int(_self_slot['championId']) if (_self_slot and _self_slot.get('championId')) else None
+            if self_lane_eff:
+                ledger = self._ranked_ledger_service()
+                ledger.ensure_local_puuid_async()
+                pm_entries = []
+                for eslot in _their_c:
+                    if not isinstance(eslot, dict) or not eslot.get('locked') or not eslot.get('championId'):
+                        continue
+                    if eslot.get('lane') == self_lane_eff:
+                        pm = ledger.query_personal_matchup(
+                            self_lane_eff,
+                            eslot['championId'],
+                            my_champ_id=self_champ_eff,
+                            min_games=3,
+                        )
+                        if pm is not None:
+                            eslot['personalMatchup'] = pm
+                            pm_entries.append((eslot.get('slot'), pm['championId'], pm['tag'], pm['tone']))
+                personal_matchup_sig = tuple(pm_entries)
         allies_stats = None
         if stats_enabled:
             sig = (bp.get('queueId'), tuple((s.get('cellId'), s.get('championId')) for s in bp.get('myTeam') or ()))
@@ -718,12 +1481,28 @@ class Shower:
             if snapshot and snapshot.get('phase') == 'champ_select' and not snapshot.get('anonymous'):
                 allies_stats = snapshot.get('allies')
 
+        # Auto-close dropdown if its target slot unlocked or changed champion.
+        open_menu = getattr(self, 'ranked_bp_open_menu', None)
+        if isinstance(open_menu, dict):
+            side_slots = counters.get(open_menu.get('side')) or ()
+            s_idx = int(open_menu.get('slot', -1))
+            cur_slot = side_slots[s_idx] if 0 <= s_idx < len(side_slots) else None
+            if not cur_slot or not cur_slot.get('locked') or cur_slot.get('championId') != open_menu.get('championId'):
+                self.close_ranked_bp_dropdown()
+                open_menu = None
+
         mon = p.mon if p is not None else self.mons[self.last_idx or 0]
         mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
         stats_sig = tuple(
             (s.get('status'), s.get('tierLabel'), s.get('recentWinRate'), s.get('streakTag'))
             for s in (allies_stats or ())
         )
+        manual_sig = tuple(sorted(
+            (side, idx, entry['championId'], entry['lane'])
+            for (side, idx), entry in manual_lanes.items()
+        ))
+        open_sig = (open_menu['side'], open_menu['slot']) if isinstance(open_menu, dict) else None
+        hover_btn = getattr(self, 'ranked_bp_hover_btn', None)
         key = (
             target, mon_rect, bp.get('queueId'), bp_enabled, stats_enabled, source,
             tuple(bp.get('bans') or ()),
@@ -731,19 +1510,42 @@ class Shower:
                   for s in bp.get('myTeam') or ()),
             tuple((s.get('slot'), s.get('championId'), s.get('locked'))
                   for s in bp.get('theirTeam') or ()),
-            stats_sig,
+            stats_sig, manual_sig, open_sig, hover_btn, personal_matchup_sig,
         )
         if not force and key == getattr(self, 'ranked_bp_key', None):
+            self._refresh_ranked_bp_dropdown(target, mon, force=False)
+            self._refresh_ranked_bp_runes(target, mon, counters.get('myTeam') or [], force=False)
+            self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [], counters.get('theirTeam') or [], force=False)
             return
 
         left_geo = compute_strip_geometry(mon, target[1], 'left', has_stats_header=bool(allies_stats))
         right_geo = compute_strip_geometry(mon, target[1], 'right', has_stats_header=False)
-        left_img = render_bp_counter_strip(counters.get('myTeam') or [], left_geo, teammate_stats=allies_stats)
-        right_img = render_bp_counter_strip(counters.get('theirTeam') or [], right_geo)
+        left_active = open_menu['slot'] if (open_menu and open_menu['side'] == 'myTeam') else None
+        right_active = open_menu['slot'] if (open_menu and open_menu['side'] == 'theirTeam') else None
+        left_hover = hover_btn[1] if (hover_btn and hover_btn[0] == 'myTeam') else None
+        right_hover = hover_btn[1] if (hover_btn and hover_btn[0] == 'theirTeam') else None
 
-        for attr, view_name, img, geo in (
-            ('ranked_bp_left', 'ranked-bp-left', left_img, left_geo),
-            ('ranked_bp_right', 'ranked-bp-right', right_img, right_geo),
+        left_slots = (counters.get('myTeam') or []) if bp_enabled else []
+        right_slots = (counters.get('theirTeam') or []) if bp_enabled else []
+        left_res = render_bp_counter_strip(
+            left_slots, left_geo, teammate_stats=allies_stats,
+            active_slot=left_active, hover_slot=left_hover, return_hotspots=True,
+        )
+        right_res = render_bp_counter_strip(
+            right_slots, right_geo,
+            active_slot=right_active, hover_slot=right_hover, return_hotspots=True,
+        )
+        left_img, left_spots = left_res if left_res is not None else (None, {})
+        right_img, right_spots = right_res if right_res is not None else (None, {})
+
+        self.ranked_bp_strip_meta = {
+            'myTeam': {'geo': left_geo, 'hotspots': left_spots, 'slots': left_slots},
+            'theirTeam': {'geo': right_geo, 'hotspots': right_spots, 'slots': right_slots},
+        }
+
+        for attr, view_name, img, spots, geo in (
+            ('ranked_bp_left', 'ranked-bp-left', left_img, left_spots, left_geo),
+            ('ranked_bp_right', 'ranked-bp-right', right_img, right_spots, right_geo),
         ):
             panel = getattr(self, attr, None)
             if img is None:
@@ -751,14 +1553,17 @@ class Shower:
                     panel.hide()
                 continue
             if panel is None:
-                panel = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+                panel = Panel(mon, log_path=SELFCHECK_LOG)
                 setattr(self, attr, panel)
             panel.mon = mon
             panel.target_hwnd, panel.target_rect, panel.target_kind = target
             panel.view_kind = view_name
             panel.inline_anchor = geo['anchor']
-            panel.show_decoration(img)
+            panel.show_image(img, persistent=True, hotspots=spots or None)
         self.ranked_bp_key = key
+        self._refresh_ranked_bp_dropdown(target, mon, force=True)
+        self._refresh_ranked_bp_runes(target, mon, counters.get('myTeam') or [], force=force)
+        self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [], counters.get('theirTeam') or [], force=force)
 
     def refresh_ranked_loading(self, owner, ev, *, force=False):
         from ranked_stats_views import render_loading_ranked_row
@@ -821,8 +1626,10 @@ class Shower:
         if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
             self.hide_ranked_tab()
             return
+        svc = self._ranked_stats_service()
         sig = (owner.target_hwnd, state.get('queueId'), state.get('heroId'))
-        snapshot = self._ranked_stats_service().request_match(sig, self_champion_id=state.get('heroId'))
+        snapshot = svc.request_match(sig, self_champion_id=state.get('heroId'))
+        item_gold = svc.request_live_item_gold(min_interval=1.5)
         if not snapshot or snapshot.get('phase') != 'match':
             return
         team_one = snapshot.get('teamOne') or []
@@ -833,13 +1640,19 @@ class Shower:
             tuple((p.get('championId'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
             for side in (team_one, team_two)
         )
-        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig)
+        gold_sig = (
+            (item_gold.get('orderTotal'), item_gold.get('chaosTotal'),
+             tuple(sorted((item_gold.get('byChampionId') or {}).items())))
+            if isinstance(item_gold, dict) else None
+        )
+        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig)
         panel = getattr(self, 'ranked_tab_panel', None)
         if key == getattr(self, 'ranked_tab_key', None) and panel is not None and panel.visible:
             return
         rendered = render_tab_ranked_board(
             team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
             queue_id=state.get('queueId') or snapshot.get('queueId'),
+            item_gold=item_gold,
         )
         if rendered is None:
             self.hide_ranked_tab()
@@ -854,6 +1667,60 @@ class Shower:
         if panel.show_decoration(image):
             self.ranked_tab_key = key
 
+    def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
+        """Show compact 1v1 lane matchup solo-kill & power-spike card ONLY while holding `~` in Ranked."""
+        from ranked_insights import build_matchup_card_data, resolve_ingame_lane_opponent
+        from ranked_matchup_overlay import render_matchup_card
+
+        if (not focused or not tilde_held or not fresh
+                or not getattr(self.settings, 'ranked_matchup_card_enabled', True)
+                or not _is_ranked_event(state)
+                or state.get('state') not in ('in_game', 'death')
+                or not state.get('heroId')):
+            self.hide_ranked_matchup()
+            return
+        rect = getattr(owner, 'target_rect', None)
+        if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
+            self.hide_ranked_matchup()
+            return
+        hero_id = int(state['heroId'])
+        svc = self._ranked_stats_service()
+        svc.request_live_item_gold(min_interval=1.5)
+        live_pl = svc.current_live_playerlist()
+        match_snap = svc.current()
+        if not match_snap or match_snap.get('phase') != 'match':
+            match_snap = svc.request_match((owner.target_hwnd, state.get('queueId'), hero_id),
+                                           self_champion_id=hero_id)
+        bp_lanes = getattr(self, 'ranked_bp_final_lanes', None)
+        if isinstance(bp_lanes, dict) and bp_lanes.get('myChampionId') not in (None, hero_id):
+            bp_lanes = None
+        resolved = resolve_ingame_lane_opponent(
+            hero_id,
+            live_playerlist=live_pl,
+            bp_lanes=bp_lanes,
+            match_snapshot=match_snap,
+        )
+        enemy_id = resolved.get('enemyChampionId')
+        lane = resolved.get('lane')
+        key = (owner.target_hwnd, tuple(rect), hero_id, enemy_id, lane)
+        panel = getattr(self, 'ranked_matchup_panel', None)
+        if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
+            return
+        card_data = build_matchup_card_data(hero_id, enemy_id, lane)
+        rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1])
+        if rendered is None:
+            self.hide_ranked_matchup()
+            return
+        image, anchor = rendered
+        if panel is None:
+            panel = self.ranked_matchup_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+        panel.mon = owner.mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
+        panel.view_kind = 'ranked-matchup-card'
+        panel.inline_anchor = anchor
+        if panel.show_decoration(image):
+            self.ranked_matchup_key = key
+
     def draft_rail_event(self, event):
         return {**event,'draftBenchOpen':getattr(self,'draft_bench_open',False)}
 
@@ -861,7 +1728,7 @@ class Shower:
         if self.mode == 'draft' and self.panel is not None and self.panel.desired:
             self.panel.hide()
         self.hide_draft_right()
-        self.hide_ranked_bp()
+        self.hide_ranked_bp(clear_manual=True)
         panel = getattr(self, 'draft_panel', None)
         if panel is not None and panel.desired:
             panel.hide()
@@ -926,13 +1793,13 @@ class Shower:
                 initial_cards.reset()
             return
         now = time.monotonic()
-        focused = self.frame_target is _UNBOUND or target[0] == foreground()
+        focused = self.frame_target is _UNBOUND or self.is_ranked_bp_focused(target)
         draft = ev.get('draft') or {}
         bp = draft.get('bp')
         if isinstance(bp, dict) and bp.get('isRanked'):
             self.refresh_ranked_bp(target, ev, focused, force=force)
             return
-        self.hide_ranked_bp()
+        self.hide_ranked_bp(clear_manual=True)
         if draft.get('initialSelectionPending'):
             if p.desired:
                 p.hide()
@@ -1023,10 +1890,14 @@ class Shower:
     def show_loading(self, ev):
         """Attach historical readings to confirmed loading cards."""
         is_ranked_mode = _is_ranked_event(ev)
+        is_non_kiwi = _is_non_kiwi_match_event(ev)
         if is_ranked_mode:
             if not getattr(self.settings, 'ranked_stats_enabled', True):
                 self.clear_loading()
                 return True
+        elif is_non_kiwi:
+            self.clear_loading()
+            return True
         elif not self.settings.loading_stats_enabled:
             self.clear_loading()
             return True
@@ -1068,6 +1939,7 @@ class Shower:
         self.hide_draft()
         self.clear_loading()
         self.hide_ranked_tab()
+        self.hide_ranked_matchup()
         mini=getattr(self,'comparison_panel',None)
         if mini:mini.hide()
         if self.panel is not None:
@@ -1200,6 +2072,10 @@ class Shower:
             self.comparison_panel.hide()
 
     def tick_choice_press(self, target, keys, now):
+        if getattr(self, 'capture_dormant', False):
+            self.cancel_exit_probe()
+            self._card_button_down = False
+            return
         layout = self.choice_probe
         if (not keys or not target or target[2] != 'game' or self.mode != 'pick'
                 or self.choice_suspended or not layout or len(layout['frames']) not in (3, 4)
@@ -1238,6 +2114,9 @@ class Shower:
             self._exit_job = (job, cancelled, layout, self.visit, target, now)
 
     def tick_choice_visibility(self):
+        if getattr(self, 'capture_dormant', False):
+            self._pending_choice_probe = None
+            return
         panel = self.panel
         layout = self.choice_probe
         visit = self.visit
@@ -1278,7 +2157,7 @@ class Shower:
     def tick(self, focused=True):
         METRICS.flush()
         if self.panel is not None:
-            if HEAVY_WORK.allow() and self.mode=='pick' and self.choice_probe:
+            if not getattr(self, 'capture_dormant', False) and HEAVY_WORK.allow() and self.mode=='pick' and self.choice_probe:
                 self.tick_choice_visibility()
             self.panel.tick(allow_background=not focused)
             if focused or (self.mode in ('draft','strategy') and self.panel.target_kind == 'client'):
@@ -1289,7 +2168,7 @@ class Shower:
                     for window in getattr(self, 'ranked_loading_windows', ()) or ():
                         if window and window.desired:
                             window.tick(allow_background=not focused)
-                else:
+                elif not _is_non_kiwi_match_event(self.loading_event) and not getattr(self, 'capture_dormant', False):
                     self.loading_readings.refresh(self.panel, self.loading_event, self.choice_capture,
                                                   Panel, time.monotonic(), table=self.loading_hero_table)
                     for window in self.loading_readings.windows:
@@ -1302,14 +2181,21 @@ class Shower:
                 if right and right.desired:
                     right.tick(allow_background=not focused)
                     self.consume_actions(right)
-                for attr in ('ranked_bp_left', 'ranked_bp_right'):
+                for attr in (
+                    'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown',
+                    'ranked_bp_runes', 'ranked_bp_rune_tip', 'ranked_bp_comp', 'ranked_bp_bans',
+                ):
                     bp_win = getattr(self, attr, None)
                     if bp_win and bp_win.desired:
                         bp_win.tick(allow_background=False)
-                self.refresh_draft()
-            tab_win = getattr(self, 'ranked_tab_panel', None)
-            if tab_win and tab_win.desired:
-                tab_win.tick(allow_background=False)
+                self._keep_ranked_bp_popups_above()
+                bp_changed = self.consume_ranked_bp_actions()
+                bp_changed = self.poll_ranked_bp_dropdown(focused) or bp_changed
+                self.refresh_draft(force=bp_changed)
+            for attr in ('ranked_tab_panel', 'ranked_matchup_panel'):
+                ranked_win = getattr(self, attr, None)
+                if ranked_win and ranked_win.desired:
+                    ranked_win.tick(allow_background=False)
             mini=getattr(self,'comparison_panel',None)
             if mini:
                 mini.tick(allow_background=not focused)
@@ -1541,9 +2427,11 @@ def main():
                 if event.get('event') == 'game_end':
                     guide.identity = None
                     sh.draft_choice = None
+                    sh.ranked_bp_final_lanes = None
                     status_badge.ended_at = now
             for event in state_tail.read():
                 policy.update_state(event, now)
+                sh.sync_ranked_ledger_phase(policy.state)
                 if sh.draft_choice:
                     sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)
                 state_kind = policy.state.get('state')
@@ -1561,7 +2449,7 @@ def main():
                 target = (front if front and front[2] == 'client' and not in_match
                           else game_window.resolve(front, tick_started))
             sh.frame_target = target
-            focused = bool(target and target == front)
+            focused = bool(target and (target == front or sh.is_ranked_bp_focused(target)))
             if not focused or not settings.card_hover_blue_edge:
                 sh.choice_hover.hide()
             focus_returned = focused and not previously_focused
@@ -1571,14 +2459,22 @@ def main():
                 next_mode_check = now+10
             key_state = ctypes.windll.user32.GetAsyncKeyState if focused else None
             held_tab = bool(focused and key_state(0x09) & 0x8000)
-            live_route = (target and target[2] == 'game' and mode_allowed
+            held_tilde = bool(
+                focused and not held_tab
+                and (key_state(0xC0) & 0x8000)
+                and not any(key_state(k) & 0x8000 for k in (0x11, 0x12, 0x5B, 0x5C))
+            )
+            capture_dormant = sh.sync_capture_dormancy(policy.state)
+            live_route = (not capture_dormant and target and target[2] == 'game' and mode_allowed
                           and policy.state.get('state') in ('in_game', 'death')
                           and policy.state.get('gameMode') == 'KIWI'
                           and now-policy.state_at <= policy.STATE_TTL)
-            tab_down = scoreboard.poll(target, live_route and focused and settings.tab_strip_enabled
-                                       and not policy.suppressed, held_tab, sh.choice_capture, tick_started)
+            tab_down = held_tab if capture_dormant else scoreboard.poll(
+                target, live_route and focused and settings.tab_strip_enabled
+                and not policy.suppressed, held_tab, sh.choice_capture, tick_started)
             tab_detected = time.monotonic() if tab_down and not last_tab else None
-            sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
+            if not capture_dormant:
+                sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
             if not focused or tab_down:
                 policy.recommendation_visit.block_pending_until_new_observation(now)
             if live_route:
@@ -1605,8 +2501,10 @@ def main():
                 if target[2] == 'game' and mode_allowed:
                     state_fresh = now - policy.state_at <= policy.STATE_TTL
                     sh.refresh_ranked_tab(p, policy.state, focused, held_tab, fresh=state_fresh)
+                    sh.refresh_ranked_matchup(p, policy.state, focused, held_tilde and not tab_down, fresh=state_fresh)
                 else:
                     sh.hide_ranked_tab()
+                    sh.hide_ranked_matchup()
             if focused and not tab_down:
                 registered = hotkey.sync(True, p.hwnd)
                 paging=(sh.mode=='strategy' or
@@ -1644,6 +2542,8 @@ def main():
             if not target:
                 if sh.mode:
                     sh.hide()
+                sh.hide_ranked_tab()
+                sh.hide_ranked_matchup()
                 guide.hide()
                 last_signature = None
                 pump(.02)
@@ -1654,6 +2554,8 @@ def main():
             if (current_pick or (policy.state.get('state')=='death' and now-policy.state_at<=policy.STATE_TTL)) and policy.manual:
                 policy.manual=False
             mode = policy.choose(now)
+            if capture_dormant and mode in ('pick', 'recognizing'):
+                mode = None
             is_ranked_loading = _is_ranked_event(policy.state)
             if mode == 'loading' and ((is_ranked_loading and not settings.ranked_stats_enabled)
                                       or (not is_ranked_loading and not settings.loading_stats_enabled)):
@@ -1917,13 +2819,7 @@ def main():
         if sh.draft_panel: sh.draft_panel.close()
         if getattr(sh,'draft_right',None): sh.draft_right.close()
         if getattr(sh,'comparison_panel',None):sh.comparison_panel.close()
-        for attr in ('ranked_bp_left', 'ranked_bp_right', 'ranked_tab_panel'):
-            win = getattr(sh, attr, None)
-            if win is not None:
-                win.close()
-        for win in getattr(sh, 'ranked_loading_windows', ()) or ():
-            if win is not None:
-                win.close()
+        sh.close_ranked_panels()
 
 
 if __name__ == '__main__':
