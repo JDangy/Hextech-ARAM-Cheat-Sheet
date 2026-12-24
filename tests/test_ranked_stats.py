@@ -616,6 +616,138 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
                             self.assertTrue(cell_alpha[:mid].any(), f'slot {idx} missing top line')
                             self.assertTrue(cell_alpha[mid:].any(), f'slot {idx} missing bottom line')
 
+    def test_p12_p15_p16_p25_rediscover_status0_nocache_backoff_and_puuid_strip(self):
+        import io
+        import json as _json
+        import urllib.error
+        import ranked_stats as rs
+
+        # P2-5: whitespace-padded zero PUUID must be rejected
+        self.assertFalse(rs.is_valid_puuid('  00000000-0000-0000-0000-000000000000  '))
+        self.assertTrue(rs.is_valid_puuid('  11111111-2222-3333-4444-555555555555  '))
+
+        class _Resp:
+            def __init__(self, status, payload):
+                self.status = status
+                self._raw = _json.dumps(payload).encode('utf-8')
+            def read(self, n=-1):
+                return self._raw
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _SeqOpener:
+            def __init__(self, items, log=None):
+                self._items = list(items)
+                self._log = log
+            def open(self, req, timeout=None):
+                if self._log is not None:
+                    self._log.append(req.full_url)
+                nxt = self._items.pop(0)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                st, body = nxt
+                if st >= 400:
+                    raise urllib.error.HTTPError(req.full_url, st, f'HTTP {st}', {}, io.BytesIO(b''))
+                if st == 0:
+                    raise urllib.error.URLError(TimeoutError('transient'))
+                return _Resp(st, body)
+
+        # P1-2: 403 and 2 consecutive TimeoutErrors trigger throttled _rediscover_credentials
+        now = [100.0]
+        rediscovers = []
+        creds = [('12345', 'old-tok')]
+
+        def port_token_fn(force=False):
+            if force:
+                rediscovers.append(now[0])
+                creds[0] = (str(54321 + len(rediscovers)), f'new-tok-{len(rediscovers)}')
+            return creds[0]
+
+        cli = rs.LocalRankedClient(
+            port_token_fn=port_token_fn,
+            opener=_SeqOpener([
+                (403, None),
+                (200, {'ok': 1}),
+                TimeoutError('t1'),
+                TimeoutError('t2'),
+                (200, {'ok': 2}),
+            ]),
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+            jitter_range=(0.0, 0.0),
+        )
+        st, body = cli._local_get_json('/lol-summoner/v1/current-summoner')
+        self.assertEqual((st, body), (200, {'ok': 1}))
+        self.assertEqual(len(rediscovers), 1)
+
+        # Advance past 5s rediscovery interval; 1st timeout does not rediscover, 2nd triggers rediscover!
+        now[0] += 6.0
+        st1, _ = cli._local_get_json('/lol-summoner/v1/current-summoner')
+        self.assertEqual(st1, 0)
+        self.assertEqual(len(rediscovers), 1)
+        st2, body2 = cli._local_get_json('/lol-summoner/v1/current-summoner')
+        self.assertEqual((st2, body2), (200, {'ok': 2}))
+        self.assertEqual(len(rediscovers), 2)
+
+        # P1-5: status==0 must NOT be negative-cached for 300s; 429 cached 30s; 403 cached 300s
+        now2 = [200.0]
+        calls = []
+        cli2 = rs.LocalRankedClient(
+            port_token_fn=lambda force=False: ('12345', 'tok'),
+            opener=_SeqOpener([
+                (0, None),
+                (0, None),
+                (200, {'queueMap': {'RANKED_SOLO_5x5': {'tier': 'GOLD', 'division': 'II', 'leaguePoints': 40, 'wins': 10, 'losses': 8}}}),
+                (200, {'games': {'games': []}}),
+                (429, None),
+                (403, None),
+            ], log=calls),
+            clock=lambda: now2[0],
+            sleep=lambda s: None,
+            jitter_range=(0.0, 0.0),
+            negative_ttl=300.0,
+        )
+        p_ok = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        p_429 = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'
+        p_403 = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee'
+
+        # First call returns status=0 (transient error) -> NOT negative-cached -> immediate retry succeeds!
+        r0 = cli2.query_player(puuid=p_ok)
+        self.assertEqual(r0['status'], 'hidden')
+        r1 = cli2.query_player(puuid=p_ok)
+        self.assertEqual(r1['status'], 'ok')
+
+        # 429 triggers in_backoff() and short 30s negative cache (not 300s)
+        r429 = cli2.query_player(puuid=p_429)
+        self.assertEqual(r429['status'], 'hidden')
+        self.assertTrue(cli2.in_backoff())
+        now2[0] += 10.0  # past backoff (5s) but within 30s negative cache
+        before = len(calls)
+        self.assertEqual(cli2.query_player(puuid=p_429)['status'], 'hidden')
+        self.assertEqual(len(calls), before)
+
+        # 403 uses full 300s negative cache
+        now2[0] += 35.0
+        r403 = cli2.query_player(puuid=p_403)
+        self.assertEqual(r403['status'], 'hidden')
+        now2[0] += 60.0
+        before403 = len(calls)
+        self.assertEqual(cli2.query_player(puuid=p_403)['status'], 'hidden')
+        self.assertEqual(len(calls), before403)
+
+        # P1-6: fetch_game_detail_with_status & fetch_game_timeline_with_status expose exact status codes
+        cli3 = rs.LocalRankedClient(
+            port_token_fn=lambda force=False: ('12345', 'tok'),
+            opener=_SeqOpener([(404, None), (200, {'frames': []}), (429, None)]),
+            clock=lambda: now2[0],
+            sleep=lambda s: None,
+            jitter_range=(0.0, 0.0),
+        )
+        self.assertEqual(cli3.fetch_game_timeline_with_status(1), (404, None))
+        self.assertEqual(cli3.fetch_game_timeline_with_status(2), (200, {'frames': []}))
+        self.assertEqual(cli3.fetch_game_timeline_with_status(3), (429, None))
+        self.assertTrue(cli3.in_backoff())
+
 
 if __name__ == '__main__':
     unittest.main()

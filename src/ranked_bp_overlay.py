@@ -122,29 +122,10 @@ def _font(size: int, bold: bool = False, numeric: bool = False) -> ImageFont.Fre
 
 
 def _circle_portrait(champion_id: int, size: int) -> Image.Image | None:
-    if type(champion_id) is not int or champion_id <= 0 or size < 8:
-        return None
-    fallback = Path(data.ASSETS) / 'hero' / f'{champion_id}.png'
-    path = str(data.icon_path('hero', champion_id, str(fallback)))
-    return _circle_portrait_at(champion_id, size, path)
+    return hx.circle_portrait(champion_id, size)
 
 
-@lru_cache(maxsize=128)
-def _circle_portrait_at(champion_id: int, size: int, path: str) -> Image.Image | None:
-    try:
-        with Image.open(path) as src:
-            rgba = src.convert('RGBA')
-            inset = max(0, rgba.width // 12)
-            if inset and rgba.width > 2 * inset + 4:
-                rgba = rgba.crop((inset, inset, rgba.width - inset, rgba.height - inset))
-            face = ImageOps.fit(rgba, (size, size), method=Image.Resampling.LANCZOS)
-    except (OSError, ValueError):
-        return None
-    mask = Image.new('L', (size * 4, size * 4), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
-    mask = mask.resize((size, size), Image.Resampling.BOX)
-    face.putalpha(ImageChops.multiply(face.getchannel('A'), mask))
-    return face
+_circle_portrait_at = hx.circle_portrait_at
 
 
 def _draw_chevron(

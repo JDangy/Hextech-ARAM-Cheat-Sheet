@@ -177,6 +177,17 @@ internal static class Program {
             }
         } catch (Exception) { }
     }
+    static bool IsAssistantExecutable(string file) {
+        if (String.IsNullOrWhiteSpace(file)) return false;
+        try {
+            string name = Path.GetFileName(file);
+            if (String.Equals(name, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("HextechAssistant", StringComparison.OrdinalIgnoreCase))
+                return true;
+            var info = FileVersionInfo.GetVersionInfo(file);
+            return String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal);
+        } catch (Exception) { return false; }
+    }
     static string DetectRunningDesktopVersion() {
         int currentPid = Process.GetCurrentProcess().Id;
         int currentSession = Process.GetCurrentProcess().SessionId;
@@ -185,8 +196,10 @@ internal static class Program {
                 if (key != null) {
                     object pidObj = key.GetValue("RunningPid");
                     string ver = key.GetValue("RunningVersion") as string;
-                    if (pidObj is int && (int)pidObj != currentPid && Alive((int)pidObj) && !String.IsNullOrWhiteSpace(ver))
-                        return ver;
+                    if (pidObj is int && (int)pidObj != currentPid && Alive((int)pidObj) && !String.IsNullOrWhiteSpace(ver)) {
+                        string img = LeagueAutoStart.ProcessImagePath((int)pidObj);
+                        if (!String.IsNullOrEmpty(img) && IsAssistantExecutable(img)) return ver;
+                    }
                 }
             }
         } catch (Exception) { }
@@ -195,14 +208,12 @@ internal static class Program {
                 using (proc) {
                     try {
                         if (proc.Id == currentPid || proc.SessionId != currentSession) continue;
-                        string file = proc.MainModule != null ? proc.MainModule.FileName : null;
-                        if (String.IsNullOrEmpty(file)) continue;
-                        string name = Path.GetFileName(file);
-                        bool matchName = String.Equals(name, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
-                            || name.StartsWith("HextechAssistant", StringComparison.OrdinalIgnoreCase);
+                        string file = LeagueAutoStart.ProcessImagePath(proc.Id);
+                        if (String.IsNullOrEmpty(file)) {
+                            file = proc.MainModule != null ? proc.MainModule.FileName : null;
+                        }
+                        if (String.IsNullOrEmpty(file) || !IsAssistantExecutable(file)) continue;
                         var info = FileVersionInfo.GetVersionInfo(file);
-                        if (!matchName && !String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal))
-                            continue;
                         if (!String.IsNullOrWhiteSpace(info.ProductVersion)) return info.ProductVersion;
                     } catch (Exception) { }
                 }
@@ -220,7 +231,7 @@ internal static class Program {
             Log("desktop upgrade signal failed: " + ex.Message);
             return false;
         }
-        try { return mutex.WaitOne(8000); }
+        try { return mutex.WaitOne(12000); }
         catch (AbandonedMutexException) { return true; }
     }
     internal static void ConfigureDpi() {
@@ -283,6 +294,7 @@ internal static class Program {
     [DataMember] public string gameMode;
     [DataMember] public string lcuPhase;
     [DataMember] public bool? draftAnonymous;
+    [DataMember] public string source;
 }
 [DataContract] internal sealed class DataUpdateStatus {
     [DataMember] public string state;
@@ -365,6 +377,12 @@ internal static class Program {
     [DataMember] public RankedRunesStatus runes;
     [DataMember] public RankedInsightsStatus insights;
     [DataMember] public RankedLedgerStatus ledger;
+    [DataMember] public string installedPatch;
+    [DataMember] public string snapshotPatch;
+    [DataMember] public int? snapshotAgeDays;
+    [DataMember] public bool stale;
+    [DataMember] public string staleReason;
+    [DataMember] public string staleMessage;
 }
 [DataContract] internal sealed class RankedClearLedgerResult {
     [DataMember] public bool ready;
@@ -403,6 +421,9 @@ internal sealed class AssistantWindow : Form {
     int absentSamples;
     bool loadingChoiceSettings;
     bool rankedStatusBusy;
+    bool rankedLedgerEnabled = true;
+    bool previewWasActive;
+    bool rankedSnapshotStale;
     string rankedSnapshotQuickLabel;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
@@ -588,8 +609,9 @@ internal sealed class AssistantWindow : Form {
         };
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
+        rankedLedgerEnabled = ReadShortcutSettings().rankedLedger;
         rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
-        skin.SetRankedLiveMonitor("等待服务就绪", "检测中…", rankedSnapshotQuickLabel, "未开启", false);
+        skin.SetRankedLiveMonitor("等待服务就绪", "检测中…", rankedSnapshotQuickLabel, "未开启", false, rankedSnapshotStale);
     }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
@@ -850,7 +872,7 @@ internal sealed class AssistantWindow : Form {
             skin.SetHero(null);
             skin.SetRankedRuntimeDetail(null);
             skin.SetRankedLiveMonitor(title.Text, clientPresent ? "客户端已打开" : "未检测到联盟客户端",
-                rankedSnapshotQuickLabel ?? "检测中…", "未开启", false);
+                rankedSnapshotQuickLabel ?? "检测中…", "未开启", false, rankedSnapshotStale);
         }
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
@@ -1086,13 +1108,16 @@ internal sealed class AssistantWindow : Form {
         }
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase) {
-        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, false);
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, false, true);
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous) {
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, draftAnonymous, true);
+    }
+    internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous, bool rankedLedgerEnabled) {
         string ranked = RankedQueuePrefix(queueId);
         if (ranked != null && (fresh || game)) {
             if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
-                return ranked + " · 结算中（黑账本已更新）";
+                return rankedLedgerEnabled ? (ranked + " · 结算中（准备更新黑账本）") : (ranked + " · 结算中");
             if (game && fresh && (state == "in_game" || state == "death"))
                 return ranked + " · 对局中（零截屏休眠 · 按 Tab/~ 查看）";
             if (game || (fresh && (state == "loading" || state == "waiting")))
@@ -1116,6 +1141,62 @@ internal sealed class AssistantWindow : Form {
             return req.scene == "bp" || req.scene == "loading" || req.scene == "ingame" ? req.scene : null;
         } catch (Exception) { return null; }
     }
+    internal static string ExtractTopLevelSnapshotPatch(string jsonText) {
+        if (String.IsNullOrEmpty(jsonText)) return null;
+        int depth = 0;
+        bool inStr = false, escape = false;
+        int i = 0, n = jsonText.Length;
+        while (i < n) {
+            char ch = jsonText[i];
+            if (inStr) {
+                if (escape) escape = false;
+                else if (ch == '\\') escape = true;
+                else if (ch == '"') inStr = false;
+                i++;
+                continue;
+            }
+            if (ch == '"') {
+                if (depth == 1) {
+                    int start = i + 1;
+                    i++;
+                    bool esc = false;
+                    while (i < n) {
+                        char c = jsonText[i];
+                        if (esc) esc = false;
+                        else if (c == '\\') esc = true;
+                        else if (c == '"') break;
+                        i++;
+                    }
+                    if (i >= n) break;
+                    string key = jsonText.Substring(start, i - start);
+                    i++;
+                    while (i < n && Char.IsWhiteSpace(jsonText[i])) i++;
+                    if (i < n && jsonText[i] == ':' && key == "patch") {
+                        i++;
+                        while (i < n && Char.IsWhiteSpace(jsonText[i])) i++;
+                        if (i < n && jsonText[i] == '"') {
+                            int vStart = i + 1;
+                            i++;
+                            while (i < n && jsonText[i] != '"') i++;
+                            if (i < n) {
+                                string val = jsonText.Substring(vStart, i - vStart).Trim();
+                                if (System.Text.RegularExpressions.Regex.IsMatch(val, @"^[0-9]+\.[0-9]+$"))
+                                    return val;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                inStr = true;
+                i++;
+                continue;
+            }
+            if (ch == '{') depth++;
+            else if (ch == '}') { if (depth > 0) depth--; }
+            i++;
+        }
+        return null;
+    }
     static string QuickRankedSnapshotSummary() {
         try {
             if (String.IsNullOrWhiteSpace(Program.Bundle)) return "排位快照待检测";
@@ -1127,17 +1208,17 @@ internal sealed class AssistantWindow : Form {
             if (!ok) return "排位快照不完整";
             string head = "";
             using (var reader = new StreamReader(cPath, Encoding.UTF8)) {
-                char[] buf = new char[256];
+                char[] buf = new char[4096];
                 int n = reader.Read(buf, 0, buf.Length);
                 head = new string(buf, 0, n);
             }
-            var m = System.Text.RegularExpressions.Regex.Match(head, "\"patch\"\\s*:\\s*\"([0-9]+\\.[0-9]+)\"");
-            string patch = m.Success ? m.Groups[1].Value : "16.24";
+            string patch = ExtractTopLevelSnapshotPatch(head) ?? "未知";
             return patch + " 快照就绪（Counter / 符文 / 洞察）";
         } catch (Exception) { return "排位快照待检测"; }
     }
-    static string LcuConnectionSummary(bool client, bool fresh, string lcuPhase) {
+    internal static string LcuConnectionSummary(bool client, bool fresh, string lcuPhase, string source = null) {
         if (!client) return "未检测到联盟客户端";
+        if (fresh && source == "client-log-champ-select") return "客户端日志兜底（只读）";
         if (fresh && !String.IsNullOrWhiteSpace(lcuPhase)) return "已连接（只读 · " + lcuPhase + "）";
         return "客户端已打开（等待 LCU 阶段）";
     }
@@ -1193,7 +1274,7 @@ internal sealed class AssistantWindow : Form {
         bool effFresh = fresh || matchConfirmed;
         bool effGame = gamePresent && !lobby;
         bool draftAnonymous = fresh && state.draftAnonymous == true;
-        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous);
+        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous, rankedLedgerEnabled);
         title.Text = headline;
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
@@ -1201,8 +1282,14 @@ internal sealed class AssistantWindow : Form {
         string snapSummary = rankedSnapshotQuickLabel ?? QuickRankedSnapshotSummary();
         rankedSnapshotQuickLabel = snapSummary;
         string activePreview = effGame || (fresh && raw == "champ_select") ? null : ReadActivePreviewScene(Program.Profile, now);
+        if (activePreview != null) {
+            previewWasActive = true;
+        } else if (previewWasActive) {
+            previewWasActive = false;
+            skin.SetRankedPreviewStatus("实屏预览已自动收起（按 Esc、超时或进入实战）。", false, false);
+        }
         string previewTag = RankedPreviewLabel(activePreview);
-        string lcuSummary = LcuConnectionSummary(clientPresent, fresh, lcuPhase);
+        string lcuSummary = LcuConnectionSummary(clientPresent, fresh, lcuPhase, fresh ? state.source : null);
         if (previewTag != null) {
             skin.SetRankedRuntimeDetail("实屏预览中 · " + previewTag + "（按 Esc 或点「收起预览」关闭）  ·  " + snapSummary);
         } else if (RankedQueuePrefix(qid) != null) {
@@ -1215,7 +1302,8 @@ internal sealed class AssistantWindow : Form {
             lcuSummary,
             snapSummary,
             previewTag != null ? ("预览中 · " + previewTag + "（按 Esc 收起）") : "未开启",
-            previewTag != null
+            previewTag != null,
+            rankedSnapshotStale
         );
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy,true);
@@ -1387,6 +1475,7 @@ internal sealed class AssistantWindow : Form {
     void ShowChoiceSettings(ShortcutSettings settings, bool error=false) {
         loadingChoiceSettings=true;
         try {
+            rankedLedgerEnabled = settings != null ? settings.rankedLedger : true;
             skin.ChoiceLightStatus(settings,error);
         }
         finally { loadingChoiceSettings=false; }
@@ -1446,6 +1535,7 @@ internal sealed class AssistantWindow : Form {
         if (preview || closing) return;
         try {
             if (scene == "none") {
+                previewWasActive = false;
                 WriteRankedPreviewFile(Program.Profile, "none");
                 skin.SetRankedPreviewStatus("已收起实屏预览。", false, false);
                 return;
@@ -1454,16 +1544,18 @@ internal sealed class AssistantWindow : Form {
                 skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行状态」取消暂停后再开启实屏预览。", false, true);
                 return;
             }
-            if (!running) {
+            if (!running || screen != "ready") {
                 skin.SetRankedPreviewStatus("浮层服务尚未就绪，请稍候（或先在「运行状态」确认助手已运行）再试。", false, true);
                 return;
             }
             if (gamePresent || dataUpdateBlocked) {
+                previewWasActive = false;
                 WriteRankedPreviewFile(Program.Profile, "none");
                 skin.SetRankedPreviewStatus("当前正在对局或选人中，为避免干扰实战已自动禁用实屏预览。", false, true);
                 return;
             }
             WriteRankedPreviewFile(Program.Profile, scene, 60);
+            previewWasActive = true;
             skin.SetRankedPreviewStatus("已开启「" + label + "」实屏预览（60 秒自动收起，按 Esc 或点「收起预览」可随时关闭）。", true, false);
         } catch (Exception error) {
             Program.Log("ranked preview: " + error.Message);
@@ -1486,10 +1578,16 @@ internal sealed class AssistantWindow : Form {
                 }
             });
             if (!closing && !IsDisposed) {
+                rankedSnapshotStale = status != null && status.ready && status.stale;
                 skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null);
                 if (status != null && status.ready && status.counter != null && status.counter.exists) {
-                    rankedSnapshotQuickLabel = (String.IsNullOrWhiteSpace(status.counter.patch) ? "16.24" : status.counter.patch)
-                        + " 快照就绪（Counter / 符文 / 洞察）";
+                    string patch = !String.IsNullOrWhiteSpace(status.snapshotPatch) ? status.snapshotPatch
+                        : (!String.IsNullOrWhiteSpace(status.counter.patch) ? status.counter.patch : "未知");
+                    rankedSnapshotQuickLabel = rankedSnapshotStale
+                        ? (patch + " 快照待更新")
+                        : (patch + " 快照就绪（Counter / 符文 / 洞察）");
+                    var liveSnap = skin.View.FindName("RankedLiveSnapshot") as System.Windows.Controls.TextBlock;
+                    if (liveSnap != null) liveSnap.Text = rankedSnapshotQuickLabel;
                 }
                 if (manual) skin.SetRankedLedgerFeedback("已刷新快照与本地账本状态。", false);
             }

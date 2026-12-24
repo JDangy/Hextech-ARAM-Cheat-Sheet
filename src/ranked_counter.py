@@ -63,10 +63,12 @@ def is_champ_select_anonymous(
 
     local_cell = session.get('localPlayerCellId')
     has_local = type(local_cell) is int and local_cell >= 0
+    if not has_local:
+        return queue_id == RANKED_SOLO_QUEUE
     teammates = [
         m for m in my_team
         if isinstance(m, dict)
-        and not (has_local and type(m.get('cellId')) is int and m.get('cellId') == local_cell)
+        and not (type(m.get('cellId')) is int and m.get('cellId') == local_cell)
     ]
     if not teammates:
         return queue_id == RANKED_SOLO_QUEUE

@@ -165,6 +165,24 @@ internal static partial class LeagueAutoStart {
             && SamePath((string)d.Actions[1].Path,path) && String.IsNullOrEmpty((string)d.Actions[1].Arguments)
             && (int)d.Principal.RunLevel==0 && (int)d.Principal.LogonType==3;
     }
+    internal static bool IsOwnedHelperPath(string path,string currentHelper) {
+        if (String.IsNullOrEmpty(path) || String.IsNullOrEmpty(currentHelper)
+            || !Path.IsPathRooted(path) || !Path.IsPathRooted(currentHelper)) return false;
+        string dir=Path.GetDirectoryName(path), current=Path.GetDirectoryName(currentHelper);
+        if (String.IsNullOrEmpty(dir) || String.IsNullOrEmpty(current)) return false;
+        Version prior,version;
+        return SamePath(Path.GetFileName(path),LinkFile)
+            && SamePath(Path.GetDirectoryName(dir),Path.GetDirectoryName(current))
+            && Version.TryParse(Path.GetFileName(dir),out prior)
+            && Version.TryParse(Path.GetFileName(current),out version) && prior<=version;
+    }
+    static bool OwnedHelperAction(dynamic task) {
+        dynamic d=task.Definition;
+        if ((int)d.Actions.Count!=1 || (int)d.Actions[1].Type!=0
+            || !String.IsNullOrEmpty((string)d.Actions[1].Arguments)
+            || (int)d.Principal.RunLevel!=0 || (int)d.Principal.LogonType!=3) return false;
+        return IsOwnedHelperPath((string)d.Actions[1].Path,Helper);
+    }
     static void RegisterLogin(dynamic service,dynamic folder,bool replace) {
         dynamic d=service.NewTask(0);
         d.RegistrationInfo.Source=LinkSource;
@@ -252,13 +270,13 @@ internal static partial class LeagueAutoStart {
                 return new LinkState("启动项已被系统禁用",true,true);
             if (old==null && (previous!=null || (ReadLaunchChoice()==LaunchChoice.Enabled && !IsEnabled() && BoundTarget()==null)))
                 return new LinkState("启动项已被移除",true,true);
-            if (old!=null && !ValidAction(old,previous)) return new LinkState("启动项已变更",true,true);
+            if (old!=null && !ValidAction(old,previous) && !OwnedHelperAction(old)) return new LinkState("启动项已变更",true,true);
             if (previous==null && BoundTarget()!=null) {
                 dynamic legacy=ClientTask(folder);
                 if (legacy==null || !(bool)legacy.Enabled) return new LinkState("旧启动项已停用",true,true);
             }
         }
-        bool change=old==null || !SamePath(previous,Helper) || request==true;
+        bool change=old==null || !SamePath(previous,Helper) || !ValidAction(old,Helper) || request==true;
         if (change || !File.Exists(Helper)) InstallFiles();
         string xml=old==null ? null : (string)old.Xml;
         using (var key=Registry.CurrentUser.CreateSubKey(PreferenceKey)) {

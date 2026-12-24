@@ -66,6 +66,8 @@ REMAKE_MIN_DURATION_SEC = 240
 DEFAULT_MAX_WORKERS = 3
 DEFAULT_SUCCESS_TTL = 600.0
 DEFAULT_NEGATIVE_TTL = 300.0
+DEFAULT_RATE_LIMIT_TTL = 30.0
+DEFAULT_TRANSPORT_FAIL_TTL = 0.0
 DEFAULT_BACKOFF_BASE = 2.0
 DEFAULT_BACKOFF_MAX = 60.0
 
@@ -103,9 +105,10 @@ _LOCAL_OPENER = urllib.request.build_opener(
 
 
 def is_valid_puuid(value: Any) -> bool:
-    return (isinstance(value, str)
-            and value != _ZERO_PUUID
-            and bool(_VALID_PUUID_RE.fullmatch(value.strip())))
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return stripped != _ZERO_PUUID and bool(_VALID_PUUID_RE.fullmatch(stripped))
 
 
 def validate_local_readonly_url(url: str, method: str = 'GET') -> str:
@@ -541,6 +544,7 @@ class LocalRankedClient:
         self._sid_cache: dict[int, tuple[float, str | None]] = {}
         self._backoff_until: float = 0.0
         self._consecutive_429: int = 0
+        self._consecutive_timeouts: int = 0
 
     def _credentials(self, *, force: bool = False) -> tuple[str, str] | None:
         # I4: Serialize credential discovery so worker threads never spawn concurrent PowerShell probes.
@@ -578,6 +582,11 @@ class LocalRankedClient:
                     or getattr(reason, 'winerror', None) == 10061)
         return False
 
+    @staticmethod
+    def _is_timeout_error(err: Exception) -> bool:
+        reason = getattr(err, 'reason', err)
+        return isinstance(reason, TimeoutError)
+
     def _note_rate_limit(self) -> None:
         with self._lock:
             self._consecutive_429 += 1
@@ -588,10 +597,23 @@ class LocalRankedClient:
     def _note_success(self) -> None:
         with self._lock:
             self._consecutive_429 = 0
+            self._consecutive_timeouts = 0
 
     def _in_backoff(self) -> bool:
         with self._lock:
             return self._clock() < self._backoff_until
+
+    def in_backoff(self) -> bool:
+        """Public read-only check whether local client is currently in 429 rate-limit backoff."""
+        return self._in_backoff()
+
+    def _negative_cache_ttl(self, status: int) -> float:
+        """Differentiate explicit business hide (403/404), rate limit (429), and transient failure (0/5xx)."""
+        if status in (403, 404):
+            return self.negative_ttl
+        if status == 429:
+            return min(self.negative_ttl, DEFAULT_RATE_LIMIT_TTL)
+        return DEFAULT_TRANSPORT_FAIL_TTL
 
     def _local_get_json(self, path_and_query: str, *, live_api: bool = False) -> tuple[int, Any]:
         """Execute one strictly read-only local GET request. Returns (http_status, json_or_none)."""
@@ -632,18 +654,30 @@ class LocalRankedClient:
                     if code == 429:
                         self._note_rate_limit()
                         return code, None
-                    if code == 401 and not live_api and attempt == 0:
+                    if code in (401, 403) and not live_api and attempt == 0:
                         refreshed = self._rediscover_credentials(creds)
                         if refreshed:
                             creds = refreshed
                             continue
                     return code, None
                 except (OSError, http.client.HTTPException, ValueError, TypeError) as err:
-                    if not live_api and attempt == 0 and self._is_connection_refused(err):
-                        refreshed = self._rediscover_credentials(creds)
-                        if refreshed:
-                            creds = refreshed
-                            continue
+                    if not live_api and attempt == 0:
+                        if self._is_connection_refused(err):
+                            refreshed = self._rediscover_credentials(creds)
+                            if refreshed:
+                                creds = refreshed
+                                continue
+                        elif self._is_timeout_error(err):
+                            with self._lock:
+                                self._consecutive_timeouts += 1
+                                hit_threshold = self._consecutive_timeouts >= 2
+                            if hit_threshold:
+                                refreshed = self._rediscover_credentials(creds)
+                                if refreshed:
+                                    with self._lock:
+                                        self._consecutive_timeouts = 0
+                                    creds = refreshed
+                                    continue
                     return 0, None
         return 0, None
 
@@ -682,17 +716,25 @@ class LocalRankedClient:
         )
         return data if status == 200 and isinstance(data, dict) else None
 
-    def fetch_game_detail(self, game_id: int) -> dict[str, Any] | None:
+    def fetch_game_detail_with_status(self, game_id: int) -> tuple[int, dict[str, Any] | None]:
         if type(game_id) is not int or game_id <= 0:
-            return None
+            return 400, None
         status, data = self._local_get_json(f'/lol-match-history/v1/games/{game_id}')
-        return data if status == 200 and isinstance(data, dict) else None
+        return status, (data if status == 200 and isinstance(data, dict) else None)
+
+    def fetch_game_detail(self, game_id: int) -> dict[str, Any] | None:
+        _, data = self.fetch_game_detail_with_status(game_id)
+        return data
+
+    def fetch_game_timeline_with_status(self, game_id: int) -> tuple[int, dict[str, Any] | None]:
+        if type(game_id) is not int or game_id <= 0:
+            return 400, None
+        status, data = self._local_get_json(f'/lol-match-history/v1/game-timelines/{game_id}')
+        return status, (data if status == 200 and isinstance(data, dict) else None)
 
     def fetch_game_timeline(self, game_id: int) -> dict[str, Any] | None:
-        if type(game_id) is not int or game_id <= 0:
-            return None
-        status, data = self._local_get_json(f'/lol-match-history/v1/game-timelines/{game_id}')
-        return data if status == 200 and isinstance(data, dict) else None
+        _, data = self.fetch_game_timeline_with_status(game_id)
+        return data
 
     def resolve_summoner_puuid(self, summoner_id: int) -> str | None:
         if type(summoner_id) is not int or summoner_id <= 0:
@@ -706,9 +748,15 @@ class LocalRankedClient:
         puuid = data.get('puuid') if status == 200 and isinstance(data, dict) else None
         if not is_valid_puuid(puuid):
             puuid = None
-        ttl = self.success_ttl if puuid else self.negative_ttl
-        with self._lock:
-            self._sid_cache[summoner_id] = (self._clock() + ttl, puuid)
+        if puuid:
+            ttl = self.success_ttl
+        elif status == 200:
+            ttl = self.negative_ttl
+        else:
+            ttl = self._negative_cache_ttl(status)
+        if ttl > 0:
+            with self._lock:
+                self._sid_cache[summoner_id] = (self._clock() + ttl, puuid)
         return puuid
 
     def _assemble_player_stats(
@@ -810,8 +858,10 @@ class LocalRankedClient:
         r_status, r_data = self._local_get_json(f'/lol-ranked/v1/ranked-stats/{quoted}')
         if r_status in (403, 404, 429):
             reason = f'http_{r_status}'
-            with self._lock:
-                self._puuid_cache[resolved_puuid] = (self._clock() + self.negative_ttl, reason, {}, [])
+            ttl = self._negative_cache_ttl(r_status)
+            if ttl > 0:
+                with self._lock:
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,
@@ -821,9 +871,12 @@ class LocalRankedClient:
             f'/lol-match-history/v1/products/lol/{quoted}/matches?begIndex=0&endIndex=19'
         )
         if r_status != 200 and m_status != 200:
-            reason = f'http_{m_status}' if m_status in (403, 404, 429) else 'unavailable'
-            with self._lock:
-                self._puuid_cache[resolved_puuid] = (self._clock() + self.negative_ttl, reason, {}, [])
+            eff_code = m_status if m_status in (403, 404, 429) else r_status
+            reason = f'http_{eff_code}' if eff_code in (403, 404, 429) else 'unavailable'
+            ttl = self._negative_cache_ttl(eff_code)
+            if ttl > 0:
+                with self._lock:
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,
@@ -837,8 +890,10 @@ class LocalRankedClient:
         records = summary.get('records') or []
         if not ranked and not records and m_status in (403, 404, 429):
             reason = f'http_{m_status}'
-            with self._lock:
-                self._puuid_cache[resolved_puuid] = (self._clock() + self.negative_ttl, reason, {}, [])
+            ttl = self._negative_cache_ttl(m_status)
+            if ttl > 0:
+                with self._lock:
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,

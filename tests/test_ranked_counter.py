@@ -782,6 +782,18 @@ class BpLogicAndFlexInferenceTests(unittest.TestCase):
         }
         self.assertTrue(rc.is_champ_select_anonymous(empty_ids, queue_id=420))
 
+        # P1-5: Missing localPlayerCellId (or local player absent from myTeam) must conservatively
+        # treat Solo/Duo 420 as anonymous while keeping Flex 440 non-anonymous.
+        missing_local = {
+            'myTeam': [
+                {'cellId': 0, 'puuid': p1, 'summonerId': 101, 'nameVisibilityType': 'VISIBLE', 'championId': 157},
+                {'cellId': 1, 'puuid': zero, 'summonerId': 0, 'nameVisibilityType': 'HIDDEN', 'championId': 64},
+            ],
+            'theirTeam': [],
+        }
+        self.assertTrue(rc.is_champ_select_anonymous(missing_local, queue_id=420))
+        self.assertFalse(rc.is_champ_select_anonymous(missing_local, queue_id=440))
+
 
 if __name__ == '__main__':
     unittest.main()

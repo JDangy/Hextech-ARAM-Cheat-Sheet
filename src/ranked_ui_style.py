@@ -97,8 +97,9 @@ def _load_truetype(path_str: str, size: int) -> ImageFont.FreeTypeFont:
         return ImageFont.load_default()
 
 
-def _resolve_latin_font_path(bold: bool, numeric: bool) -> str:
-    root = _font_root()
+@lru_cache(maxsize=16)
+def _resolve_latin_font_path_cached(bold: bool, numeric: bool, root_str: str) -> str:
+    root = Path(root_str)
     if numeric:
         candidates = (
             root / ('BeaufortforLOL-Bold.ttf' if bold else 'BeaufortforLOL-Regular.ttf'),
@@ -121,11 +122,20 @@ def _resolve_latin_font_path(bold: bool, numeric: bool) -> str:
     return 'C:/Windows/Fonts/msyhbd.ttc' if bold else 'C:/Windows/Fonts/msyh.ttc'
 
 
-def _resolve_cjk_font_path(bold: bool) -> str:
+def _resolve_latin_font_path(bold: bool, numeric: bool) -> str:
+    return _resolve_latin_font_path_cached(bool(bold), bool(numeric), str(_font_root()))
+
+
+@lru_cache(maxsize=8)
+def _resolve_cjk_font_path_cached(bold: bool, root_str: str) -> str:
     cand = Path('C:/Windows/Fonts') / ('msyhbd.ttc' if bold else 'msyh.ttc')
     if cand.is_file():
         return str(cand)
-    return _resolve_latin_font_path(bold=bold, numeric=False)
+    return _resolve_latin_font_path_cached(bool(bold), False, root_str)
+
+
+def _resolve_cjk_font_path(bold: bool) -> str:
+    return _resolve_cjk_font_path_cached(bool(bold), str(_font_root()))
 
 
 def hex_font(size: int, *, bold: bool = False, numeric: bool = False, text: str = '') -> ImageFont.FreeTypeFont:
@@ -133,8 +143,6 @@ def hex_font(size: int, *, bold: bool = False, numeric: bool = False, text: str 
     sz = max(8, int(size))
     if numeric or (text and not _HAS_NON_ASCII_RE.search(text)):
         return _load_truetype(_resolve_latin_font_path(bold=bold, numeric=numeric), sz)
-    if not text and numeric:
-        return _load_truetype(_resolve_latin_font_path(bold=bold, numeric=True), sz)
     return _load_truetype(_resolve_cjk_font_path(bold=bold), sz)
 
 
@@ -659,26 +667,36 @@ def composite_metallic_circle(
     canvas.alpha_composite(front, (int(x - pad), int(y - pad)))
 
 
-def render_feathered_banner(
-    width: int,
-    height: int,
-    *,
-    fade_x: int = 48,
-    fade_top: int = 10,
-    rule_y_offset: int = 4,
-) -> Image.Image:
-    """Render a frameless alpha-feathered obsidian HUD banner with a bottom metallic gold rule.
+@lru_cache(maxsize=160)
+def circle_portrait_at(champion_id: int, size: int, path: str) -> Image.Image | None:
+    """Shared 4x-AA circular champion portrait cache across all Ranked overlays."""
+    try:
+        with Image.open(path) as src:
+            rgba = src.convert('RGBA')
+            inset = max(0, rgba.width // 12)
+            if inset and rgba.width > 2 * inset + 4:
+                rgba = rgba.crop((inset, inset, rgba.width - inset, rgba.height - inset))
+            face = ImageOps.fit(rgba, (size, size), method=Image.Resampling.LANCZOS)
+    except (OSError, ValueError):
+        return None
+    mask = Image.new('L', (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    mask = mask.resize((size, size), Image.Resampling.BOX)
+    face.putalpha(ImageChops.multiply(face.getchannel('A'), mask))
+    return face
 
-    Directly echoes `src/tab_banner.py` and `docs/images/scoreboard.jpg`:
-    NO closed outer walls — soft dark atmospheric veil fading smoothly on left/right edges,
-    anchored along the bottom by a tapered metallic gold hairline with a centered Hextech diamond.
-    """
-    w = max(40, int(width))
-    h = max(24, int(height))
-    fx = max(8, min(int(fade_x), w // 5))
-    ft = max(2, min(int(fade_top), h // 6))
-    rule_y = max(4, h - max(2, int(rule_y_offset)))
 
+def circle_portrait(champion_id: int | None, size: int) -> Image.Image | None:
+    """Load a circular champion portrait via the unified Ranked LRU cache."""
+    if type(champion_id) is not int or champion_id <= 0 or size < 8:
+        return None
+    fallback = Path(data.ASSETS) / 'hero' / f'{champion_id}.png'
+    path = str(data.icon_path('hero', champion_id, str(fallback)))
+    return circle_portrait_at(champion_id, size, path)
+
+
+@lru_cache(maxsize=16)
+def _render_feathered_banner_cached(w: int, h: int, fx: int, ft: int, rule_y: int) -> Image.Image:
     def _smoothstep(v: np.ndarray) -> np.ndarray:
         c = np.clip(v, 0.0, 1.0)
         return c * c * (3.0 - 2.0 * c)
@@ -746,6 +764,28 @@ def render_feathered_banner(
     return img
 
 
+def render_feathered_banner(
+    width: int,
+    height: int,
+    *,
+    fade_x: int = 48,
+    fade_top: int = 10,
+    rule_y_offset: int = 4,
+) -> Image.Image:
+    """Render a frameless alpha-feathered obsidian HUD banner with a bottom metallic gold rule.
+
+    Directly echoes `src/tab_banner.py` and `docs/images/scoreboard.jpg`:
+    NO closed outer walls — soft dark atmospheric veil fading smoothly on left/right edges,
+    anchored along the bottom by a tapered metallic gold hairline with a centered Hextech diamond.
+    """
+    w = max(40, int(width))
+    h = max(24, int(height))
+    fx = max(8, min(int(fade_x), w // 5))
+    ft = max(2, min(int(fade_top), h // 6))
+    rule_y = max(4, h - max(2, int(rule_y_offset)))
+    return _render_feathered_banner_cached(w, h, fx, ft, rule_y).copy()
+
+
 def draw_luminous_bar(
     image: Image.Image,
     x0: int,
@@ -790,6 +830,10 @@ def draw_luminous_bar(
 
 def clear_style_caches() -> None:
     _load_truetype.cache_clear()
+    _resolve_latin_font_path_cached.cache_clear()
+    _resolve_cjk_font_path_cached.cache_clear()
     _serif_index.cache_clear()
     render_chamfer_plaque.cache_clear()
     _build_metallic_ring.cache_clear()
+    _render_feathered_banner_cached.cache_clear()
+    circle_portrait_at.cache_clear()

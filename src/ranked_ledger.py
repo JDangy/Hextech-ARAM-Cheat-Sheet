@@ -17,8 +17,10 @@ Design & Anti-Ban / Zero-In-Game-Overhead Redlines:
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -81,6 +83,13 @@ CREATE TABLE IF NOT EXISTS ranked_matchups (
 )
 """
 
+_SCHEMA_META_SQL = """
+CREATE TABLE IF NOT EXISTS ledger_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+)
+"""
+
 _SCHEMA_INDEX_STMTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_rm_puuid_creation
@@ -92,7 +101,18 @@ _SCHEMA_INDEX_STMTS = (
     """,
 )
 
-_SCHEMA_SQL = _SCHEMA_TABLE_SQL + ';\n' + ';\n'.join(stmt.strip() for stmt in _SCHEMA_INDEX_STMTS) + ';\n'
+_SCHEMA_SQL = (
+    _SCHEMA_TABLE_SQL + ';\n'
+    + _SCHEMA_META_SQL + ';\n'
+    + ';\n'.join(stmt.strip() for stmt in _SCHEMA_INDEX_STMTS) + ';\n'
+)
+
+DEFAULT_BACKFILL_TARGET_GAMES = 80
+DEFAULT_BACKFILL_BATCH_SIZE = 10
+DEFAULT_TIMELINE_RECENT_LIMIT = 30
+DEFAULT_PAGE_SIZE = 20
+DEFAULT_POLITE_DELAY_RANGE = (0.20, 0.35)
+DEFAULT_DB_STAT_TTL = 2.0
 
 
 def default_ledger_db_path() -> Path:
@@ -608,6 +628,8 @@ class RankedLedgerStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA busy_timeout=5000')
         conn.execute('PRAGMA synchronous=NORMAL')
         if not self._initialized:
             conn.executescript(_SCHEMA_SQL)
@@ -616,6 +638,34 @@ class RankedLedgerStore:
             self._migrate_composite_pk(conn)
             self._migrated = True
         return conn
+
+    def get_meta(self, key: str, default: str = '') -> str:
+        if not self.db_path.is_file():
+            return default
+        with self._lock:
+            try:
+                with contextlib.closing(self._connect(allow_migrate=False)) as conn:
+                    row = conn.execute('SELECT value FROM ledger_meta WHERE key = ?', (str(key),)).fetchone()
+                    return str(row[0]) if row is not None else default
+            except sqlite3.Error:
+                return default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            with contextlib.closing(self._connect(allow_migrate=False)) as conn:
+                conn.execute(
+                    'INSERT OR REPLACE INTO ledger_meta (key, value) VALUES (?, ?)',
+                    (str(key), str(value)),
+                )
+                conn.commit()
+
+    def get_cleared_at_ms(self) -> int:
+        raw = self.get_meta('cleared_at_ms', '0')
+        try:
+            val = int(raw)
+            return val if val > 0 else 0
+        except (TypeError, ValueError):
+            return 0
 
     def ensure_schema(self) -> None:
         with self._lock:
@@ -658,43 +708,53 @@ class RankedLedgerStore:
         inserted = 0
         with self._lock:
             with contextlib.closing(self._connect(allow_migrate=True)) as conn:
-                for rec in records:
-                    cur = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO ranked_matchups (
-                            game_id, puuid, queue_id, game_creation, game_duration, patch,
-                            my_champion_id, my_lane, enemy_champion_id, win,
-                            gold_diff_14, cs_diff_14, xp_diff_14,
-                            kills_14, deaths_14, assists_14, enemy_deaths_14,
-                            lane_score_14, metric_source, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            int(rec['game_id']),
-                            str(rec['puuid']),
-                            int(rec['queue_id']),
-                            int(rec.get('game_creation') or 0),
-                            int(rec.get('game_duration') or 0),
-                            str(rec.get('patch') or ''),
-                            int(rec['my_champion_id']),
-                            str(rec['my_lane']),
-                            int(rec['enemy_champion_id']),
-                            1 if int(rec.get('win') or 0) else 0,
-                            float(rec['gold_diff_14']),
-                            float(rec['cs_diff_14']),
-                            float(rec.get('xp_diff_14') or 0.0),
-                            int(rec.get('kills_14') or 0),
-                            int(rec.get('deaths_14') or 0),
-                            int(rec.get('assists_14') or 0),
-                            int(rec.get('enemy_deaths_14') or 0),
-                            float(rec['lane_score_14']),
-                            str(rec.get('metric_source') or METRIC_FULL_GAME_FALLBACK),
-                            now_ms,
-                        ),
-                    )
-                    if cur.rowcount and cur.rowcount > 0:
-                        inserted += 1
-                conn.commit()
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    row = conn.execute("SELECT value FROM ledger_meta WHERE key = 'cleared_at_ms'").fetchone()
+                    cleared_at_ms = int(row[0]) if (row is not None and str(row[0]).isdigit()) else 0
+                    for rec in records:
+                        gc = int(rec.get('game_creation') or 0)
+                        if cleared_at_ms > 0 and gc <= cleared_at_ms:
+                            continue
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO ranked_matchups (
+                                game_id, puuid, queue_id, game_creation, game_duration, patch,
+                                my_champion_id, my_lane, enemy_champion_id, win,
+                                gold_diff_14, cs_diff_14, xp_diff_14,
+                                kills_14, deaths_14, assists_14, enemy_deaths_14,
+                                lane_score_14, metric_source, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(rec['game_id']),
+                                str(rec['puuid']),
+                                int(rec['queue_id']),
+                                gc,
+                                int(rec.get('game_duration') or 0),
+                                str(rec.get('patch') or ''),
+                                int(rec['my_champion_id']),
+                                str(rec['my_lane']),
+                                int(rec['enemy_champion_id']),
+                                1 if int(rec.get('win') or 0) else 0,
+                                float(rec['gold_diff_14']),
+                                float(rec['cs_diff_14']),
+                                float(rec.get('xp_diff_14') or 0.0),
+                                int(rec.get('kills_14') or 0),
+                                int(rec.get('deaths_14') or 0),
+                                int(rec.get('assists_14') or 0),
+                                int(rec.get('enemy_deaths_14') or 0),
+                                float(rec['lane_score_14']),
+                                str(rec.get('metric_source') or METRIC_FULL_GAME_FALLBACK),
+                                now_ms,
+                            ),
+                        )
+                        if cur.rowcount and cur.rowcount > 0:
+                            inserted += 1
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
         return inserted
 
     def recent_records(
@@ -737,16 +797,31 @@ class RankedLedgerStore:
             except sqlite3.Error:
                 return 0
 
-    def clear_all(self) -> int:
-        """Safely delete all rows in `ranked_matchups` without unlinking the DB file."""
+    def clear_all(self, *, now_ms: int | None = None) -> int:
+        """Safely delete all rows in `ranked_matchups`, reset backfill cursors, and record `cleared_at_ms`."""
         if not self.db_path.is_file():
             return 0
+        stamp_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
         with self._lock:
             with contextlib.closing(self._connect()) as conn:
-                cur = conn.execute('DELETE FROM ranked_matchups')
-                cleared = int(cur.rowcount or 0) if cur.rowcount is not None and cur.rowcount >= 0 else 0
-                conn.commit()
-                return cleared
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    cur = conn.execute('DELETE FROM ranked_matchups')
+                    cleared = int(cur.rowcount or 0) if cur.rowcount is not None and cur.rowcount >= 0 else 0
+                    conn.execute("DELETE FROM ledger_meta WHERE key LIKE 'backfill_cursor:%'")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('cleared_at_ms', ?)",
+                        (str(stamp_ms),),
+                    )
+                    conn.commit()
+                    try:
+                        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    except sqlite3.Error:
+                        pass
+                    return cleared
+                except Exception:
+                    conn.rollback()
+                    raise
 
     def query_personal_bans(
         self,
@@ -873,14 +948,37 @@ class RankedLedgerStore:
         }
 
 
+def _has_real_attr(obj: Any, name: str) -> bool:
+    """True when `name` is defined on `type(obj)` or explicitly configured on a Mock instance."""
+    if callable(getattr(type(obj), name, None)):
+        return True
+    d = getattr(obj, '__dict__', None)
+    if isinstance(d, dict):
+        if name in d:
+            return True
+        children = d.get('_mock_children')
+        if isinstance(children, dict) and name in children:
+            return True
+    return False
+
+
+def _client_in_backoff(client: Any) -> bool:
+    if not _has_real_attr(client, 'in_backoff'):
+        return False
+    res = client.in_backoff()
+    return res if isinstance(res, bool) else False
+
+
 class RankedLedgerService:
     """Background phase-gated sync & zero-disk-I/O BP query service for the local ledger.
 
     Enforces:
       - Zero SQLite writes and zero LCU history/timeline requests during `InProgress` / `GameStart`.
-      - Cold-start backfill ONLY in idle lobby (`None` / `Lobby`), throttled.
+      - Progressive paginated cold-start backfill ONLY in idle lobby (`None` / `Lobby`), throttled:
+        up to 80 ranked games depth, max 10 new games per idle round, 200-350ms polite spacing,
+        L1 full Timeline for the most recent 30 ranked games and L2 deltas for games 31-80.
       - Single-match ingest ONLY once per `EndOfGame` / `PreEndOfGame` transition.
-      - In-memory window cache for sub-millisecond read-only BP queries.
+      - In-memory window cache with throttled stat checks for sub-millisecond read-only BP queries.
     """
 
     def __init__(
@@ -889,16 +987,31 @@ class RankedLedgerService:
         store: RankedLedgerStore | None = None,
         client: Any | None = None,
         backfill_interval: float = 180.0,
-        backfill_max_games: int = 20,
+        backfill_max_games: int | None = None,
+        backfill_target_games: int = DEFAULT_BACKFILL_TARGET_GAMES,
+        backfill_batch_size: int = DEFAULT_BACKFILL_BATCH_SIZE,
+        timeline_recent_limit: int = DEFAULT_TIMELINE_RECENT_LIMIT,
+        polite_delay_range: tuple[float, float] = DEFAULT_POLITE_DELAY_RANGE,
         window_games: int = DEFAULT_WINDOW_GAMES,
         clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ):
         self.store = store or RankedLedgerStore()
         self._client = client
         self.backfill_interval = float(backfill_interval)
-        self.backfill_max_games = max(1, int(backfill_max_games))
+        if backfill_max_games is not None:
+            self.backfill_max_games = max(1, int(backfill_max_games))
+            self.backfill_target_games = self.backfill_max_games
+            self.backfill_batch_size = min(max(1, int(backfill_batch_size)), self.backfill_max_games)
+        else:
+            self.backfill_target_games = max(1, int(backfill_target_games))
+            self.backfill_batch_size = max(1, int(backfill_batch_size))
+            self.backfill_max_games = self.backfill_target_games
+        self.timeline_recent_limit = max(0, int(timeline_recent_limit))
+        self.polite_delay_range = (max(0.0, float(polite_delay_range[0])), max(0.0, float(polite_delay_range[1])))
         self.window_games = max(10, int(window_games))
         self._clock = clock
+        self._sleep = sleep_fn
 
         self._lock = threading.RLock()
         self._executor: ThreadPoolExecutor | None = None
@@ -908,6 +1021,7 @@ class RankedLedgerService:
         self._cached_rows: list[dict[str, Any]] = []
         self._cache_loaded: bool = False
         self._cached_db_sig: tuple[int, int] | None = None
+        self._db_sig_checked_at: float = float('-inf')
         self._in_flight: bool = False
         self._last_backfill_at: float = float('-inf')
         self._endgame_synced: bool = False
@@ -948,19 +1062,48 @@ class RankedLedgerService:
                 self._local_puuid = puuid
                 self._cache_loaded = False
 
-    def _db_signature(self) -> tuple[int, int] | None:
+    def _db_signature(self, *, force: bool = False) -> tuple[Any, ...] | None:
+        now = self._clock()
+        if not force and now - self._db_sig_checked_at < DEFAULT_DB_STAT_TTL:
+            return self._cached_db_sig
+        self._db_sig_checked_at = now
         try:
             st = self.store.db_path.stat()
-            return (st.st_mtime_ns, st.st_size)
+            change_counter = b''
+            try:
+                with open(self.store.db_path, 'rb') as fp:
+                    hdr = fp.read(28)
+                    if len(hdr) >= 28:
+                        change_counter = hdr[24:28]
+            except OSError:
+                change_counter = b''
+            wal_sig: tuple[int, int] | None = None
+            wal_path = Path(str(self.store.db_path) + '-wal')
+            try:
+                wst = wal_path.stat()
+                wal_sig = (wst.st_mtime_ns, wst.st_size)
+            except OSError:
+                wal_sig = None
+            return (st.st_mtime_ns, st.st_size, change_counter, wal_sig)
         except OSError:
             return None
+
+    def cache_version(self) -> tuple[str | None, tuple[Any, ...] | None]:
+        """Lightweight 2s-throttled cache key for 60Hz overlay rendering loops."""
+        with self._lock:
+            sig = self._cached_db_sig
+            if self._current_phase not in ('InProgress', 'GameStart'):
+                sig = self._db_signature()
+                if self._cache_loaded and sig != self._cached_db_sig:
+                    self._cache_loaded = False
+            return (self._local_puuid, sig)
 
     def _reload_cache_locked(self, puuid: str) -> list[dict[str, Any]]:
         rows = self.store.recent_records(puuid, window_games=self.window_games)
         self._cached_puuid = puuid
         self._cached_rows = rows
         self._cache_loaded = True
-        self._cached_db_sig = self._db_signature()
+        self._cached_db_sig = self._db_signature(force=True)
         return rows
 
     def cached_window_rows(self, puuid: str | None = None) -> list[dict[str, Any]]:
@@ -971,7 +1114,7 @@ class RankedLedgerService:
                 return []
             if self._cache_loaded and self._cached_puuid == target:
                 if self._current_phase not in ('InProgress', 'GameStart'):
-                    sig = self._db_signature()
+                    sig = self._db_signature(force=True)
                     if sig != self._cached_db_sig:
                         return list(self._reload_cache_locked(target))
                 return list(self._cached_rows)
@@ -1044,8 +1187,73 @@ class RankedLedgerService:
         self._get_executor().submit(_probe)
         return None
 
+    def _load_cursor(self, puuid: str) -> dict[str, Any]:
+        raw = self.store.get_meta(f'backfill_cursor:{puuid}', '')
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {
+                        'nextBegIndex': max(0, int(parsed.get('nextBegIndex') or 0)),
+                        'rankedScanned': max(0, int(parsed.get('rankedScanned') or 0)),
+                        'completed': bool(parsed.get('completed')),
+                    }
+            except (ValueError, TypeError):
+                pass
+        return {'nextBegIndex': 0, 'rankedScanned': 0, 'completed': False}
+
+    def _save_cursor(self, puuid: str, cursor: dict[str, Any]) -> None:
+        if not self.store.db_path.is_file() and not cursor.get('rankedScanned') and not cursor.get('nextBegIndex'):
+            return
+        self.store.set_meta(f'backfill_cursor:{puuid}', json.dumps(cursor, separators=(',', ':')))
+
+    @staticmethod
+    def _extract_games_page(raw_hist: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_hist, dict):
+            return []
+        outer = raw_hist.get('games')
+        if isinstance(outer, dict) and isinstance(outer.get('games'), list):
+            return [g for g in outer['games'] if isinstance(g, dict)]
+        if isinstance(outer, list):
+            return [g for g in outer if isinstance(g, dict)]
+        return []
+
+    def _fetch_detail_safe(self, client: Any, gid: int) -> tuple[str, dict[str, Any] | None]:
+        """Returns ('ok', dict), ('not_found', None), or ('abort', None) on 429/transport error."""
+        if _client_in_backoff(client):
+            return 'abort', None
+        if _has_real_attr(client, 'fetch_game_detail_with_status'):
+            status, detail = client.fetch_game_detail_with_status(gid)
+            if status == 200 and isinstance(detail, dict):
+                return 'ok', detail
+            if status in (429, 0) or _client_in_backoff(client):
+                return 'abort', None
+            return 'not_found', None
+        detail = client.fetch_game_detail(gid)
+        if _client_in_backoff(client):
+            return 'abort', None
+        return ('ok', detail) if isinstance(detail, dict) else ('not_found', None)
+
+    def _fetch_timeline_safe(self, client: Any, gid: int) -> tuple[str, dict[str, Any] | None]:
+        """Returns ('ok', dict), ('not_found', None) for explicit 404, or ('abort', None) on 429/transport error."""
+        if _client_in_backoff(client):
+            return 'abort', None
+        if _has_real_attr(client, 'fetch_game_timeline_with_status'):
+            status, tl = client.fetch_game_timeline_with_status(gid)
+            if status == 200 and isinstance(tl, dict):
+                return 'ok', tl
+            if status == 404:
+                return 'not_found', None
+            if status in (429, 0) or _client_in_backoff(client):
+                return 'abort', None
+            return 'not_found', None
+        tl = client.fetch_game_timeline(gid)
+        if _client_in_backoff(client):
+            return 'abort', None
+        return ('ok', tl) if isinstance(tl, dict) else ('not_found', None)
+
     def _sync_worker(self, *, mode: str, max_games: int) -> int:
-        """Background sync worker; re-verifies phase before EVERY LCU call & SQLite write."""
+        """Background sync worker; re-verifies phase, backoff, and cleared_at_ms before EVERY LCU call & SQLite write."""
         inserted = 0
         try:
             with self._lock:
@@ -1058,6 +1266,9 @@ class RankedLedgerService:
                 return 0
 
             client = self._lcu_client()
+            if _client_in_backoff(client):
+                return 0
+
             puuid = self.local_puuid()
             if not is_valid_puuid(puuid):
                 summ = client.fetch_current_summoner()
@@ -1068,58 +1279,188 @@ class RankedLedgerService:
             if not is_valid_puuid(puuid):
                 return 0
 
-            # Re-verify phase before history pull.
-            if not is_write_phase_allowed(self.current_phase()):
+            if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
                 return 0
 
-            end_idx = max(0, max_games - 1)
-            raw_hist = client.fetch_match_history_raw(puuid, beg_index=0, end_index=end_idx)
-            if not isinstance(raw_hist, dict):
-                return 0
-
-            outer = raw_hist.get('games')
-            games_list = (
-                outer.get('games') if isinstance(outer, dict) and isinstance(outer.get('games'), list)
-                else outer if isinstance(outer, list) else []
-            )
-            if not games_list:
-                return 0
-
+            cleared_at_ms = self.store.get_cleared_at_ms()
             existing = self.store.existing_game_ids(puuid)
             new_records: list[dict[str, Any]] = []
-            for raw_game in games_list:
-                if not is_write_phase_allowed(self.current_phase()):
-                    return inserted
-                if not isinstance(raw_game, dict):
-                    continue
-                gid = _positive_int(raw_game.get('gameId'))
-                qid = _positive_int(raw_game.get('queueId'))
-                dur = _positive_int(raw_game.get('gameDuration'))
-                if not gid or gid in existing or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
-                    continue
 
-                game_obj = raw_game
-                parts = game_obj.get('participants')
-                # Per-PUUID match-history list often includes only 1 participant; fetch full 10-player detail when needed.
-                if not isinstance(parts, list) or len(parts) < 2:
-                    if not is_write_phase_allowed(self.current_phase()):
-                        return inserted
-                    detail = client.fetch_game_detail(gid)
-                    if isinstance(detail, dict):
-                        game_obj = detail
+            if mode == 'endgame':
+                raw_hist = client.fetch_match_history_raw(puuid, beg_index=0, end_index=max(0, max_games - 1))
+                games_list = self._extract_games_page(raw_hist)
+                for raw_game in games_list:
+                    if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                        break
+                    gid = _positive_int(raw_game.get('gameId'))
+                    qid = _positive_int(raw_game.get('queueId'))
+                    dur = _positive_int(raw_game.get('gameDuration'))
+                    gc = int(raw_game.get('gameCreation') or 0)
+                    if cleared_at_ms > 0 and gc <= cleared_at_ms:
+                        break
+                    if not gid or gid in existing or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                        continue
 
-                # Fetch pure-local read-only timeline for exact L1 14:00 plate metrics.
-                if not is_write_phase_allowed(self.current_phase()):
-                    return inserted
-                timeline = client.fetch_game_timeline(gid)
-                rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
-                if rec is not None:
-                    new_records.append(rec)
-                    existing.add(gid)
-                    if mode == 'endgame':
+                    game_obj = raw_game
+                    parts = game_obj.get('participants')
+                    if not isinstance(parts, list) or len(parts) < 2:
+                        d_state, detail = self._fetch_detail_safe(client, gid)
+                        if d_state == 'abort':
+                            break
+                        if d_state == 'ok' and detail is not None:
+                            game_obj = detail
+
+                    if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                        break
+                    t_state, timeline = self._fetch_timeline_safe(client, gid)
+                    if t_state == 'abort':
+                        break
+                    rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
+                    if rec is not None:
+                        new_records.append(rec)
+                        existing.add(gid)
+                        break
+            else:
+                # Progressive paginated idle-lobby backfill (up to 80 ranked games, <= 10 new games/round).
+                cursor = self._load_cursor(puuid)
+                target_ranked = max(1, int(max_games))
+                batch_limit = max(1, int(self.backfill_batch_size))
+                beg_index = 0 if cursor['completed'] else int(cursor['nextBegIndex'])
+                ranked_scanned = 0 if cursor['completed'] else int(cursor['rankedScanned'])
+                refresh_only = bool(cursor['completed'])
+                max_pages = 1 if refresh_only else 12
+                ingested_this_round = 0
+                aborted = False
+                reached_end = False
+
+                for _page in range(max_pages):
+                    if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                        aborted = True
+                        break
+                    if not refresh_only and ranked_scanned >= target_ranked:
+                        reached_end = True
+                        break
+                    if ingested_this_round >= batch_limit:
                         break
 
-            # Final strict phase gate right before touching SQLite on disk!
+                    end_idx = beg_index + DEFAULT_PAGE_SIZE - 1
+                    raw_hist = client.fetch_match_history_raw(puuid, beg_index=beg_index, end_index=end_idx)
+                    if _client_in_backoff(client):
+                        aborted = True
+                        break
+                    games_list = self._extract_games_page(raw_hist)
+                    if not games_list:
+                        reached_end = True
+                        break
+
+                    page_finished = True
+                    hit_cleared_cutoff = False
+                    consumed_in_page = 0
+                    for idx_in_page, raw_game in enumerate(games_list):
+                        if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                            aborted = True
+                            page_finished = False
+                            break
+                        gid = _positive_int(raw_game.get('gameId'))
+                        qid = _positive_int(raw_game.get('queueId'))
+                        dur = _positive_int(raw_game.get('gameDuration'))
+                        gc = int(raw_game.get('gameCreation') or 0)
+                        if cleared_at_ms > 0 and gc <= cleared_at_ms:
+                            hit_cleared_cutoff = True
+                            reached_end = True
+                            consumed_in_page = idx_in_page + 1
+                            break
+                        if not gid or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                            consumed_in_page = idx_in_page + 1
+                            continue
+
+                        if gid not in existing and ingested_this_round >= batch_limit:
+                            page_finished = False
+                            break
+
+                        ranked_idx = ranked_scanned
+                        ranked_scanned += 1
+                        if not refresh_only and ranked_idx >= target_ranked:
+                            reached_end = True
+                            consumed_in_page = idx_in_page + 1
+                            break
+                        if gid in existing:
+                            consumed_in_page = idx_in_page + 1
+                            continue
+
+                        # Polite spacing between LCU game detail/timeline fetches.
+                        if ingested_this_round > 0 and self.polite_delay_range[1] > 0:
+                            lo, hi = self.polite_delay_range
+                            self._sleep(random.uniform(lo, hi) if hi > lo else lo)
+                            if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                                aborted = True
+                                page_finished = False
+                                ranked_scanned -= 1
+                                break
+
+                        game_obj = raw_game
+                        parts = game_obj.get('participants')
+                        if not isinstance(parts, list) or len(parts) < 2:
+                            d_state, detail = self._fetch_detail_safe(client, gid)
+                            if d_state == 'abort':
+                                aborted = True
+                                page_finished = False
+                                ranked_scanned -= 1
+                                break
+                            if d_state == 'ok' and detail is not None:
+                                game_obj = detail
+
+                        # Tiered Timeline strategy: recent 30 ranked games fetch L1 timeline; 31..80 use L2 deltas directly.
+                        need_timeline = refresh_only or (ranked_idx < self.timeline_recent_limit)
+                        timeline = None
+                        if need_timeline:
+                            if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                                aborted = True
+                                page_finished = False
+                                ranked_scanned -= 1
+                                break
+                            t_state, timeline = self._fetch_timeline_safe(client, gid)
+                            if t_state == 'abort':
+                                aborted = True
+                                page_finished = False
+                                ranked_scanned -= 1
+                                break
+
+                        rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
+                        consumed_in_page = idx_in_page + 1
+                        if rec is not None:
+                            new_records.append(rec)
+                            existing.add(gid)
+                            ingested_this_round += 1
+
+                    if aborted:
+                        break
+                    beg_index += consumed_in_page
+                    if hit_cleared_cutoff or reached_end or (page_finished and len(games_list) < DEFAULT_PAGE_SIZE):
+                        reached_end = True
+                        break
+                    if not page_finished:
+                        break
+
+                # Final strict phase gate right before touching SQLite on disk!
+                final_phase = self.current_phase()
+                if new_records and is_write_phase_allowed(final_phase):
+                    inserted = self.store.upsert_records(new_records, phase=final_phase, enforce_phase=True)
+                    with self._lock:
+                        self._reload_cache_locked(puuid)
+
+                if not refresh_only and not aborted and is_write_phase_allowed(self.current_phase()):
+                    completed_now = reached_end or (ranked_scanned >= target_ranked)
+                    cursor = {
+                        'nextBegIndex': 0 if completed_now else beg_index,
+                        'rankedScanned': min(target_ranked, ranked_scanned),
+                        'completed': completed_now,
+                    }
+                    if new_records or self.store.db_path.is_file():
+                        self._save_cursor(puuid, cursor)
+                return inserted
+
+            # Final strict phase gate right before touching SQLite on disk! (endgame branch)
             final_phase = self.current_phase()
             if new_records and is_write_phase_allowed(final_phase):
                 inserted = self.store.upsert_records(new_records, phase=final_phase, enforce_phase=True)
@@ -1161,7 +1502,7 @@ class RankedLedgerService:
                 self._last_backfill_at = now
                 self._in_flight = True
                 mode = 'backfill'
-                max_games = self.backfill_max_games
+                max_games = self.backfill_target_games
             else:
                 return 'noop'
 

@@ -139,6 +139,7 @@ $checks = @{
     'RankedLivePreview' = 'System.Windows.Controls.TextBlock'
     'RankedRefreshStatus' = 'System.Windows.Controls.Button'
     'RankedClearLedger' = 'System.Windows.Controls.Button'
+    'RankedSnapshotStaleWarning' = 'System.Windows.Controls.TextBlock'
     'PreviewRankedBp' = 'System.Windows.Controls.Button'
     'PreviewRankedLoading' = 'System.Windows.Controls.Button'
     'PreviewRankedIngame' = 'System.Windows.Controls.Button'
@@ -161,6 +162,8 @@ Write-Output 'XAML_LOAD_OK'
         )
         self.assertEqual(proc.returncode, 0, f'WPF XamlReader.Load failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}')
         self.assertIn('XAML_LOAD_OK', proc.stdout)
+        # P2-5: RuneSkin.xaml must not hardcode a specific snapshot version like 16.24
+        self.assertNotIn('16.24', xaml_path.read_text(encoding='utf-8'))
 
     def test_dotnet_48_csc_warnaserror_compile_and_reset_decoupling(self):
         """Compile all desktop/*.cs with .NET 4.8 csc.exe /warnaserror+ and verify ResetDraft/ResetRanked decoupling."""
@@ -241,12 +244,14 @@ $m6 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],
 if ($null -eq $m6) { throw 'ConnectionLabel(6) not found' }
 $m7 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string],[bool]), $null)
 if ($null -eq $m7) { throw 'ConnectionLabel(7) not found' }
+$m8 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string],[bool],[bool]), $null)
+if ($null -eq $m8) { throw 'ConnectionLabel(8) not found' }
 $cases6 = @(
     @('champ_select', $true, $true, $false, 420, 'ChampSelect', '排位单双排 (420) · 选人阶段'),
     @('champ_select', $true, $true, $false, 440, 'ChampSelect', '排位灵活组排 (440) · 选人阶段'),
     @('loading', $true, $true, $true, 420, 'GameStart', '排位单双排 (420) · 加载中（正在读取 10 人战绩）'),
     @('in_game', $true, $true, $true, 420, 'InProgress', '排位单双排 (420) · 对局中（零截屏休眠 · 按 Tab/~ 查看）'),
-    @('offline', $true, $true, $false, 420, 'EndOfGame', '排位单双排 (420) · 结算中（黑账本已更新）'),
+    @('offline', $true, $true, $false, 420, 'EndOfGame', '排位单双排 (420) · 结算中（准备更新黑账本）'),
     @('offline', $true, $true, $false, 440, 'Lobby', '排位灵活组排 (440) · 房间大厅'),
     @('champ_select', $true, $true, $false, $null, 'ChampSelect', '英雄选择中'),
     @('in_game', $true, $true, $true, 450, 'InProgress', '对局中'),
@@ -269,6 +274,33 @@ foreach ($c in $cases7) {
     $actual = $m7.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5], $c[6]))
     if ($actual -ne $c[7]) { throw "Mismatch(7): expected '$($c[7])' got '$actual'" }
 }
+# P2-3: EndOfGame respects rankedLedgerEnabled toggle
+$endOff = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]420, 'EndOfGame', $false, $false))
+if ($endOff -ne '排位单双排 (420) · 结算中') { throw "Mismatch(8 ledger off): got '$endOff'" }
+$endOn = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]420, 'EndOfGame', $false, $true))
+if ($endOn -ne '排位单双排 (420) · 结算中（准备更新黑账本）') { throw "Mismatch(8 ledger on): got '$endOn'" }
+# P2-3: LcuConnectionSummary distinguishes client-log-champ-select fallback
+$lcuSum = $win.GetMethod('LcuConnectionSummary', $flags, $null, @([bool],[bool],[string],[string]), $null)
+if ($null -eq $lcuSum) { throw 'LcuConnectionSummary not found' }
+$fallbackLabel = $lcuSum.Invoke($null, @($true, $true, 'ChampSelect', 'client-log-champ-select'))
+if ($fallbackLabel -ne '客户端日志兜底（只读）') { throw "Unexpected fallback label: '$fallbackLabel'" }
+# P2-5: ExtractTopLevelSnapshotPatch skips nested sources.qq101.patch and extracts top-level patch
+$extPatch = $win.GetMethod('ExtractTopLevelSnapshotPatch', $flags, $null, @([string]), $null)
+if ($null -eq $extPatch) { throw 'ExtractTopLevelSnapshotPatch not found' }
+$sampleJson = '{"sources":{"qq101":{"patch":"15.1"}},"patch":"16.24","champions":{}}'
+$gotPatch = $extPatch.Invoke($null, @($sampleJson))
+if ($gotPatch -ne '16.24') { throw "Expected top-level patch 16.24, got '$gotPatch'" }
+# P2-4: IsOwnedHelperPath accepts older version helper and rejects foreign or newer paths
+$linkType = $asm.GetType('LeagueAutoStart', $true)
+$ownedHelper = $linkType.GetMethod('IsOwnedHelperPath', $flags, $null, @([string],[string]), $null)
+if ($null -eq $ownedHelper) { throw 'LeagueAutoStart.IsOwnedHelperPath not found' }
+$curH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.95\海克斯助手游戏联动.exe'
+$oldH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.94\海克斯助手游戏联动.exe'
+$newH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.99\海克斯助手游戏联动.exe'
+$badH = 'C:\Evil\0.1.94\海克斯助手游戏联动.exe'
+if (-not $ownedHelper.Invoke($null, @($oldH, $curH))) { throw 'Older helper should be owned' }
+if ($ownedHelper.Invoke($null, @($newH, $curH))) { throw 'Newer helper should not be owned' }
+if ($ownedHelper.Invoke($null, @($badH, $curH))) { throw 'Foreign helper should not be owned' }
 $prog = $asm.GetType('Program', $true)
 $isNewer = $prog.GetMethod('IsNewerVersion', $flags, $null, @([string],[string]), $null)
 if ($null -eq $isNewer) { throw 'Program.IsNewerVersion not found' }
@@ -597,6 +629,46 @@ class RankedLiveStatusTrackingTests(unittest.TestCase):
         src = (ROOT / 'src' / 'assistant_monitor.py').read_text(encoding='utf-8')
         self.assertIn("state_row.get('queueId') in (420, 440)", src)
         self.assertIn('not is_ranked', src)
+
+    def test_opt3_ranked_data_status_staleness_detection(self):
+        from datetime import datetime, timezone
+        import desktop_backend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'empty.db'
+            # 1) Installed client ahead of snapshot patch -> stale (behind_client)
+            st_behind = desktop_backend.ranked_data_status(
+                db_path=db,
+                installed_build_fn=lambda: '16.25.700.1234',
+                now_utc=datetime(2026, 4, 20, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertTrue(st_behind['stale'])
+            self.assertEqual(st_behind['staleReason'], 'behind_client')
+            self.assertEqual(st_behind['installedPatch'], '16.25')
+            self.assertIn('16.25', st_behind['staleMessage'])
+
+            # 2) Same patch but snapshot > 21 days old -> stale (expired_age)
+            st_age = desktop_backend.ranked_data_status(
+                db_path=db,
+                installed_build_fn=lambda: st_behind['snapshotPatch'] + '.100.1',
+                now_utc=datetime(2027, 6, 1, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertTrue(st_age['stale'])
+            self.assertEqual(st_age['staleReason'], 'expired_age')
+            self.assertGreater(st_age['snapshotAgeDays'], 21)
+            self.assertIn('天', st_age['staleMessage'])
+
+            # 3) Matching patch & fresh generatedAt -> not stale
+            gen_raw = st_behind['counter'].get('generatedAt')
+            gen_dt = datetime.fromisoformat(gen_raw.replace('Z', '+00:00')) if gen_raw else datetime(2026, 4, 15, tzinfo=timezone.utc)
+            st_fresh = desktop_backend.ranked_data_status(
+                db_path=db,
+                installed_build_fn=lambda: st_behind['snapshotPatch'] + '.100.1',
+                now_utc=gen_dt,
+            )
+            self.assertFalse(st_fresh['stale'])
+            self.assertEqual(st_fresh['staleReason'], '')
+            self.assertEqual(st_fresh['staleMessage'], '')
 
 
 if __name__ == '__main__':

@@ -86,9 +86,10 @@ _pt_cache = {'pt': None, 'at': 0.0, 'phase': None, 'phase_at': 0.0, 'neg_at': 0.
 _NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW：客户端没开时不要每 20 秒弹一次黑框
 NEG_TTL = 20.0
 LCU_RUNNING_NEG_TTL = 2.0
+LCU_WMI_COOLDOWN = 10.0
 LCU_PROCESS_PROBE_INTERVAL = 1.0
 LCU_REFUSED_REDISCOVER_INTERVAL = 5.0
-_LOCKFILE_TOKEN_RE = re.compile(r'^[\w-]+$')
+_LOCKFILE_TOKEN_RE = re.compile(r'^[\w-]+$', re.ASCII)
 # One local poll per 400 ms state tick during a queue/selection. A live game
 # still gets the normal 2 s phase cache and 1.2 s read timeout.
 _DRAFT_POLL = .35
@@ -320,7 +321,7 @@ def _registry_lockfile_paths():
     except ImportError:
         return
     sources = (
-        (r'Software\LOLHextechAssistant\LeagueIntegration', ('LinkClientImage', 'ClientStartExecutable')),
+        (r'Software\LOLHextechAssistant\LeagueIntegration', ('LinkClientImage',)),
         (r'Software\LOLHextechAssistant', ('LinkClientImage', 'InstallPath', 'GameDir')),
         (r'Software\Tencent\LOL', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
         (r'Software\Tencent\英雄联盟', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
@@ -414,8 +415,14 @@ def _is_lockfile_live(pid, port, *, active_pids=None, from_env=False):
     """Confirm a lockfile belongs to a live client rather than a stale crash leftover."""
     if active_pids is not None and pid in active_pids:
         return True
-    if active_pids is not None and not active_pids and not from_env:
-        # Process snapshot succeeded and confirmed no League client is running.
+    if active_pids is not None and not from_env:
+        # Process snapshot succeeded; never allow TCP port reuse alone to validate a non-active PID.
+        if not active_pids:
+            return False
+        if _pid_alive(pid):
+            exe = _process_image_path(pid)
+            if exe and exe.name.lower() in ('leagueclient.exe', 'leagueclientux.exe'):
+                return True
         return False
     if _tcp_port_open(port, timeout=0.15):
         return True
@@ -464,6 +471,7 @@ def _lcu_client_presence(now, *, force=False):
         previous = _pt_cache.get('process_last_ids')
         if ids and ids != previous:
             _pt_cache['neg_at'] = 0.0
+            _pt_cache['wmi_at'] = 0.0
         _pt_cache['process_last_ids'] = ids
     return ids
 
@@ -483,23 +491,33 @@ def lcu_port_token(force=False):
 
         discovered = _lcu_port_token_from_lockfile(clients)
         if discovered is None:
-            try:
-                out = subprocess.run(
-                    ['powershell', '-NoProfile', '-Command',
-                     "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
-                     "| Select-Object -ExpandProperty CommandLine"],
-                    capture_output=True, text=True, timeout=5,
-                    creationflags=_NO_WINDOW).stdout or ''
-            except Exception:
-                _pt_cache['neg_at'] = now
-                return _pt_cache['pt']
-            m = re.search(r'--app-port=(\d+)', out)
-            n = re.search(r'--remoting-auth-token=([\w-]+)', out)
-            if m and n:
-                discovered = (m.group(1), n.group(1))
+            wmi_ready = force or (now - _pt_cache.get('wmi_at', float('-inf')) >= LCU_WMI_COOLDOWN)
+            if wmi_ready:
+                _pt_cache['wmi_at'] = now
+                try:
+                    out = subprocess.run(
+                        ['powershell', '-NoProfile', '-Command',
+                         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
+                         "| Select-Object -ExpandProperty CommandLine"],
+                        capture_output=True, text=True, timeout=5,
+                        creationflags=_NO_WINDOW).stdout or ''
+                except Exception:
+                    _pt_cache['neg_at'] = now
+                    if force:
+                        _pt_cache['pt'] = None
+                        _pt_cache['at'] = 0.0
+                        return None
+                    return _pt_cache['pt']
+                m = re.search(r'--app-port=(\d+)', out)
+                n = re.search(r'--remoting-auth-token=([\w-]+)', out)
+                if m and n:
+                    discovered = (m.group(1), n.group(1))
 
         if not discovered:
             _pt_cache['neg_at'] = now
+            if force:
+                _pt_cache['pt'] = None
+                _pt_cache['at'] = 0.0
             return None
         if discovered != _pt_cache['pt']:
             _forget_draft()
@@ -574,7 +592,7 @@ def _endpoint_failure(port, error, now, stage):
             now - _pt_cache.get('refused_at', 0.0) >= LCU_REFUSED_REDISCOVER_INTERVAL):
         # Preserve the negative-cache throttle when no client is running, but
         # an earlier negative result must not suppress this first rediscovery.
-        _pt_cache.update(pt=None, at=0.0, neg_at=0.0, refused_port=port, refused_at=now)
+        _pt_cache.update(pt=None, at=0.0, neg_at=0.0, wmi_at=0.0, refused_port=port, refused_at=now)
 
 
 def _parse_draft(s,initial_choices=None):
@@ -1164,8 +1182,19 @@ def champ_select_payload(now=None):
             _client_log.poll(_pt_cache.get('league_client_pids'), ux)
             _pt_cache['log_phase'] = _client_log.phase
             if _client_log.phase == 'ChampSelect' and _client_log.draft:
-                d = _client_log.draft
+                d = dict(_client_log.draft)
                 source = 'client-log-champ-select'
+                if 'bp' not in d and _client_log.last_session is not None:
+                    raw_sess = _client_log.last_session
+                    if not raw_sess.get('allowSubsetChampionPicks') and not raw_sess.get('benchEnabled'):
+                        qinfo = lcu_queue_info(min_gap=1.5, timeout=0.6)
+                        if qinfo.get('queueId'):
+                            d['queueId'] = qinfo['queueId']
+                        if qinfo.get('isRanked'):
+                            from ranked_counter import parse_bp_session
+                            bp = parse_bp_session(raw_sess, queue_id=qinfo['queueId'])
+                            if bp is not None:
+                                d['bp'] = bp
     elif phase is None:
         ux = _lcu_client_presence(time.time())
         _client_log.poll(_pt_cache.get('league_client_pids'), ux)
@@ -1174,6 +1203,9 @@ def champ_select_payload(now=None):
             return None
         d = _client_log.draft
         source = 'client-log-champ-select'
+    elif phase in _PREGAME:
+        _client_log.clear_draft()
+        return None
     else:
         _client_log.reset()
         return None

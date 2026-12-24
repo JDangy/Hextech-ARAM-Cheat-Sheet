@@ -28,10 +28,12 @@ internal sealed partial class LeagueSkin {
         Text("RankedRuntimeDetail").Text=detail??"";
         VisibleIf("RankedRuntimeDetail",!String.IsNullOrWhiteSpace(detail));
     }
-    internal void SetRankedLiveMonitor(string stage, string lcu, string snapshot, string previewText, bool previewActive) {
+    internal void SetRankedLiveMonitor(string stage, string lcu, string snapshot, string previewText, bool previewActive, bool snapshotStale=false) {
         Text("RankedLiveStage").Text=String.IsNullOrWhiteSpace(stage)?"等待检测…":stage;
         Text("RankedLiveLcu").Text=String.IsNullOrWhiteSpace(lcu)?"未连接":lcu;
-        Text("RankedLiveSnapshot").Text=String.IsNullOrWhiteSpace(snapshot)?"检测中…":snapshot;
+        var snap=Text("RankedLiveSnapshot");
+        snap.Text=String.IsNullOrWhiteSpace(snapshot)?"检测中…":snapshot;
+        snap.View.Foreground=Brush(snapshotStale?"#DFC07A":"#F0E6D2");
         var pv=Text("RankedLivePreview");
         pv.Text=String.IsNullOrWhiteSpace(previewText)?"未开启":previewText;
         pv.View.Foreground=Brush(previewActive?"#0AC8B9":"#F0E6D2");
@@ -225,6 +227,7 @@ internal sealed partial class LeagueSkin {
         }
     }
     internal void ShowRankedDataStatus(RankedDataStatus status, string error=null) {
+        var staleBanner=Text("RankedSnapshotStaleWarning");
         if(status==null || !String.IsNullOrEmpty(error)) {
             Text("RankedCounterPatch").Text="读取失败";
             Text("RankedCounterDetail").Text=String.IsNullOrEmpty(error)?"请点击「刷新状态」重试":error;
@@ -233,6 +236,8 @@ internal sealed partial class LeagueSkin {
             Text("RankedInsightsPatch").Text="读取失败";
             Text("RankedInsightsDetail").Text="—";
             Text("RankedLedgerCount").Text="本地账本状态读取失败";
+            staleBanner.Text="";
+            VisibleIf("RankedSnapshotStaleWarning",false);
             return;
         }
         var c=status.counter;
@@ -244,6 +249,10 @@ internal sealed partial class LeagueSkin {
         var ins=status.insights;
         Text("RankedInsightsPatch").Text=(ins!=null && ins.exists && !String.IsNullOrWhiteSpace(ins.patch))?"版本 "+ins.patch:"未找到快照";
         Text("RankedInsightsDetail").Text=(ins!=null && ins.exists)?(ins.soloKills+" 单杀 · "+ins.itemPrices+" 装备价"):"—";
+        bool showStale=status.stale && !String.IsNullOrWhiteSpace(status.staleMessage);
+        staleBanner.Text=showStale?status.staleMessage:"";
+        VisibleIf("RankedSnapshotStaleWarning",showStale);
+        Text("RankedLiveSnapshot").View.Foreground=Brush(status.stale?"#DFC07A":"#F0E6D2");
         var l=status.ledger;
         int games=l==null?0:l.games;
         Text("RankedLedgerCount").Text=games>0?("已记录 "+games+" 场排位前 14 分钟对位"):"已记录 0 场排位对位（空闲大厅与排位结算后自动积累）";

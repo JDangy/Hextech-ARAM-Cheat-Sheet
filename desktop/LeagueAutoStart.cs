@@ -431,6 +431,17 @@ internal static partial class LeagueAutoStart {
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint pid);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr handle, uint flags, StringBuilder path, ref uint length);
 
+    internal static string ProcessImagePath(int pid) {
+        if (pid <= 0) return null;
+        IntPtr process = OpenProcess(0x1000, false, (uint)pid);
+        if (process == IntPtr.Zero) return null;
+        try {
+            uint length = 32768;
+            var path = new StringBuilder((int)length);
+            return QueryFullProcessImageNameW(process, 0, path, ref length) ? path.ToString() : null;
+        } finally { CloseHandle(process); }
+    }
+
     internal struct LeagueProcesses {
         internal bool Client;
         internal int MainPid, GamePid;

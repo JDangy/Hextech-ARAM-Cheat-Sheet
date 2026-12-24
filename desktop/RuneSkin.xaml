@@ -817,6 +817,7 @@ SOFTWARE.
          <TextBlock x:Name="RankedInsightsDetail" Text="—" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
         </StackPanel>
        </UniformGrid>
+       <TextBlock x:Name="RankedSnapshotStaleWarning" Text="" Style="{StaticResource SettingsCopy}" Foreground="#DFC07A" Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
        <DockPanel Margin="0,18,0,10">
         <TextBlock Text="本地前 14 分钟黑账本" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
        </DockPanel>
@@ -832,7 +833,7 @@ SOFTWARE.
        <DockPanel Margin="0,20,0,10">
         <TextBlock Text="一键实屏预览（当前真实显示器分辨率）" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
        </DockPanel>
-       <TextBlock Text="零 LCU 写操作、零截屏，直接用内置 16.24 真实快照在当前屏幕上渲染 Win32 透明分层浮窗。按 Esc、进入真实对局、点击「收起预览」或 60 秒后自动关闭。" Style="{StaticResource SettingsCopy}" Margin="0,0,0,14"/>
+       <TextBlock Text="零 LCU 写操作、零截屏，直接用内置最新排位离线快照在当前屏幕上渲染 Win32 透明分层浮窗。按 Esc、进入真实对局、点击「收起预览」或 60 秒后自动关闭。" Style="{StaticResource SettingsCopy}" Margin="0,0,0,14"/>
        <UniformGrid Columns="2">
         <Button x:Name="PreviewRankedBp" Content="预览 BP 四面外侧（含下拉/符文/天敌 Ban）" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,10,10" AutomationProperties.Name="预览 BP 四面外侧（含下拉/符文/天敌 Ban）"/>
         <Button x:Name="PreviewRankedLoading" Content="预览 10 人加载页（原生头像左侧无框）" Style="{StaticResource SettingsAction}" FontSize="12" MinHeight="38" Padding="10,6" Margin="0,0,0,10" AutomationProperties.Name="预览 10 人加载页（原生头像左侧无框）"/>

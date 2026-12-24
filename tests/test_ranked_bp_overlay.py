@@ -970,6 +970,210 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
             payload_anon = gs.champ_select_payload(now=101.0)
             self.assertTrue(payload_anon['draftAnonymous'])
 
+    def test_p01_p11_opt1_covered_skip_restore_unfocused_click_and_caches(self):
+        import types
+        from unittest.mock import Mock
+        stubs = {}
+        for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
+            if mod not in sys.modules:
+                m = types.ModuleType(mod)
+                if mod == 'cv2':
+                    m.setNumThreads = lambda *a: None
+                    m.error = RuntimeError
+                elif mod == 'mss.exception':
+                    m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+                elif mod == 'match_headliner':
+                    m.label = lambda *a, **kw: None
+                stubs[mod] = m
+
+        with patch.dict(sys.modules, stubs):
+            import overlay
+            import ranked_ui_style as hx
+            import ranked_bp_overlay as bp_ui
+            import ranked_stats_views as rv
+            import ranked_matchup_overlay as rm
+
+            class _FakePanel:
+                def __init__(self, hwnd, *, show_ok=True):
+                    self.hwnd = hwnd
+                    self._controls = {}
+                    self.visible = False
+                    self.desired = False
+                    self.hidden_by_focus = False
+                    self.show_ok = show_ok
+                    self.show_calls = 0
+                    self.actions = []
+
+                def show_image(self, img, persistent=False, *, hotspots=None):
+                    self.show_calls += 1
+                    if not self.show_ok:
+                        self.visible = False
+                        self.desired = False
+                        return False
+                    self.visible = True
+                    self.desired = True
+                    self.hidden_by_focus = False
+                    return True
+
+                def show_decoration(self, img):
+                    self.show_calls += 1
+                    self.visible = True
+                    self.desired = True
+                    self.hidden_by_focus = False
+                    return True
+
+                def keep_above(self, other):
+                    pass
+
+                def take_actions(self):
+                    out, self.actions = self.actions, []
+                    return out
+
+                def tick(self, allow_background=False):
+                    pass
+
+                def hide(self):
+                    self.visible = False
+                    self.desired = False
+                    self.hidden_by_focus = False
+
+            sh = object.__new__(overlay.Shower)
+            sh.settings = overlay.GamePreferences(
+                ranked_bp_counter_enabled=True, ranked_bp_runes_enabled=False,
+                ranked_bp_comp_enabled=False, ranked_ledger_enabled=False, ranked_stats_enabled=False,
+            )
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+            sh.panel = Mock(desired=False, mon=mon)
+            sh.draft_right = sh.draft_panel = None
+            sh.ranked_stats = sh.ranked_ledger = None
+            sh.ranked_bp_left = _FakePanel(5001)
+            sh.ranked_bp_right = _FakePanel(5002)
+            sh.ranked_bp_dropdown = _FakePanel(5003)
+            sh.ranked_bp_runes = _FakePanel(5004)
+            sh.ranked_bp_rune_tip = _FakePanel(5005)
+            sh.ranked_bp_comp = _FakePanel(5006)
+            sh.ranked_bp_bans = _FakePanel(5007)
+            sh.ranked_tab_panel = _FakePanel(5008)
+            sh.ranked_matchup_panel = _FakePanel(5009)
+            sh.ranked_bp_manual_lanes = {}
+            sh.ranked_bp_open_menu = None
+            sh.ranked_bp_hover_item = None
+            sh.ranked_bp_hover_btn = None
+            sh.ranked_bp_strip_meta = {}
+            sh.ranked_bp_dropdown_meta = None
+            sh.ranked_bp_key = None
+            sh.ranked_bp_dropdown_key = None
+            sh.ranked_bp_runes_key = None
+            sh.ranked_bp_rune_tip_key = None
+            sh.ranked_bp_comp_key = None
+            sh.ranked_bp_bans_key = None
+            sh.ranked_bp_rune_index = 0
+            sh.ranked_bp_rune_context = None
+            sh.ranked_bp_rune_bar_meta = None
+            sh.ranked_bp_rune_hover = None
+            sh.ranked_bp_session_sig = None
+            sh._ranked_bp_covered = False
+            sh._ranked_bp_eval_cache = None
+            sh._ranked_bp_work_area_cache = None
+            sh._bp_menu_just_opened = False
+            sh._bp_prev_keys = (False, False, False)
+            sh.visit = (9, None, 'champ_select', 1)
+            sh.state = 'champ_select'
+            sh.mode = 'draft'
+            sh.choice_probe = None
+            sh.draft_event = None
+            sh.frame_target = None
+            sh.draft_loading_rows = {}
+            sh.loading_panel = None
+            sh.loading_panel_bottom = None
+            sh.choice_overlay = None
+            sh.playbook_panel = None
+            sh.badge = None
+            sh.shop_panel = None
+
+            bp_ev = {'draft': {'bp': {
+                'queueId': 420, 'isRanked': True, 'anonymous': True, 'bans': [],
+                'myTeam': [{'slot': 0, 'cellId': 0, 'championId': 157, 'locked': True, 'assignedPosition': 'middle', 'isSelf': True}],
+                'theirTeam': [{'slot': 0, 'cellId': 5, 'championId': 79, 'locked': True, 'assignedPosition': None}],
+            }}}
+            target = (9, (320, 180, 1600, 900), 'client')
+            eval_calls = []
+
+            def fake_eval(bp_in, source='dual', manual_lanes=None):
+                eval_calls.append(1)
+                return {
+                    'active': True,
+                    'myTeam': [{'slot': 0, 'locked': True, 'isSelf': True, 'lane': 'middle', 'championId': 157,
+                                'counters': [{'championId': 84, 'delta': 0.04, 'consensus': True}]}],
+                    'theirTeam': [{'slot': 0, 'locked': True, 'isSelf': False, 'lane': 'top', 'championId': 79,
+                                   'counters': [{'championId': 122, 'delta': 0.05, 'consensus': True}]}],
+                }
+
+            with patch('ranked_counter.compute_bp_counters', side_effect=fake_eval):
+                # 1. Initial focused render succeeds & populates Opt-1 eval cache (1 call).
+                sh.refresh_ranked_bp(target, bp_ev, focused=True)
+                self.assertEqual(len(eval_calls), 1)
+                self.assertEqual(sh.ranked_bp_right.show_calls, 1)
+                self.assertIsNotNone(sh.ranked_bp_key)
+
+                # Repeated 60Hz ticks with identical BP state hit cache: 0 extra evals, 0 extra renders!
+                for _ in range(10):
+                    sh.refresh_ranked_bp(target, bp_ev, focused=True)
+                self.assertEqual(len(eval_calls), 1)
+                self.assertEqual(sh.ranked_bp_right.show_calls, 1)
+
+                # 2. P0-1: Fullscreen window covers client -> skips redraw completely while keeping desired=True!
+                sh.ranked_bp_right.visible = False
+                sh.ranked_bp_right.hidden_by_focus = True
+                with patch.object(overlay, '_client_fully_covered', return_value=True):
+                    for _ in range(5):
+                        sh.refresh_ranked_bp(target, bp_ev, focused=False)
+                self.assertTrue(sh._ranked_bp_covered)
+                self.assertEqual(sh.ranked_bp_right.show_calls, 1)
+                self.assertTrue(sh.ranked_bp_right.desired)
+
+                # 3. P0-1: Uncover / focus restored -> clears _ranked_bp_covered and forces strip restoration!
+                with patch.object(overlay, '_client_fully_covered', return_value=False):
+                    sh.refresh_ranked_bp(target, bp_ev, focused=True)
+                self.assertFalse(sh._ranked_bp_covered)
+                self.assertEqual(sh.ranked_bp_right.show_calls, 2)
+                self.assertTrue(sh.ranked_bp_right.visible)
+
+                # 4. P0-1: If show_image fails, ranked_bp_key is NOT committed so the next tick retries.
+                sh.ranked_bp_key = None
+                sh.ranked_bp_right.show_ok = False
+                sh.refresh_ranked_bp(target, bp_ev, focused=True)
+                self.assertIsNone(sh.ranked_bp_key)
+                sh.ranked_bp_right.show_ok = True
+                sh.refresh_ranked_bp(target, bp_ev, focused=True)
+                self.assertIsNotNone(sh.ranked_bp_key)
+
+                # 5. P1-1: Unfocused click on lane-btn activates LeagueClientUx and keeps menu open on that tick!
+                sh.draft_event = bp_ev
+                sh.frame_target = target
+                sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
+                with (patch.object(overlay.ctypes.windll.user32, 'SetForegroundWindow', return_value=1) as mock_fg,
+                      patch.object(sh, 'refresh_draft') as mock_rd,
+                      patch.object(sh, 'poll_ranked_bp_dropdown', return_value=False) as mock_poll):
+                    sh.tick(focused=False)
+                mock_fg.assert_called_once_with(9)
+                self.assertIsNotNone(sh.ranked_bp_open_menu)
+                self.assertEqual(sh.ranked_bp_open_menu['slot'], 0)
+                mock_rd.assert_called_once_with(force=True, focused_override=True)
+                mock_poll.assert_called_once_with(True)
+
+            # 6. Opt-1: Style caches (font path, feathered banner copy, unified circle_portrait_at)
+            hx.clear_style_caches()
+            b1 = hx.render_feathered_banner(160, 44)
+            b2 = hx.render_feathered_banner(160, 44)
+            self.assertIsNot(b1, b2)
+            self.assertEqual(b1.size, b2.size)
+            self.assertGreaterEqual(hx._render_feathered_banner_cached.cache_info().hits, 1)
+            # Unified portrait cache shared across all 3 overlay renderers
+            self.assertIs(bp_ui._circle_portrait_at, hx.circle_portrait_at)
+            self.assertIs(rv._circle_portrait_at, hx.circle_portrait_at)
+            self.assertIs(rm._circle_portrait_at, hx.circle_portrait_at)
+
 
 if __name__ == '__main__':
     unittest.main()

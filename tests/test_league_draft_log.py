@@ -139,3 +139,93 @@ class DraftLogTest(unittest.TestCase):
             live_item = self.tracker.poll()
             self.assertEqual(live_item['source'], 'lcu-champ-select')
             self.assertEqual(live_item['heroId'], 238)
+
+    def test_p02_queue_id_extraction_nested_config_lobby_preserve_4mb_backscan_and_enrich(self):
+        # 1. Exact queueId extraction without false-matching nested gameTypeConfig.id
+        nested_line = (
+            'rcp-be-lol-lobby| Lobby updated: '
+            '{"gameConfig":{"queue":{"gameTypeConfig":{"id":2,"name":"DRAFT"},"id":420,"type":"RANKED_SOLO_5x5"}}}'
+        )
+        self.assertEqual(logs._extract_queue_id(nested_line.encode()), 420)
+        self.assertEqual(logs._extract_queue_id(b'rcp-be-lol-matchmaking| {"queueId": 440}'), 440)
+        self.assertEqual(logs._extract_queue_id(b'rcp-be-lol-gameflow| queueId=420'), 420)
+        self.assertEqual(logs._extract_queue_id(b'rcp-be-lol-lobby| "queueType":"RANKED_FLEX_SR"'), 440)
+        self.assertIsNone(logs._extract_queue_id(b'rcp-be-lol-gameflow| {"queue":{"gameTypeConfig":{"id":2}}}'))
+
+        # 2. Lobby/Matchmaking preserves queue_id while clearing stale draft; EndOfGame clears queue_id
+        self.write(nested_line)
+        self.reader.poll((1,), (2,))
+        self.assertEqual(self.reader.queue_id, 420)
+        self.phase.return_value = 'Lobby'
+        self.assertIsNone(self.tracker.poll())
+        self.assertEqual(self.reader.queue_id, 420)
+        self.phase.return_value = 'Matchmaking'
+        self.assertIsNone(self.tracker.poll())
+        self.assertEqual(self.reader.queue_id, 420)
+        self.phase.return_value = 'EndOfGame'
+        self.assertIsNone(self.tracker.poll())
+        self.assertIsNone(self.reader.queue_id)
+
+        # 3. Large log file (>512KB) where queue_id sits before the 512KB tail -> 4MB backscan recovers it!
+        with tempfile.TemporaryDirectory() as big_tmp:
+            big_path = Path(big_tmp) / 'big_client.log'
+            ranked_session = {
+                'localPlayerCellId': 0,
+                'allowSubsetChampionPicks': False,
+                'benchEnabled': False,
+                'isSpectating': False,
+                'timer': {'phase': 'BAN_PICK'},
+                'actions': [[{'actorCellId': 0, 'type': 'pick', 'championId': 157, 'completed': True}]],
+                'myTeam': [{'cellId': 0, 'championId': 157, 'assignedPosition': 'middle', 'nameVisibilityType': 'VISIBLE'}],
+                'theirTeam': [{'cellId': 5, 'championId': 79}],
+            }
+            with big_path.open('wb') as f:
+                f.write(b'000001.000|   OKAY|    rcp-be-lol-lobby| {"queueId": 420}\n')
+                pad = b'000002.000|   OKAY|    rcp-be-lol-chat| ' + (b'x' * 200) + b'\n'
+                for _ in range(3000):  # ~720KB > 512KB TAIL
+                    f.write(pad)
+                f.write(b"000050.000|   OKAY|    rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterChampSelect 'Gameflow::ChampSelect'\n")
+                f.write(b'000051.000|   OKAY|    rcp-be-lol-champ-select| /lol-champ-select/v1/session: '
+                        + json.dumps(ranked_session).encode() + b'\n')
+            big_reader = logs.DraftLog(gs._parse_draft)
+            with patch.object(logs, 'locate', return_value=big_path):
+                big_reader.poll((1,), (2,))
+            self.assertEqual(big_reader.queue_id, 420)
+            self.assertIsNotNone(big_reader.draft)
+            self.assertEqual(big_reader.draft.get('queueId'), 420)
+            self.assertTrue(big_reader.draft['bp']['isRanked'])
+
+        # 4. LCU timeout fallback in ChampSelect enriches missing bp via lcu_queue_info() + parse_bp_session
+        raw_ranked = {
+            'localPlayerCellId': 0, 'allowSubsetChampionPicks': False, 'benchEnabled': False,
+            'isSpectating': False, 'timer': {'phase': 'BAN_PICK'},
+            'actions': [[{'actorCellId': 0, 'type': 'pick', 'championId': 157, 'completed': True}]],
+            'myTeam': [{'cellId': 0, 'championId': 157, 'assignedPosition': 'middle'}],
+            'theirTeam': [{'cellId': 5, 'championId': 79}],
+        }
+        self.reader.reset()
+        self.reader.phase = 'ChampSelect'
+        self.reader.draft = {'selfChampionId': 157, 'team': [], 'bench': [], 'readInitialTitles': False, 'completed': True}
+        self.reader.last_session = raw_ranked
+        self.phase.return_value = 'ChampSelect'
+        with (patch.object(gs, 'lcu_draft', return_value=None),
+              patch.object(gs, 'lcu_queue_info', return_value={'queueId': 420, 'isRanked': True}),
+              patch.object(self.reader, 'poll', return_value=self.reader.draft)):
+            payload = gs.champ_select_payload(now=time.time())
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload['queueId'], 420)
+        self.assertTrue(payload['draft']['bp']['isRanked'])
+
+        # 5. Unified is_aram check recognizes benchEnabled=True even if allowSubsetChampionPicks=False
+        self.reader.reset()
+        self.reader.phase = 'ChampSelect'
+        self.reader.queue_id = 450
+        aram_bench_only = {
+            'localPlayerCellId': 0, 'allowSubsetChampionPicks': False, 'benchEnabled': True,
+            'benchChampions': [{'championId': 29}], 'myTeam': [{'cellId': 0, 'championId': 53}],
+            'theirTeam': [], 'actions': [],
+        }
+        self.reader._consume(b'000100.000| OKAY| rcp-be-lol-champ-select| /lol-champ-select/v1/session: '
+                             + json.dumps(aram_bench_only).encode())
+        self.assertIsNotNone(self.reader.draft)
+        self.assertNotIn('bp', self.reader.draft)

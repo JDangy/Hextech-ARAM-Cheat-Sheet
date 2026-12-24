@@ -50,13 +50,64 @@ class DiscoveryTests(unittest.TestCase):
     def test_running_client_command_line_retries_quickly_but_is_throttled(self):
         self.processes = (123,)
         self.assertIsNone(states.lcu_port_token())
+        self.assertEqual(len(self.calls), 1)
         self.ready()
         self.clock += .5
         self.assertIsNone(states.lcu_port_token())
         self.assertEqual(len(self.calls), 1)
+        # At +2.1s, lockfile retries quickly but WMI PowerShell stays in 10s cooldown (P1-3).
         self.clock += 1.6
+        self.assertIsNone(states.lcu_port_token())
+        self.assertEqual(len(self.calls), 1)
+        # Once the 10s WMI cooldown expires, PowerShell WMI fallback runs and succeeds.
+        self.clock += 8.5
         self.assertEqual(states.lcu_port_token(), ('12345', 'fixture-only'))
         self.assertEqual(len(self.calls), 2)
+
+    def test_p12_force_rediscovery_clears_stale_cache_on_failure(self):
+        self.processes = (123,)
+        self.ready()
+        self.assertEqual(states.lcu_port_token(), ('12345', 'fixture-only'))
+        self.assertEqual(states._pt_cache['pt'], ('12345', 'fixture-only'))
+        # Client restarts/disappears: force=True failure MUST clear stale _pt_cache['pt']!
+        self.output = ''
+        self.processes = ()
+        self.assertIsNone(states.lcu_port_token(force=True))
+        self.assertIsNone(states._pt_cache['pt'])
+        self.assertEqual(states._pt_cache['at'], 0.0)
+
+    def test_p13_dead_non_env_lockfile_pid_rejected_even_when_tcp_port_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client_dir = Path(tmp) / 'LeagueClient'
+            client_dir.mkdir()
+            exe_path = client_dir / 'LeagueClient.exe'
+            exe_path.write_bytes(b'')
+            lf = client_dir / 'lockfile'
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            try:
+                open_port = listener.getsockname()[1]
+                # Lockfile points to dead PID 99999999 while another process holds open_port
+                lf.write_text(f'LeagueClient:99999999:{open_port}:reused-port-tok:https', encoding='utf-8')
+                self.processes = (8888,)
+                states._pt_cache['league_client_pids'] = (7777,)
+                with (patch.object(states, '_process_image_path', side_effect=lambda pid: exe_path if pid == 7777 else None),
+                      patch.object(states, '_pid_alive', return_value=False),
+                      patch.dict(os.environ, {'LOL_LCU_LOCKFILE': '', 'LOL_GAME_DIR': ''})):
+                    self.assertFalse(states._is_lockfile_live(99999999, open_port, active_pids=(7777, 8888), from_env=False))
+                    self.assertIsNone(states.lcu_port_token(force=True))
+            finally:
+                listener.close()
+
+    def test_p24_p25_ascii_lockfile_token_and_no_client_start_executable(self):
+        # P2-5: Non-ASCII Unicode digits/letters must be rejected by re.ASCII
+        self.assertIsNone(states.parse_lockfile_content('LeagueClient:4321:51234:中文tok:https'))
+        self.assertIsNone(states.parse_lockfile_content('LeagueClient:4321:51234:tok١٢٣:https'))
+        self.assertIsNotNone(states.parse_lockfile_content('LeagueClient:4321:51234:Az09_-:https'))
+        # P2-4: _registry_lockfile_paths must not read ClientStartExecutable
+        src = (Path(__file__).resolve().parent.parent / 'src' / 'game_states.py').read_text(encoding='utf-8')
+        self.assertNotIn('ClientStartExecutable', src)
 
     def test_absent_client_retains_long_negative_cache(self):
         self.assertIsNone(states.lcu_port_token())

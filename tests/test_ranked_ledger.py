@@ -776,6 +776,260 @@ class BanOverlayMutualExclusionAndPackagingTests(unittest.TestCase):
                 pk_cols = [r[1] for r in sorted((r for r in cols if r[5] > 0), key=lambda r: r[5])]
                 self.assertEqual(pk_cols, ['game_id', 'puuid'])
 
+    def test_p14_wal_mode_and_clear_all_prevents_resurrection_and_concurrent_upsert(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'wal_clear.db'
+            store = rl.RankedLedgerStore(db)
+            rec_old = {
+                'game_id': 5001, 'puuid': PUUID_ME, 'queue_id': 420,
+                'game_creation': 1_700_000_000_000, 'game_duration': 1800, 'patch': '16.24',
+                'my_champion_id': 122, 'my_lane': 'top', 'enemy_champion_id': 114, 'win': 0,
+                'gold_diff_14': -500.0, 'cs_diff_14': -12.0, 'xp_diff_14': -200.0,
+                'kills_14': 0, 'deaths_14': 2, 'assists_14': 0, 'enemy_deaths_14': 0,
+                'lane_score_14': -14.0, 'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+            }
+            self.assertEqual(store.upsert_records([rec_old]), 1)
+
+            # Verify SQLite WAL mode is enabled (P1-4)
+            with contextlib.closing(store._connect()) as conn:
+                mode = str(conn.execute('PRAGMA journal_mode').fetchone()[0]).lower()
+                self.assertEqual(mode, 'wal')
+
+            store.set_meta(f'backfill_cursor:{PUUID_ME}', '{"nextBegIndex":20,"rankedScanned":10,"completed":false}')
+            cleared = store.clear_all(now_ms=1_700_000_500_000)
+            self.assertEqual(cleared, 1)
+            self.assertEqual(store.get_cleared_at_ms(), 1_700_000_500_000)
+            self.assertEqual(store.get_meta(f'backfill_cursor:{PUUID_ME}', ''), '')
+
+            # Concurrent/late upsert of an old game (<= cleared_at_ms) MUST be rejected!
+            self.assertEqual(store.upsert_records([rec_old]), 0)
+            self.assertEqual(store.total_games(), 0)
+
+            # Sync worker running 180s later must skip old games <= cleared_at_ms (zero resurrection!)
+            old_summary = {'gameId': 5001, 'queueId': 420, 'gameCreation': 1_700_000_000_000, 'gameDuration': 1800}
+            new_summary = {'gameId': 5002, 'queueId': 420, 'gameCreation': 1_700_001_000_000, 'gameDuration': 1800}
+            new_detail = {
+                'gameId': 5002, 'queueId': 420, 'gameCreation': 1_700_001_000_000, 'gameDuration': 1800,
+                'gameVersion': '16.24.1',
+                'participantIdentities': [
+                    {'participantId': 1, 'player': {'puuid': PUUID_ME}},
+                    {'participantId': 6, 'player': {'puuid': PUUID_EN}},
+                ],
+                'participants': [
+                    {'participantId': 1, 'teamId': 100, 'championId': 122,
+                     'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 380.0, '10-20': 420.0},
+                                  'creepsPerMinDeltas': {'0-10': 7.0, '10-20': 8.0},
+                                  'xpPerMinDeltas': {'0-10': 450.0, '10-20': 500.0}},
+                     'stats': {'win': True, 'goldEarned': 12000, 'totalMinionsKilled': 180, 'neutralMinionsKilled': 10,
+                               'champLevel': 15, 'kills': 5, 'deaths': 2, 'assists': 3}},
+                    {'participantId': 6, 'teamId': 200, 'championId': 114,
+                     'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 330.0, '10-20': 360.0},
+                                  'creepsPerMinDeltas': {'0-10': 6.0, '10-20': 6.5},
+                                  'xpPerMinDeltas': {'0-10': 400.0, '10-20': 440.0}},
+                     'stats': {'win': False, 'goldEarned': 9800, 'totalMinionsKilled': 150, 'neutralMinionsKilled': 5,
+                               'champLevel': 14, 'kills': 2, 'deaths': 5, 'assists': 1}},
+                ],
+            }
+
+            class _FakeClient:
+                def in_backoff(self): return False
+                def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+                def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                    return {'games': {'games': [new_summary, old_summary]}} if beg_index == 0 else {'games': {'games': []}}
+                def fetch_game_detail_with_status(self, gid):
+                    return (200, new_detail) if gid == 5002 else (404, None)
+                def fetch_game_timeline_with_status(self, gid):
+                    return (404, None)
+
+            svc = rl.RankedLedgerService(store=store, client=_FakeClient(), sleep_fn=lambda s: None)
+            svc._current_phase = 'Lobby'
+            svc._sync_worker(mode='backfill', max_games=10)
+            rows = store.recent_records(PUUID_ME)
+            self.assertEqual([r['game_id'] for r in rows], [5002])
+            svc.close()
+
+    def test_p16_429_and_transport_error_abort_without_downgrade_while_404_degrades(self):
+        detail = {
+            'gameId': 6101, 'queueId': 420, 'gameCreation': 1_750_000_000_000, 'gameDuration': 1800,
+            'gameVersion': '16.24.1',
+            'participantIdentities': [
+                {'participantId': 1, 'player': {'puuid': PUUID_ME}},
+                {'participantId': 6, 'player': {'puuid': PUUID_EN}},
+            ],
+            'participants': [
+                {'participantId': 1, 'teamId': 100, 'championId': 122,
+                 'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 380.0, '10-20': 420.0},
+                              'creepsPerMinDeltas': {'0-10': 7.0, '10-20': 8.0},
+                              'xpPerMinDeltas': {'0-10': 450.0, '10-20': 500.0}},
+                 'stats': {'win': True, 'goldEarned': 12000, 'totalMinionsKilled': 180, 'neutralMinionsKilled': 10,
+                           'champLevel': 15, 'kills': 5, 'deaths': 2, 'assists': 3}},
+                {'participantId': 6, 'teamId': 200, 'championId': 114,
+                 'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 330.0, '10-20': 360.0},
+                              'creepsPerMinDeltas': {'0-10': 6.0, '10-20': 6.5},
+                              'xpPerMinDeltas': {'0-10': 400.0, '10-20': 440.0}},
+                 'stats': {'win': False, 'goldEarned': 9800, 'totalMinionsKilled': 150, 'neutralMinionsKilled': 5,
+                           'champLevel': 14, 'kills': 2, 'deaths': 5, 'assists': 1}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) 429 on timeline -> abort round, 0 rows persisted (no permanent L2 downgrade!)
+            for fail_status in (429, 0):
+                db = Path(tmp) / f'fail_{fail_status}.db'
+                store = rl.RankedLedgerStore(db)
+                backoff_flag = [False]
+
+                class _RateLimitedClient:
+                    def in_backoff(self): return backoff_flag[0]
+                    def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+                    def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                        return {'games': {'games': [{'gameId': 6101, 'queueId': 420, 'gameCreation': 1_750_000_000_000, 'gameDuration': 1800}]}}
+                    def fetch_game_detail_with_status(self, gid):
+                        return (200, detail)
+                    def fetch_game_timeline_with_status(self, gid):
+                        if fail_status == 429:
+                            backoff_flag[0] = True
+                        return (fail_status, None)
+
+                svc = rl.RankedLedgerService(store=store, client=_RateLimitedClient(), sleep_fn=lambda s: None)
+                svc._current_phase = 'Lobby'
+                svc._sync_worker(mode='backfill', max_games=10)
+                self.assertEqual(store.total_games(), 0, msg=f'status={fail_status} must not permanently downgrade')
+                svc.close()
+
+            # 2) Explicit 404 on timeline -> degrades cleanly to L2 delta and persists!
+            db404 = Path(tmp) / 'ok_404.db'
+            store404 = rl.RankedLedgerStore(db404)
+
+            class _NotFoundTimelineClient:
+                def in_backoff(self): return False
+                def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+                def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                    return {'games': {'games': [{'gameId': 6101, 'queueId': 420, 'gameCreation': 1_750_000_000_000, 'gameDuration': 1800}]}} if beg_index == 0 else {'games': {'games': []}}
+                def fetch_game_detail_with_status(self, gid):
+                    return (200, detail)
+                def fetch_game_timeline_with_status(self, gid):
+                    return (404, None)
+
+            svc404 = rl.RankedLedgerService(store=store404, client=_NotFoundTimelineClient(), sleep_fn=lambda s: None)
+            svc404._current_phase = 'Lobby'
+            svc404._sync_worker(mode='backfill', max_games=10)
+            rows = store404.recent_records(PUUID_ME)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['metric_source'], rl.METRIC_TIMELINE_DELTAS_14)
+            svc404.close()
+
+    def test_opt2_progressive_80_game_backfill_tiered_timeline_and_shared_client(self):
+        # 45 ranked games: recent 30 fetch timeline (L1), games 31..45 skip timeline (L2 deltas)
+        all_games = [
+            {'gameId': 80000 + i, 'queueId': 420, 'gameCreation': 1_760_000_000_000 - i * 1000, 'gameDuration': 1800}
+            for i in range(45)
+        ]
+
+        def _mk_detail(gid):
+            return {
+                'gameId': gid, 'queueId': 420, 'gameCreation': 1_760_000_000_000 - (gid - 80000) * 1000,
+                'gameDuration': 1800, 'gameVersion': '16.24.1',
+                'participantIdentities': [
+                    {'participantId': 1, 'player': {'puuid': PUUID_ME}},
+                    {'participantId': 6, 'player': {'puuid': PUUID_EN}},
+                ],
+                'participants': [
+                    {'participantId': 1, 'teamId': 100, 'championId': 122,
+                     'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 380.0, '10-20': 420.0},
+                                  'creepsPerMinDeltas': {'0-10': 7.0, '10-20': 8.0},
+                                  'xpPerMinDeltas': {'0-10': 450.0, '10-20': 500.0}},
+                     'stats': {'win': True, 'goldEarned': 12000, 'totalMinionsKilled': 180, 'neutralMinionsKilled': 10,
+                               'champLevel': 15, 'kills': 5, 'deaths': 2, 'assists': 3}},
+                    {'participantId': 6, 'teamId': 200, 'championId': 114,
+                     'timeline': {'lane': 'TOP', 'role': 'SOLO', 'goldPerMinDeltas': {'0-10': 330.0, '10-20': 360.0},
+                                  'creepsPerMinDeltas': {'0-10': 6.0, '10-20': 6.5},
+                                  'xpPerMinDeltas': {'0-10': 400.0, '10-20': 440.0}},
+                     'stats': {'win': False, 'goldEarned': 9800, 'totalMinionsKilled': 150, 'neutralMinionsKilled': 5,
+                               'champLevel': 14, 'kills': 2, 'deaths': 5, 'assists': 1}},
+                ],
+            }
+
+        timeline_frames = {
+            'frames': [
+                {'timestamp': 0, 'participantFrames': {
+                    '1': {'totalGold': 500, 'minionsKilled': 0, 'jungleMinionsKilled': 0, 'xp': 0},
+                    '6': {'totalGold': 500, 'minionsKilled': 0, 'jungleMinionsKilled': 0, 'xp': 0},
+                }, 'events': []},
+                {'timestamp': 840_000, 'participantFrames': {
+                    '1': {'totalGold': 5200, 'minionsKilled': 110, 'jungleMinionsKilled': 0, 'xp': 6200},
+                    '6': {'totalGold': 4600, 'minionsKilled': 96, 'jungleMinionsKilled': 0, 'xp': 5700},
+                }, 'events': []},
+            ],
+        }
+        tl_calls = []
+        sleeps = []
+
+        class _PagedClient:
+            def in_backoff(self): return False
+            def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+            def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                return {'games': {'games': all_games[beg_index:end_index + 1]}}
+            def fetch_game_detail_with_status(self, gid):
+                return (200, _mk_detail(gid))
+            def fetch_game_timeline_with_status(self, gid):
+                tl_calls.append(gid)
+                return (200, timeline_frames)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rl.RankedLedgerStore(Path(tmp) / 'paged.db')
+            svc = rl.RankedLedgerService(
+                store=store,
+                client=_PagedClient(),
+                backfill_target_games=80,
+                backfill_batch_size=10,
+                timeline_recent_limit=30,
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+            svc._current_phase = 'Lobby'
+            # Round 1: processes 10 games (all L1 timeline)
+            svc._sync_worker(mode='backfill', max_games=80)
+            self.assertEqual(store.total_games(), 10)
+            self.assertEqual(len(tl_calls), 10)
+            self.assertGreater(len(sleeps), 0)
+            # Rounds 2..5 finish all 45 games; games 31..45 must NOT call timeline!
+            for _ in range(4):
+                svc._sync_worker(mode='backfill', max_games=80)
+            self.assertEqual(store.total_games(), 45)
+            self.assertEqual(len(tl_calls), 30)
+            rows = store.recent_records(PUUID_ME, window_games=100)
+            l1 = sum(1 for r in rows if r['metric_source'] == rl.METRIC_TIMELINE_FRAMES_14)
+            l2 = sum(1 for r in rows if r['metric_source'] == rl.METRIC_TIMELINE_DELTAS_14)
+            self.assertEqual((l1, l2), (30, 15))
+            # Cursor marked completed -> subsequent round does zero extra timeline/detail fetches
+            svc._sync_worker(mode='backfill', max_games=80)
+            self.assertEqual(len(tl_calls), 30)
+            svc.close()
+
+        # Verify overlay.Shower shares LocalRankedClient between RankedStatsService and RankedLedgerService
+        stubs = {}
+        for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
+            if mod not in sys.modules:
+                m = types.ModuleType(mod)
+                if mod == 'cv2':
+                    m.setNumThreads = lambda *a: None
+                    m.error = RuntimeError
+                elif mod == 'mss.exception':
+                    m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+                elif mod == 'match_headliner':
+                    m.label = lambda *a, **kw: None
+                stubs[mod] = m
+        with patch.dict(sys.modules, stubs):
+            import overlay
+            sh = object.__new__(overlay.Shower)
+            sh.ranked_stats = None
+            sh.ranked_ledger = None
+            st_svc = sh._ranked_stats_service()
+            lg_svc = sh._ranked_ledger_service()
+            self.assertIs(lg_svc._client, st_svc.client)
+            st_svc.close()
+            lg_svc.close()
+
 
 if __name__ == '__main__':
     unittest.main()
