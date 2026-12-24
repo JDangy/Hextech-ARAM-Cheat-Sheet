@@ -84,3 +84,58 @@ class DraftLogTest(unittest.TestCase):
         with patch.object(gs,'lcu_draft',return_value={'selfChampionId':11}):
             self.assertEqual(self.tracker.poll()['heroId'],11)
             self.assertEqual(self.tracker.source,'lcu-champ-select')
+
+    def test_ranked_draft_session_retained_and_lcu_timeout_fallback(self):
+        self.write('rcp-be-lol-gameflow| Session updated: {"gameData":{"queue":{"id":420,"type":"RANKED_SOLO_5x5"}}}')
+        ranked_session = {
+            'localPlayerCellId': 0,
+            'allowSubsetChampionPicks': False,
+            'benchEnabled': False,
+            'isSpectating': False,
+            'timer': {'phase': 'BAN_PICK'},
+            'bans': {'myTeamBans': [122], 'theirTeamBans': [25]},
+            'actions': [
+                [{'actorCellId': 0, 'type': 'pick', 'championId': 157, 'completed': True}],
+                [{'actorCellId': 5, 'type': 'pick', 'championId': 79, 'completed': True}],
+            ],
+            'myTeam': [
+                {'cellId': 0, 'championId': 157, 'assignedPosition': 'middle',
+                 'puuid': '11111111-1111-1111-1111-111111111111', 'nameVisibilityType': 'VISIBLE', 'gameName': 'secret_self'},
+                {'cellId': 1, 'championId': 64, 'assignedPosition': 'jungle',
+                 'puuid': '22222222-2222-2222-2222-222222222222', 'nameVisibilityType': 'VISIBLE', 'gameName': 'secret_ally'},
+            ],
+            'theirTeam': [
+                {'cellId': 5, 'championId': 79},
+            ],
+        }
+        self.write('rcp-be-lol-champ-select| /lol-champ-select/v1/session: ' + json.dumps(ranked_session))
+        item = self.tracker.poll()
+        self.assertIsNotNone(item)
+        self.assertEqual(item['heroId'], 157)
+        self.assertEqual(item['queueId'], 420)
+        self.assertEqual(item['source'], 'client-log-champ-select')
+        self.assertFalse(item['draftAnonymous'])
+        self.assertTrue(item['draft']['bp']['isRanked'])
+        self.assertFalse(item['draft']['bp']['anonymous'])
+        self.assertEqual(item['draft']['bp']['bans'], [25, 122])
+        self.assertNotIn('secret_self', str(item))
+        self.assertNotIn('secret_ally', str(item))
+        self.assertNotIn('11111111-1111-1111-1111-111111111111', str(item))
+
+        # Spectating sessions must still be rejected.
+        spectating = dict(ranked_session, isSpectating=True)
+        self.write('rcp-be-lol-champ-select| /lol-champ-select/v1/session: ' + json.dumps(spectating))
+        self.assertIsNone(self.tracker.poll())
+
+        # Transient LCU timeout while phase == ChampSelect falls back to log; when LCU recovers, LCU wins!
+        self.write('rcp-be-lol-champ-select| /lol-champ-select/v1/session: ' + json.dumps(ranked_session))
+        self.phase.return_value = 'ChampSelect'
+        with patch.object(gs, 'lcu_draft', return_value=None):
+            fallback_item = self.tracker.poll()
+            self.assertIsNotNone(fallback_item)
+            self.assertEqual(fallback_item['source'], 'client-log-champ-select')
+            self.assertEqual(fallback_item['heroId'], 157)
+        with patch.object(gs, 'lcu_draft', return_value={'selfChampionId': 238, 'queueId': 420}):
+            live_item = self.tracker.poll()
+            self.assertEqual(live_item['source'], 'lcu-champ-select')
+            self.assertEqual(live_item['heroId'], 238)

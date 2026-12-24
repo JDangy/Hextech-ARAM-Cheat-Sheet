@@ -55,6 +55,10 @@ def locate(pid, ux):
 
 
 _PHASE = re.compile(rb"rcp-be-lol-gameflow\| GameflowStateMachine LogStateEntry:\w+ 'Gameflow::([^']+)'")
+_GAMEFLOW_PREFIX = b'rcp-be-lol-gameflow|'
+_QUEUE_ID_RE = re.compile(rb'(?:"queue"\s*:\s*\{[^{}]{0,256}"id"\s*:\s*|queueId\s*[=:]\s*)(\d+)')
+_QUEUE_TYPE_RE = re.compile(rb'"type"\s*:\s*"(RANKED_SOLO_5x5|RANKED_FLEX_SR)"')
+_QUEUE_CLEAR_PHASES = frozenset(('None', 'TerminatedInError', 'EndOfGame', 'WaitingForStats'))
 _SESSION = b'rcp-be-lol-champ-select| /lol-champ-select/v1/session: '
 _DELETE = b'rcp-be-lol-champ-select| Deleting champ select session.'
 _TAIL = 512 * 1024
@@ -69,6 +73,7 @@ class DraftLog:
         self.path = self.owner = None
         self.offset = self.next_search = 0
         self.phase = self.draft = None
+        self.queue_id = None
 
     def _consume(self, line):
         # Only accept the native module/severity prefix, never quoted text
@@ -81,6 +86,21 @@ class DraftLog:
         if match:
             self.phase = match[1].split(b'::')[-1].decode('ascii', 'ignore')
             self.draft = None
+            if self.phase in _QUEUE_CLEAR_PHASES:
+                self.queue_id = None
+        elif body.startswith(_GAMEFLOW_PREFIX):
+            qm = _QUEUE_ID_RE.search(body)
+            if qm:
+                try:
+                    qid = int(qm.group(1))
+                    if qid > 0:
+                        self.queue_id = qid
+                except ValueError:
+                    pass
+            else:
+                tm = _QUEUE_TYPE_RE.search(body)
+                if tm:
+                    self.queue_id = 420 if tm.group(1) == b'RANKED_SOLO_5x5' else 440
         elif body.startswith(_DELETE):
             if self.phase == 'ChampSelect':
                 self.phase = None
@@ -89,16 +109,27 @@ class DraftLog:
             self.draft = None
             try:
                 session = json.loads(body[len(_SESSION):])
-                if (session.get('isSpectating') or not session.get('allowSubsetChampionPicks')
-                        or not session.get('benchEnabled') or not 1 <= len(session['myTeam']) <= 5):
+                my_team = session.get('myTeam')
+                if (session.get('isSpectating') or not isinstance(my_team, list)
+                        or not 1 <= len(my_team) <= 5):
                     return
+                is_aram = bool(session.get('allowSubsetChampionPicks') and session.get('benchEnabled'))
                 data = self.parse(session)
                 cells = [m['cellId'] for m in data['team']]
                 if (not all(type(v) is int and v >= 0 for v in cells) or len(set(cells)) != len(cells)
                         or sum(m['isSelf'] for m in data['team']) != 1):
                     return
-                if data.get('initialSelectionPending'):
-                    data['readInitialTitles'] = True
+                if is_aram:
+                    if data.get('initialSelectionPending'):
+                        data['readInitialTitles'] = True
+                else:
+                    if self.queue_id:
+                        data['queueId'] = self.queue_id
+                    if self.queue_id in (420, 440):
+                        from ranked_counter import parse_bp_session
+                        bp = parse_bp_session(session, queue_id=self.queue_id)
+                        if bp is not None:
+                            data['bp'] = bp
                 self.draft = data
             except (ValueError, AttributeError, TypeError, KeyError, RecursionError, OverflowError):
                 pass

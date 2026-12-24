@@ -1415,9 +1415,17 @@ class Shower:
         manual_lanes = prune_manual_lanes(raw_manual, bp) if isinstance(raw_manual, dict) else {}
         self.ranked_bp_manual_lanes = manual_lanes
 
-        if not focused or not target or target[2] != 'client':
+        if not target or target[2] != 'client':
             self.hide_ranked_bp(clear_manual=False)
             return
+
+        if not focused:
+            # Keep the 4-side Ranked BP strips/runes/top-edge attached in background when
+            # LeagueClientUx is still visible; only collapse transient popups & hover states.
+            self.close_ranked_bp_dropdown()
+            self.ranked_bp_hover_btn = None
+            self.ranked_bp_rune_hover = None
+            self.hide_ranked_bp_rune_tip()
 
         bp_enabled = getattr(self.settings, 'ranked_bp_counter_enabled', True)
         runes_enabled = getattr(self.settings, 'ranked_bp_runes_enabled', True)
@@ -1477,7 +1485,9 @@ class Shower:
         allies_stats = None
         if stats_enabled:
             sig = (bp.get('queueId'), tuple((s.get('cellId'), s.get('championId')) for s in bp.get('myTeam') or ()))
-            snapshot = self._ranked_stats_service().request_champ_select(bp.get('queueId'), sig)
+            snapshot = self._ranked_stats_service().request_champ_select(
+                bp.get('queueId'), sig, anonymous=bool(bp.get('anonymous'))
+            )
             if snapshot and snapshot.get('phase') == 'champ_select' and not snapshot.get('anonymous'):
                 allies_stats = snapshot.get('allies')
 
@@ -1512,7 +1522,11 @@ class Shower:
                   for s in bp.get('theirTeam') or ()),
             stats_sig, manual_sig, open_sig, hover_btn, personal_matchup_sig,
         )
-        if not force and key == getattr(self, 'ranked_bp_key', None):
+        panels_need_restore = any(
+            getattr(getattr(self, a, None), 'desired', False) and not getattr(getattr(self, a, None), 'visible', False)
+            for a in ('ranked_bp_left', 'ranked_bp_right')
+        )
+        if not force and not panels_need_restore and key == getattr(self, 'ranked_bp_key', None):
             self._refresh_ranked_bp_dropdown(target, mon, force=False)
             self._refresh_ranked_bp_runes(target, mon, counters.get('myTeam') or [], force=False)
             self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [], counters.get('theirTeam') or [], force=False)
@@ -1975,7 +1989,14 @@ class Shower:
                 return False
             right=getattr(self,'draft_right',None)
             if right and right.visible:self.consume_actions(right)
-            panels = (self.panel, self.draft_panel, right)
+            panels = (
+                self.panel, self.draft_panel, right,
+                getattr(self, 'ranked_bp_left', None),
+                getattr(self, 'ranked_bp_right', None),
+                getattr(self, 'ranked_bp_runes', None),
+                getattr(self, 'ranked_bp_comp', None),
+                getattr(self, 'ranked_bp_bans', None),
+            )
         elif (self.mode == 'loading' and fresh and stage in ('loading', 'waiting')
               and self.panel.target_kind == 'game' and self.loading_event
               and self.loading_event.get('loadingRoster') == policy.state.get('loadingRoster')
@@ -2182,9 +2203,13 @@ class Shower:
                     right.tick(allow_background=not focused)
                     self.consume_actions(right)
                 for attr in (
-                    'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown',
-                    'ranked_bp_runes', 'ranked_bp_rune_tip', 'ranked_bp_comp', 'ranked_bp_bans',
+                    'ranked_bp_left', 'ranked_bp_right',
+                    'ranked_bp_runes', 'ranked_bp_comp', 'ranked_bp_bans',
                 ):
+                    bp_win = getattr(self, attr, None)
+                    if bp_win and bp_win.desired:
+                        bp_win.tick(allow_background=not focused)
+                for attr in ('ranked_bp_dropdown', 'ranked_bp_rune_tip'):
                     bp_win = getattr(self, attr, None)
                     if bp_win and bp_win.desired:
                         bp_win.tick(allow_background=False)

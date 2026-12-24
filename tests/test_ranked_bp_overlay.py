@@ -705,12 +705,19 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
                 self.assertIsNone(sh.ranked_bp_open_menu)
                 self.assertFalse(sh.ranked_bp_dropdown.visible)
 
-                # Focus loss closes open dropdown & hides strips, while preserving manual overrides for same session!
+                # Focus loss with visible client collapses dropdown while keeping strips attached in background
+                # and preserving manual overrides for the same session!
                 sh.ranked_bp_right.actions.append('lane-btn:theirTeam:0')
                 sh.consume_ranked_bp_actions()
                 sh.refresh_ranked_bp(target, bp_ev, True, force=True)
                 sh.refresh_ranked_bp(target, bp_ev, False)
                 self.assertIsNone(sh.ranked_bp_open_menu)
+                self.assertFalse(sh.ranked_bp_dropdown.visible)
+                self.assertTrue(sh.ranked_bp_right.visible)
+                self.assertIn(('theirTeam', 0), sh.ranked_bp_manual_lanes)
+
+                # Losing client visibility (minimized/closed) hides strips while keeping manual overrides!
+                sh.refresh_ranked_bp(None, bp_ev, False)
                 self.assertFalse(sh.ranked_bp_right.visible)
                 self.assertIn(('theirTeam', 0), sh.ranked_bp_manual_lanes)
 
@@ -817,6 +824,151 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
         self.assertLess(int(alpha[tab_img.height // 2, 0]), 20)
         self.assertLess(int(alpha[tab_img.height // 2, tab_img.width - 1]), 20)
         self.assertGreater(int(alpha[tab_img.height // 2, tab_img.width // 2]), 200)
+
+    def test_ranked_bp_background_attachment_collapses_popups_and_preserves_ingame_i1(self):
+        import types
+        from unittest.mock import Mock
+        import game_states as gs
+        import win_overlay as wo
+
+        # 1. win_overlay accepts persistent 4-side BP views in passive visibility & background controls,
+        #    while keeping dropdown and rune-tip strictly non-persistent.
+        for view in ('ranked-bp-left', 'ranked-bp-right', 'ranked-bp-runes', 'ranked-bp-comp', 'ranked-bp-bans'):
+            self.assertIn(view, wo.RANKED_BP_PERSISTENT_VIEWS)
+        self.assertNotIn('ranked-bp-dropdown', wo.RANKED_BP_PERSISTENT_VIEWS)
+        self.assertNotIn('ranked-bp-rune-tip', wo.RANKED_BP_PERSISTENT_VIEWS)
+
+        p_left = object.__new__(wo.Panel)
+        p_left.target_kind = 'client'
+        p_left.view_kind = 'ranked-bp-left'
+        p_left.game = 1001
+        p_left._painted_owner = (1001, 42)
+        p_left._painted_bounds = (100, 100, 1380, 820)
+        self.assertTrue(p_left._background_draft_controls())
+        with (patch.object(wo, 'passive_draft_target', return_value=(1001, (100, 100, 1380, 820), 'client')),
+              patch.object(wo, '_client_fully_covered', return_value=False)):
+            self.assertTrue(p_left._passive_game_visible())
+        with (patch.object(wo, 'passive_draft_target', return_value=(1001, (100, 100, 1380, 820), 'client')),
+              patch.object(wo, '_client_fully_covered', return_value=True)):
+            self.assertFalse(p_left._passive_game_visible())
+
+        p_dd = object.__new__(wo.Panel)
+        p_dd.target_kind = 'client'
+        p_dd.view_kind = 'ranked-bp-dropdown'
+        p_dd.game = 1001
+        p_dd._painted_owner = (1001, 42)
+        p_dd._painted_bounds = (100, 100, 1380, 820)
+        self.assertFalse(p_dd._background_draft_controls())
+        self.assertFalse(p_dd._passive_game_visible())
+
+        # 2. Shower.refresh_ranked_bp & Shower.tick preserve 4-side BP panels when unfocused,
+        #    collapse dropdown & rune-tip, and keep in-game Tab/~ strictly foreground-only (I1).
+        stubs = {}
+        for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
+            if mod not in sys.modules:
+                m = types.ModuleType(mod)
+                if mod == 'cv2':
+                    m.setNumThreads = lambda *a: None
+                    m.error = RuntimeError
+                elif mod == 'mss.exception':
+                    m.ScreenShotError = type('ScreenShotError', (Exception,), {})
+                elif mod == 'match_headliner':
+                    m.label = lambda *a, **kw: None
+                stubs[mod] = m
+        with patch.dict(sys.modules, stubs):
+            import overlay
+
+            sh = object.__new__(overlay.Shower)
+            sh.settings = overlay.GamePreferences(
+                ranked_bp_counter_enabled=True,
+                ranked_bp_runes_enabled=True,
+                ranked_bp_comp_enabled=True,
+                ranked_ledger_enabled=False,
+                ranked_stats_enabled=False,
+            )
+            mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+            sh.mons = [mon]
+            sh.last_idx = 0
+            sh.panel = Mock(desired=False, mon=mon, target_hwnd=9, target_kind='client', take_actions=Mock(return_value=[]))
+            sh.draft_right = sh.draft_panel = None
+            sh.comparison_panel = None
+            sh.mode = 'draft'
+            sh.choice_probe = None
+            sh.loading_event = None
+            sh.ranked_bp_left = Mock(desired=True, visible=True, hwnd=101, take_actions=Mock(return_value=[]))
+            sh.ranked_bp_right = Mock(desired=True, visible=True, hwnd=102, take_actions=Mock(return_value=[]))
+            sh.ranked_bp_dropdown = Mock(desired=True, visible=True, hwnd=103, take_actions=Mock(return_value=[]))
+            sh.ranked_bp_runes = Mock(desired=True, visible=True, hwnd=104, take_actions=Mock(return_value=[]))
+            sh.ranked_bp_rune_tip = Mock(desired=True, visible=True, hwnd=105, take_actions=Mock(return_value=[]))
+            sh.ranked_bp_comp = Mock(desired=True, visible=True, hwnd=106)
+            sh.ranked_bp_bans = Mock(desired=True, visible=True, hwnd=107)
+            sh.ranked_tab_panel = Mock(desired=True, visible=True)
+            sh.ranked_matchup_panel = Mock(desired=True, visible=True)
+            sh.ranked_bp_open_menu = {'side': 'theirTeam', 'slot': 0, 'championId': 79}
+            sh.ranked_bp_hover_btn = ('theirTeam', 0)
+            sh.ranked_bp_rune_hover = 0
+            sh.ranked_bp_key = None
+
+            bp_ev = {'draft': {'bp': {
+                'queueId': 420, 'isRanked': True, 'anonymous': False, 'bans': [],
+                'myTeam': [{'slot': 0, 'championId': 157, 'locked': True, 'assignedPosition': 'middle', 'isSelf': True}],
+                'theirTeam': [{'slot': 0, 'championId': 79, 'locked': True, 'assignedPosition': None}],
+            }}}
+            target = (9, (320, 180, 1600, 900), 'client')
+            sh.draft_event = bp_ev
+            sh.frame_target = target
+
+            with patch('ranked_counter.compute_bp_counters', return_value={
+                'active': True,
+                'myTeam': [{'slot': 0, 'locked': True, 'isSelf': True, 'lane': 'middle', 'championId': 157,
+                            'counters': [{'championId': 84, 'delta': 0.04, 'consensus': True}]}],
+                'theirTeam': [{'slot': 0, 'locked': True, 'isSelf': False, 'lane': 'top', 'championId': 79,
+                               'counters': [{'championId': 122, 'delta': 0.05, 'consensus': True}]}],
+            }):
+                # Unfocused with visible client: strips stay shown, dropdown & rune-tip collapse!
+                sh.refresh_ranked_bp(target, bp_ev, focused=False)
+                self.assertIsNone(sh.ranked_bp_open_menu)
+                self.assertIsNone(sh.ranked_bp_hover_btn)
+                self.assertIsNone(sh.ranked_bp_rune_hover)
+                sh.ranked_bp_dropdown.hide.assert_called()
+                sh.ranked_bp_rune_tip.hide.assert_called()
+                sh.ranked_bp_left.show_image.assert_called()
+                sh.ranked_bp_right.show_image.assert_called()
+
+            # tick(focused=False): persistent 4-side BP panels get allow_background=True,
+            # while popups & in-game Tab/~ strictly get allow_background=False!
+            sh.ranked_bp_left.desired = sh.ranked_bp_right.desired = True
+            sh.ranked_bp_runes.desired = sh.ranked_bp_comp.desired = sh.ranked_bp_bans.desired = True
+            sh.ranked_bp_dropdown.desired = sh.ranked_bp_rune_tip.desired = True
+            with patch.object(sh, 'refresh_draft'), patch.object(sh, 'poll_ranked_bp_dropdown', return_value=False):
+                sh.tick(focused=False)
+            for attr in ('ranked_bp_left', 'ranked_bp_right', 'ranked_bp_runes', 'ranked_bp_comp', 'ranked_bp_bans'):
+                getattr(sh, attr).tick.assert_called_with(allow_background=True)
+            for attr in ('ranked_bp_dropdown', 'ranked_bp_rune_tip', 'ranked_tab_panel', 'ranked_matchup_panel'):
+                getattr(sh, attr).tick.assert_called_with(allow_background=False)
+
+            # Client minimized/closed (target=None) -> hides all ranked BP panels!
+            sh.ranked_bp_left.hide.reset_mock()
+            sh.ranked_bp_right.hide.reset_mock()
+            sh.refresh_ranked_bp(None, bp_ev, focused=False)
+            sh.ranked_bp_left.hide.assert_called()
+            sh.ranked_bp_right.hide.assert_called()
+
+        # 3. game_states.champ_select_payload forwards draftAnonymous dynamically.
+        with (patch.object(gs, 'lcu_phase', return_value='ChampSelect'),
+              patch.object(gs, 'lcu_draft', return_value={
+                  'selfChampionId': 157, 'queueId': 420,
+                  'bp': {'queueId': 420, 'isRanked': True, 'anonymous': False},
+              })):
+            payload_pub = gs.champ_select_payload(now=100.0)
+            self.assertFalse(payload_pub['draftAnonymous'])
+        with (patch.object(gs, 'lcu_phase', return_value='ChampSelect'),
+              patch.object(gs, 'lcu_draft', return_value={
+                  'selfChampionId': 157, 'queueId': 420,
+                  'bp': {'queueId': 420, 'isRanked': True, 'anonymous': True},
+              })):
+            payload_anon = gs.champ_select_payload(now=101.0)
+            self.assertTrue(payload_anon['draftAnonymous'])
 
 
 if __name__ == '__main__':

@@ -28,7 +28,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
-from ranked_counter import RANKED_FLEX_QUEUE, RANKED_QUEUES, RANKED_SOLO_QUEUE, queue_metadata
+from ranked_counter import (
+    RANKED_FLEX_QUEUE,
+    RANKED_QUEUES,
+    RANKED_SOLO_QUEUE,
+    is_champ_select_anonymous,
+    queue_metadata,
+)
 from ranked_counter_data import normalize_lane
 
 LIVE_PLAYERLIST_URL = 'https://127.0.0.1:2999/liveclientdata/playerlist'
@@ -391,9 +397,12 @@ def extract_champ_select_teammates(
 ) -> dict[str, Any]:
     """Extract public non-anonymous teammate identifiers from `/lol-champ-select/v1/session`.
 
-    Strictly returns `anonymous=True, players=[]` for Ranked Solo/Duo (queue 420).
+    Dynamically respects ChampSelect anonymity based solely on read-only LCU fields:
+    when all non-self teammates are `HIDDEN` or lack valid `puuid` and `summonerId`,
+    returns `anonymous=True, players=[]` (zero lookups). For partially hidden lobbies,
+    hidden non-self slots have their identifiers cleared so they trigger zero lookups.
     """
-    if queue_id == RANKED_SOLO_QUEUE:
+    if is_champ_select_anonymous(session, queue_id=queue_id):
         return {'anonymous': True, 'queueId': queue_id, 'players': []}
     if not isinstance(session, dict):
         return {'anonymous': False, 'queueId': queue_id, 'players': []}
@@ -403,12 +412,14 @@ def extract_champ_select_teammates(
     for idx, member in enumerate((session.get('myTeam') or ())[:5]):
         if not isinstance(member, dict):
             continue
-        puuid = member.get('puuid') if is_valid_puuid(member.get('puuid')) else None
+        cell_id = member.get('cellId') if type(member.get('cellId')) is int else None
+        is_self = type(local_cell) is int and cell_id == local_cell
+        is_hidden = not is_self and str(member.get('nameVisibilityType') or '').upper() == 'HIDDEN'
+        puuid = None if is_hidden else (member.get('puuid') if is_valid_puuid(member.get('puuid')) else None)
         sid = member.get('summonerId')
-        summoner_id = sid if type(sid) is int and sid > 0 else None
+        summoner_id = None if is_hidden else (sid if type(sid) is int and sid > 0 else None)
         cid = member.get('championId')
         champ_id = cid if type(cid) is int and cid > 0 else None
-        cell_id = member.get('cellId') if type(member.get('cellId')) is int else None
         players.append({
             'slot': idx,
             'side': 'allies',
@@ -416,7 +427,7 @@ def extract_champ_select_teammates(
             'puuid': puuid,
             'summonerId': summoner_id,
             'championId': champ_id,
-            'isSelf': type(local_cell) is int and cell_id == local_cell,
+            'isSelf': is_self,
         })
     return {'anonymous': False, 'queueId': queue_id, 'players': players}
 
@@ -888,9 +899,7 @@ class LocalRankedClient:
         session: dict[str, Any] | None = None,
         queue_id: int | None = None,
     ) -> dict[str, Any]:
-        """Query teammates during non-anonymous ChampSelect; strictly skip Solo/Duo (420)."""
-        if queue_id == RANKED_SOLO_QUEUE:
-            return {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}
+        """Query teammates during ChampSelect only when LCU exposes non-anonymous teammate fields."""
         raw = session if session is not None else self.fetch_champ_select_session()
         extracted = extract_champ_select_teammates(raw, queue_id=queue_id)
         if extracted['anonymous']:
@@ -1014,8 +1023,15 @@ class RankedStatsService:
         with self._lock:
             return self._snapshot
 
-    def request_champ_select(self, queue_id: int | None, signature: Any, *, min_interval: float = 2.5) -> dict[str, Any] | None:
-        if queue_id == RANKED_SOLO_QUEUE:
+    def request_champ_select(
+        self,
+        queue_id: int | None,
+        signature: Any,
+        *,
+        anonymous: bool | None = None,
+        min_interval: float = 2.5,
+    ) -> dict[str, Any] | None:
+        if anonymous is True:
             with self._lock:
                 self._active_key = ('champ_select', queue_id, signature)
                 self._snapshot = {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}

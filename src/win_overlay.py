@@ -167,6 +167,13 @@ ULW_ALPHA, AC_SRC_ALPHA, AC_SRC_OVER = 0x02, 0x01, 0x00
 KEEP_TOP_S, GUARD_S = 0.5, 2.0
 MAX_SHOW_S = 0.0          # 0 = 不自动收起; 只有 close/game_end (选完了) 才消失
 BG = (9, 20, 27)
+RANKED_BP_PERSISTENT_VIEWS = (
+    'ranked-bp-left',
+    'ranked-bp-right',
+    'ranked-bp-runes',
+    'ranked-bp-comp',
+    'ranked-bp-bans',
+)
 RANKED_BP_VIEWS = (
     'ranked-bp-left',
     'ranked-bp-right',
@@ -241,6 +248,36 @@ def _is_league_client_pid(pid):
                     and os.path.basename(name.value).lower() in ('leagueclientux.exe', 'leagueclientuxrender.exe'))
     finally:
         _k32.CloseHandle(handle)
+
+
+def _client_fully_covered(hwnd, bounds):
+    """True if an opaque, visible normal window above `hwnd` completely covers `bounds`."""
+    if not hwnd or not bounds:
+        return False
+    bl, bt, br, bb = bounds
+    if br <= bl or bb <= bt:
+        return False
+    own_hwnds = {p.hwnd for p in _panels if p.hwnd}
+    for p in _panels:
+        own_hwnds.update(p._controls)
+    seen = {hwnd}
+    cur = u32.GetWindow(hwnd, GW_HWNDPREV)
+    steps = 0
+    while cur and cur not in seen and steps < 256:
+        seen.add(cur)
+        steps += 1
+        if cur not in own_hwnds and u32.IsWindowVisible(cur) and not u32.IsIconic(cur):
+            ex = u32.GetWindowLongW(cur, GWL_EXSTYLE)
+            if not (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED)):
+                if _is_cloaked(cur) is False:
+                    cls = ctypes.create_unicode_buffer(80)
+                    u32.GetClassNameW(cur, cls, len(cls))
+                    if cls.value not in ('Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'):
+                        rect = _visible_bounds(cur)
+                        if rect and rect[0] <= bl and rect[1] <= bt and rect[2] >= br and rect[3] >= bb:
+                            return True
+        cur = u32.GetWindow(cur, GW_HWNDPREV)
+    return False
 
 
 def passive_draft_target(target, pid):
@@ -598,7 +635,9 @@ class Panel:
         return not self.over_game or (self.game and self._focus_matches_game(foreground()))
 
     def _background_draft_controls(self):
-        return getattr(self,'target_kind',None) == 'client' and getattr(self,'view_kind',None) in ('draft', 'draft-right', 'strategy')
+        return getattr(self,'target_kind',None) == 'client' and getattr(self,'view_kind',None) in (
+            'draft', 'draft-right', 'strategy', 'ranked-bp-left', 'ranked-bp-right', 'ranked-bp-runes'
+        )
 
     def _cancel_press(self):
         pressed, self._pressed = self._pressed, None
@@ -918,10 +957,15 @@ class Panel:
         return True
 
     def _passive_game_visible(self):
+        view_kind = getattr(self, 'view_kind', None)
         if (getattr(self,'target_kind',None) == 'client' and
-                getattr(self,'view_kind',None) in ('draft','draft-bench','draft-right','strategy') and self._painted_owner):
+                view_kind in ('draft','draft-bench','draft-right','strategy', *RANKED_BP_PERSISTENT_VIEWS) and self._painted_owner):
             target = (self.game, self._painted_bounds, 'client')
-            return passive_draft_target(target, self._painted_owner[1]) == target
+            if passive_draft_target(target, self._painted_owner[1]) != target:
+                return False
+            if view_kind in RANKED_BP_PERSISTENT_VIEWS and _client_fully_covered(self.game, self._painted_bounds):
+                return False
+            return True
         if getattr(self, 'target_kind', None) != 'game' or not self._painted_owner:
             return False
         return bool(passive_choice_target((self.game, self._painted_bounds, 'game'), self._painted_owner[1]))
@@ -991,6 +1035,10 @@ class Panel:
             self.hide()
             return False
         if _is_cloaked(game) is not False:
+            return False
+        if (getattr(self, 'target_kind', None) == 'client'
+                and getattr(self, 'view_kind', None) in RANKED_BP_PERSISTENT_VIEWS
+                and _client_fully_covered(game, self._painted_bounds)):
             return False
         owner_on_top = _topmost(game)
         if owner_on_top and getattr(self,'target_kind',None) != 'client':

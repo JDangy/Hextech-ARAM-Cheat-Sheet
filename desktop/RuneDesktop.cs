@@ -14,6 +14,7 @@ using System.Xml;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class Program {
     internal static readonly string Root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
@@ -22,6 +23,9 @@ internal static class Program {
     internal static readonly string Output = Path.Combine(Profile, "out");
     internal static string Python { get { return Path.Combine(Bundle, @"runtime\python\pythonw.exe"); } }
     internal static EventWaitHandle ShowRequest;
+    internal static EventWaitHandle UpgradeExitRequest;
+    const string UpgradeExitEvent = @"Local\LOLHextechAssistant.UpgradeExit.v1";
+    const string InstanceRegistryKey = @"Software\LOLHextechAssistant";
     static string ChooseProfile() {
         string requested = Environment.GetEnvironmentVariable("LOL_PROBE");
         string[] candidates = new string[] { requested,
@@ -71,17 +75,36 @@ internal static class Program {
             }
             if (!first) {
                 if (automatic) return 0;
-                try { LeagueAutoStart.SyncLink(null,LeagueAutoStart.ClientImage()); }
-                catch (Exception ex) { Log("league link update: "+ex.Message); }
-                try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
-                catch (WaitHandleCannotBeOpenedException) { }
-                return 0;
+                string currentVer = CurrentAppVersion();
+                string runningVer = DetectRunningDesktopVersion();
+                if (IsNewerVersion(currentVer, runningVer)) {
+                    if (TryTakeOverOlderInstance(mutex, runningVer, currentVer)) {
+                        first = true;
+                    } else {
+                        string oldLabel = String.IsNullOrWhiteSpace(runningVer) ? "旧版" : ("v" + runningVer);
+                        string newLabel = String.IsNullOrWhiteSpace(currentVer) ? "新版" : ("v" + currentVer);
+                        MessageBox.Show(
+                            "检测到旧版海斗小抄（" + oldLabel + "）仍在后台托盘运行。\r\n\r\n" +
+                            "请先右键右下角托盘图标选择「退出」，再重新打开新版（" + newLabel + "）。",
+                            "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return 0;
+                    }
+                }
+                if (!first) {
+                    try { LeagueAutoStart.SyncLink(null,LeagueAutoStart.ClientImage()); }
+                    catch (Exception ex) { Log("league link update: "+ex.Message); }
+                    try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
+                    catch (WaitHandleCannotBeOpenedException) { }
+                    return 0;
+                }
             }
             // Expose ownership before extracting the runtime. A second launch
             // during first-run extraction must be able to wait for this one.
             using (var managed = automatic ? new Mutex(false, LeagueAutoStart.ManagedInstanceMutex) : null)
             using (ShowRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\LOLHextechAssistant.Show.v1"))
+            using (UpgradeExitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, UpgradeExitEvent))
                 {
+                    RecordRunningInstance();
                     try {
                         Bundle = StandaloneBundle.Ensure();
                         if (automatic && client.WaitOne(0)) return 0;
@@ -102,10 +125,103 @@ internal static class Program {
                         if (!automatic)
                             MessageBox.Show(error.Message + details, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return 2;
+                    } finally {
+                        ClearRunningInstance();
+                        try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
                     }
                 }
         }
         return 0;
+    }
+    internal static Version ParseAppVersion(string raw) {
+        if (String.IsNullOrWhiteSpace(raw)) return null;
+        string cleaned = raw.Trim();
+        if (cleaned.StartsWith("v", StringComparison.OrdinalIgnoreCase)) cleaned = cleaned.Substring(1);
+        int cut = cleaned.IndexOfAny(new char[] { '-', '+', ' ' });
+        if (cut > 0) cleaned = cleaned.Substring(0, cut);
+        Version parsed;
+        return Version.TryParse(cleaned, out parsed) ? parsed : null;
+    }
+    internal static bool IsNewerVersion(string candidate, string running) {
+        Version c = ParseAppVersion(candidate), r = ParseAppVersion(running);
+        return c != null && r != null && c > r;
+    }
+    internal static string CurrentAppVersion() {
+        var attr = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+            Assembly.GetExecutingAssembly(), typeof(AssemblyInformationalVersionAttribute));
+        if (attr != null && !String.IsNullOrWhiteSpace(attr.InformationalVersion))
+            return attr.InformationalVersion.Trim();
+        try { return FileVersionInfo.GetVersionInfo(Assembly.GetExecutingAssembly().Location).ProductVersion; }
+        catch (Exception) { return null; }
+    }
+    static void RecordRunningInstance() {
+        try {
+            string ver = CurrentAppVersion();
+            int pid = Process.GetCurrentProcess().Id;
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(InstanceRegistryKey)) {
+                if (!String.IsNullOrWhiteSpace(ver)) key.SetValue("RunningVersion", ver, RegistryValueKind.String);
+                key.SetValue("RunningPid", pid, RegistryValueKind.DWord);
+            }
+        } catch (Exception) { }
+    }
+    static void ClearRunningInstance() {
+        try {
+            int pid = Process.GetCurrentProcess().Id;
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstanceRegistryKey, true)) {
+                if (key == null) return;
+                object stored = key.GetValue("RunningPid");
+                if (stored is int && (int)stored == pid) {
+                    key.DeleteValue("RunningPid", false);
+                    key.DeleteValue("RunningVersion", false);
+                }
+            }
+        } catch (Exception) { }
+    }
+    static string DetectRunningDesktopVersion() {
+        int currentPid = Process.GetCurrentProcess().Id;
+        int currentSession = Process.GetCurrentProcess().SessionId;
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstanceRegistryKey)) {
+                if (key != null) {
+                    object pidObj = key.GetValue("RunningPid");
+                    string ver = key.GetValue("RunningVersion") as string;
+                    if (pidObj is int && (int)pidObj != currentPid && Alive((int)pidObj) && !String.IsNullOrWhiteSpace(ver))
+                        return ver;
+                }
+            }
+        } catch (Exception) { }
+        try {
+            foreach (Process proc in Process.GetProcesses()) {
+                using (proc) {
+                    try {
+                        if (proc.Id == currentPid || proc.SessionId != currentSession) continue;
+                        string file = proc.MainModule != null ? proc.MainModule.FileName : null;
+                        if (String.IsNullOrEmpty(file)) continue;
+                        string name = Path.GetFileName(file);
+                        bool matchName = String.Equals(name, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
+                            || name.StartsWith("HextechAssistant", StringComparison.OrdinalIgnoreCase);
+                        var info = FileVersionInfo.GetVersionInfo(file);
+                        if (!matchName && !String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal))
+                            continue;
+                        if (!String.IsNullOrWhiteSpace(info.ProductVersion)) return info.ProductVersion;
+                    } catch (Exception) { }
+                }
+            }
+        } catch (Exception) { }
+        return null;
+    }
+    static bool TryTakeOverOlderInstance(Mutex mutex, string runningVer, string currentVer) {
+        Log("desktop upgrade takeover: current=" + currentVer + " replacing running=" + runningVer);
+        try {
+            using (var exitEvent = EventWaitHandle.OpenExisting(UpgradeExitEvent)) exitEvent.Set();
+        } catch (WaitHandleCannotBeOpenedException) {
+            return false;
+        } catch (Exception ex) {
+            Log("desktop upgrade signal failed: " + ex.Message);
+            return false;
+        }
+        try { return mutex.WaitOne(8000); }
+        catch (AbandonedMutexException) { return true; }
     }
     internal static void ConfigureDpi() {
         // .NET Framework otherwise keeps legacy system-DPI behavior for
@@ -166,6 +282,7 @@ internal static class Program {
     [DataMember] public int? queueId;
     [DataMember] public string gameMode;
     [DataMember] public string lcuPhase;
+    [DataMember] public bool? draftAnonymous;
 }
 [DataContract] internal sealed class DataUpdateStatus {
     [DataMember] public string state;
@@ -433,6 +550,12 @@ internal sealed class AssistantWindow : Form {
         tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
         pulse = new System.Windows.Forms.Timer { Interval = 600 };
         pulse.Tick += delegate {
+            if (!closing && Program.UpgradeExitRequest != null && Program.UpgradeExitRequest.WaitOne(0)) {
+                Program.Log("desktop exit: newer version requested takeover");
+                exitRequested = true;
+                Close();
+                return;
+            }
             if (!closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
             if (Program.ShowRequest != null && Program.ShowRequest.WaitOne(0)) RestoreWindow();
             if (!closing && Visible && WindowState == FormWindowState.Normal && DateTime.UtcNow >= nextFrameCheck) RefreshFrame();
@@ -963,6 +1086,9 @@ internal sealed class AssistantWindow : Form {
         }
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase) {
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, false);
+    }
+    internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous) {
         string ranked = RankedQueuePrefix(queueId);
         if (ranked != null && (fresh || game)) {
             if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
@@ -972,7 +1098,7 @@ internal sealed class AssistantWindow : Form {
             if (game || (fresh && (state == "loading" || state == "waiting")))
                 return ranked + " · 加载中（正在读取 10 人战绩）";
             if (fresh && state == "champ_select")
-                return queueId == 420 ? ranked + " · 选人阶段（匿名保护）" : ranked + " · 选人阶段";
+                return draftAnonymous ? ranked + " · 选人阶段（匿名保护）" : ranked + " · 选人阶段";
             if (client && (lcuPhase == "Matchmaking" || lcuPhase == "ReadyCheck"))
                 return ranked + " · 匹配队列中";
             if (client && lcuPhase == "Lobby")
@@ -1066,7 +1192,8 @@ internal sealed class AssistantWindow : Form {
         string effState = matchConfirmed ? "in_game" : raw;
         bool effFresh = fresh || matchConfirmed;
         bool effGame = gamePresent && !lobby;
-        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase);
+        bool draftAnonymous = fresh && state.draftAnonymous == true;
+        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous);
         title.Text = headline;
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));

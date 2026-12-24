@@ -142,6 +142,93 @@ class RankedStatsAntiBanAndLogicTests(unittest.TestCase):
         self.assertEqual(flex['allies'][0]['tierLabel'], '翡翠II 48LP')
         self.assertTrue(all(method == 'GET' for method, _ in opener2.calls))
 
+    def test_dynamic_420_public_teammates_queried_and_hidden_slots_skipped(self):
+        def handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {'tier': 'DIAMOND', 'division': 'IV', 'leaguePoints': 33, 'wins': 40, 'losses': 30},
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse({'games': {'games': []}})
+            raise AssertionError(req.full_url)
+
+        # 1. CN Solo 420 with public teammates (and one mixed HIDDEN slot):
+        #    anonymous=False, queries ONLY visible slots, ZERO HTTP calls for HIDDEN slot PUUID_C!
+        opener_pub = _FakeOpener(handler)
+        client_pub = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener_pub,
+            jitter_range=(0.0, 0.0),
+        )
+        cn_420_session = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': PUUID_A, 'championId': 157, 'nameVisibilityType': 'VISIBLE'},
+                {'cellId': 1, 'puuid': PUUID_B, 'championId': 64, 'nameVisibilityType': 'VISIBLE'},
+                {'cellId': 2, 'puuid': PUUID_C, 'championId': 412, 'nameVisibilityType': 'HIDDEN'},
+            ],
+        }
+        res_pub = client_pub.query_champ_select(session=cn_420_session, queue_id=420)
+        self.assertFalse(res_pub['anonymous'])
+        self.assertEqual(len(res_pub['allies']), 3)
+        self.assertEqual(res_pub['allies'][0]['tierLabel'], '钻石IV 33LP')
+        self.assertEqual(res_pub['allies'][1]['tierLabel'], '钻石IV 33LP')
+        self.assertEqual(res_pub['allies'][2]['status'], 'hidden')
+        self.assertFalse(any(PUUID_C in url for _, url in opener_pub.calls))
+        self.assertTrue(any(PUUID_B in url for _, url in opener_pub.calls))
+
+        # 2. All non-self teammates HIDDEN in 420 -> anonymous=True, ZERO HTTP requests!
+        opener_anon = _FakeOpener(handler)
+        client_anon = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener_anon,
+            jitter_range=(0.0, 0.0),
+        )
+        anon_420_session = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': PUUID_A, 'championId': 157, 'nameVisibilityType': 'VISIBLE'},
+                {'cellId': 1, 'puuid': PUUID_B, 'championId': 64, 'nameVisibilityType': 'HIDDEN'},
+                {'cellId': 2, 'puuid': '00000000-0000-0000-0000-000000000000', 'summonerId': 0, 'championId': 412},
+            ],
+        }
+        res_anon = client_anon.query_champ_select(session=anon_420_session, queue_id=420)
+        self.assertTrue(res_anon['anonymous'])
+        self.assertEqual(res_anon['allies'], [])
+        self.assertEqual(opener_anon.calls, [])
+
+        # 3. RankedStatsService.request_champ_select respects dynamic anonymous flag for 420!
+        class _StubClient:
+            def __init__(self):
+                self.calls = 0
+
+            def query_champ_select(self, queue_id=None):
+                self.calls += 1
+                return {
+                    'phase': 'champ_select', 'queueId': queue_id, 'anonymous': False,
+                    'allies': [{'championId': 64, 'status': 'ok', 'tierLabel': '钻石IV 33LP'}],
+                }
+
+        stub = _StubClient()
+        svc = rs.RankedStatsService(client=stub)
+        try:
+            # Explicit anonymous=True -> zero calls!
+            snap_anon = svc.request_champ_select(420, ('s1',), anonymous=True, min_interval=0.0)
+            self.assertTrue(snap_anon['anonymous'])
+            self.assertEqual(stub.calls, 0)
+
+            # Public 420 (anonymous=False) -> triggers query!
+            svc.reset()
+            svc.request_champ_select(420, ('s2',), anonymous=False, min_interval=0.0)
+            time.sleep(0.05)
+            self.assertEqual(stub.calls, 1)
+            self.assertFalse(svc.current()['anonymous'])
+            self.assertEqual(len(svc.current()['allies']), 1)
+        finally:
+            svc.close()
+
     def test_match_history_filters_ranked_remakes_and_computes_kda_champ_wr_and_streak(self):
         raw_history = {
             'games': {

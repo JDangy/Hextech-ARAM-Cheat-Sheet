@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 from typing import Any
 
 from ranked_counter_data import (
@@ -23,6 +24,8 @@ RANKED_QUEUES = frozenset((RANKED_SOLO_QUEUE, RANKED_FLEX_QUEUE))
 
 FLEX_SECOND_LANE_MIN_RATE = 0.15
 _EPSILON_PROB = 1e-4
+_ZERO_PUUID = '00000000-0000-0000-0000-000000000000'
+_VALID_PUUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
 
 def _positive_int(value: Any) -> int | None:
@@ -31,7 +34,59 @@ def _positive_int(value: Any) -> int | None:
     return None
 
 
-def queue_metadata(gameflow_session: dict[str, Any] | None) -> dict[str, Any]:
+def is_valid_puuid(value: Any) -> bool:
+    return (isinstance(value, str)
+            and value.strip() != _ZERO_PUUID
+            and bool(_VALID_PUUID_RE.fullmatch(value.strip())))
+
+
+def is_champ_select_anonymous(
+    session: dict[str, Any] | None,
+    *,
+    queue_id: int | None = None,
+) -> bool:
+    """Dynamically determine ChampSelect anonymity strictly from read-only session fields.
+
+    Checks non-self teammates in `/lol-champ-select/v1/session` `myTeam`:
+      - If ANY non-self teammate has `nameVisibilityType != 'HIDDEN'` AND a valid non-zero
+        `puuid` or `summonerId > 0` (e.g. CN mid/low-elo Solo 420, Flex 440), returns False.
+      - If ALL non-self teammates are `HIDDEN` or lack valid `puuid` and `summonerId > 0`
+        (e.g. Global Solo 420, CN Master+ anonymous 420), returns True (zero teammate lookups).
+      - If `session` is missing or has no non-self teammate entries, defaults conservatively
+        to `queue_id == RANKED_SOLO_QUEUE`.
+    """
+    if not isinstance(session, dict):
+        return queue_id == RANKED_SOLO_QUEUE
+    my_team = session.get('myTeam')
+    if not isinstance(my_team, list) or not my_team:
+        return queue_id == RANKED_SOLO_QUEUE
+
+    local_cell = session.get('localPlayerCellId')
+    has_local = type(local_cell) is int and local_cell >= 0
+    teammates = [
+        m for m in my_team
+        if isinstance(m, dict)
+        and not (has_local and type(m.get('cellId')) is int and m.get('cellId') == local_cell)
+    ]
+    if not teammates:
+        return queue_id == RANKED_SOLO_QUEUE
+
+    for member in teammates:
+        vis = str(member.get('nameVisibilityType') or '').upper()
+        if vis == 'HIDDEN':
+            continue
+        has_puuid = is_valid_puuid(member.get('puuid'))
+        has_sid = _positive_int(member.get('summonerId')) is not None
+        if has_puuid or has_sid:
+            return False
+    return True
+
+
+def queue_metadata(
+    gameflow_session: dict[str, Any] | None,
+    *,
+    champ_select_session: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Extract normalized queue/mode metadata from `/lol-gameflow/v1/session`."""
     if not isinstance(gameflow_session, dict):
         return {
@@ -50,6 +105,15 @@ def queue_metadata(gameflow_session: dict[str, Any] | None) -> dict[str, Any]:
     gmode = queue.get('gameMode') if isinstance(queue.get('gameMode'), str) else None
     is_solo = qid == RANKED_SOLO_QUEUE or qtype == 'RANKED_SOLO_5x5'
     is_flex = qid == RANKED_FLEX_QUEUE or qtype == 'RANKED_FLEX_SR'
+    if qid is None:
+        if is_solo:
+            qid = RANKED_SOLO_QUEUE
+        elif is_flex:
+            qid = RANKED_FLEX_QUEUE
+    anon = (
+        is_champ_select_anonymous(champ_select_session, queue_id=qid)
+        if champ_select_session is not None else False
+    )
     return {
         'queueId': qid,
         'queueType': qtype,
@@ -57,7 +121,7 @@ def queue_metadata(gameflow_session: dict[str, Any] | None) -> dict[str, Any]:
         'isRanked': is_solo or is_flex,
         'isRankedSolo': is_solo,
         'isRankedFlex': is_flex,
-        'anonymousChampSelect': is_solo,
+        'anonymousChampSelect': anon,
     }
 
 
@@ -169,7 +233,7 @@ def parse_bp_session(
     return {
         'queueId': queue_id,
         'isRanked': is_ranked,
-        'anonymous': queue_id == RANKED_SOLO_QUEUE,
+        'anonymous': is_champ_select_anonymous(session, queue_id=queue_id),
         'timerPhase': timer_phase,
         'hasPendingBans': bool(has_pending_bans) if (saw_ban_action or timer_phase == 'PLANNING') else (
             timer_phase not in ('FINALIZATION', 'GAME_STARTING') and not picked_ids and len(bans_set) < 10

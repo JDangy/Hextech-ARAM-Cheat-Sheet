@@ -75,15 +75,20 @@ def _refresh_champions():
 
 # ---- LCU 阶段：只用来判断「加载中 / 等待对局数据」，不做任何游戏内操作 ----
 import base64
+from pathlib import Path
 import re
+import socket
 import subprocess
+import threading
 
+_pt_lock = threading.RLock()
 _pt_cache = {'pt': None, 'at': 0.0, 'phase': None, 'phase_at': 0.0, 'neg_at': 0.0}
 _NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW：客户端没开时不要每 20 秒弹一次黑框
 NEG_TTL = 20.0
 LCU_RUNNING_NEG_TTL = 2.0
 LCU_PROCESS_PROBE_INTERVAL = 1.0
 LCU_REFUSED_REDISCOVER_INTERVAL = 5.0
+_LOCKFILE_TOKEN_RE = re.compile(r'^[\w-]+$')
 # One local poll per 400 ms state tick during a queue/selection. A live game
 # still gets the normal 2 s phase cache and 1.2 s read timeout.
 _DRAFT_POLL = .35
@@ -139,9 +144,315 @@ def _lcu_process_ids():
         return None
 
 
-def _lcu_client_presence(now):
+def _process_image_path(pid):
+    """Read a process's full executable path using PROCESS_QUERY_LIMITED_INFORMATION (works across UAC)."""
+    if os.name != 'nt' or type(pid) is not int or pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return Path(buf.value)
+        finally:
+            kernel.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+    return None
+
+
+def _pid_alive(pid):
+    """Check whether `pid` is currently alive without requiring elevation."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name != 'nt':
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) implies the process exists even if inaccessible.
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
+        finally:
+            kernel.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def _tcp_port_open(port, timeout=0.15):
+    """Lightweight loopback TCP connect probe to confirm an LCU port is actively listening."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_lockfile_shared(path):
+    """Read LCU `lockfile` with Windows full sharing flags (READ|WRITE|DELETE) to avoid PermissionError."""
+    p = Path(path)
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel.CreateFileW.restype = wintypes.HANDLE
+            kernel.ReadFile.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+            ]
+            kernel.ReadFile.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            invalid = ctypes.c_void_p(-1).value
+            handle = kernel.CreateFileW(
+                str(p),
+                0x80000000,  # GENERIC_READ
+                0x00000001 | 0x00000002 | 0x00000004,  # FILE_SHARE_READ | WRITE | DELETE
+                None,
+                3,           # OPEN_EXISTING
+                0x80,        # FILE_ATTRIBUTE_NORMAL
+                None,
+            )
+            if handle and handle != invalid:
+                try:
+                    buf = ctypes.create_string_buffer(4096)
+                    read_n = wintypes.DWORD(0)
+                    if kernel.ReadFile(handle, buf, 4096, ctypes.byref(read_n), None):
+                        return buf.raw[:read_n.value].decode('utf-8', 'ignore')
+                finally:
+                    kernel.CloseHandle(handle)
+        except (OSError, AttributeError, ValueError):
+            pass
+    try:
+        with p.open('rb') as stream:
+            return stream.read(4096).decode('utf-8', 'ignore')
+    except OSError:
+        return None
+
+
+def parse_lockfile_content(text):
+    """Parse LCU lockfile string `name:pid:port:password:protocol` with strict validation."""
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip().lstrip('\ufeff')
+    if not cleaned:
+        return None
+    parts = cleaned.split(':')
+    if len(parts) != 5:
+        return None
+    name, pid_s, port_s, password, protocol = (part.strip() for part in parts)
+    if not name or not pid_s.isdigit() or not port_s.isdigit():
+        return None
+    pid = int(pid_s)
+    port = int(port_s)
+    if pid <= 0 or not 1 <= port <= 65535:
+        return None
+    if not password or not _LOCKFILE_TOKEN_RE.fullmatch(password):
+        return None
+    if protocol.lower() not in ('https', 'http'):
+        return None
+    return {
+        'name': name,
+        'pid': pid,
+        'port': port,
+        'password': password,
+        'protocol': protocol.lower(),
+    }
+
+
+def _lockfiles_from_root(location):
+    """Derive possible `lockfile` paths from a League install root, executable, or Game subdir."""
+    try:
+        base = Path(str(location).strip().strip('"'))
+    except (TypeError, ValueError):
+        return []
+    if not str(base):
+        return []
+    if base.suffix.lower() == '.exe':
+        base = base.parent
+    out = [base / 'lockfile', base / 'LeagueClient' / 'lockfile']
+    lower = base.name.lower()
+    if lower in ('leagueclient', 'game'):
+        out.append(base.parent / 'lockfile')
+        out.append(base.parent / 'LeagueClient' / 'lockfile')
+    return out
+
+
+def _registry_lockfile_paths():
+    """Read known Tencent/WeGame/Riot/Assistant registry locations for LeagueClient lockfile."""
+    if os.name != 'nt':
+        return
+    try:
+        import winreg
+    except ImportError:
+        return
+    sources = (
+        (r'Software\LOLHextechAssistant\LeagueIntegration', ('LinkClientImage', 'ClientStartExecutable')),
+        (r'Software\LOLHextechAssistant', ('LinkClientImage', 'InstallPath', 'GameDir')),
+        (r'Software\Tencent\LOL', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
+        (r'Software\Tencent\英雄联盟', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
+        (r'Software\Microsoft\Windows\CurrentVersion\App Paths\LeagueClient.exe', ('', 'Path')),
+    )
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            for key, fields in sources:
+                try:
+                    with winreg.OpenKey(hive, key, 0, winreg.KEY_QUERY_VALUE | view) as entry:
+                        for field in fields:
+                            try:
+                                value = winreg.QueryValueEx(entry, field)[0]
+                            except OSError:
+                                continue
+                            if isinstance(value, str) and os.path.isabs(value.strip().strip('"')):
+                                yield from _lockfiles_from_root(value)
+                except OSError:
+                    continue
+    try:
+        meta = (Path(os.environ['PROGRAMDATA']) / 'Riot Games/Metadata/league_of_legends.live'
+                / 'league_of_legends.live.product_settings.yaml')
+        for line in meta.read_text('utf-8-sig').splitlines():
+            if line.strip().startswith('product_install_full_path:'):
+                location = line.split(':', 1)[1].strip().strip('"\'').replace('\\\\', '\\')
+                if os.path.isabs(location):
+                    yield from _lockfiles_from_root(location)
+                break
+    except (KeyError, OSError, UnicodeError):
+        pass
+
+
+def _lcu_lockfile_candidates(client_pids=None, ux_pids=None):
+    """Yield deduplicated `(Path, from_env)` lockfile candidates in strict priority order."""
+    seen = set()
+
+    def _emit(path, from_env):
+        try:
+            key = os.path.normcase(os.path.abspath(str(path)))
+        except (OSError, ValueError):
+            return None
+        if key in seen:
+            return None
+        seen.add(key)
+        return Path(path), from_env
+
+    # 1. Explicit environment overrides (highest priority; also used by offline tests).
+    env_lockfile = os.environ.get('LOL_LCU_LOCKFILE')
+    if env_lockfile:
+        item = _emit(env_lockfile, True)
+        if item:
+            yield item
+    env_game_dir = os.environ.get('LOL_GAME_DIR')
+    if env_game_dir:
+        for candidate in _lockfiles_from_root(env_game_dir):
+            item = _emit(candidate, True)
+            if item:
+                yield item
+
+    # 2. Running LeagueClient.exe / LeagueClientUx.exe process image paths (zero elevation required).
+    for pid in (*(client_pids or ()), *(ux_pids or ())):
+        exe = _process_image_path(pid)
+        if exe and exe.name.lower() in ('leagueclient.exe', 'leagueclientux.exe'):
+            for candidate in (
+                exe.parent / 'lockfile',
+                exe.parent.parent / 'lockfile',
+                exe.parent.parent / 'LeagueClient' / 'lockfile',
+            ):
+                item = _emit(candidate, False)
+                if item:
+                    yield item
+
+    # 3. Registry & known install paths (Tencent/WeGame/Riot/Assistant + game_cfg.CANDIDATES).
+    for candidate in _registry_lockfile_paths():
+        item = _emit(candidate, False)
+        if item:
+            yield item
+    try:
+        from game_cfg import CANDIDATES
+        for cfg in CANDIDATES:
+            root = Path(cfg).parent.parent.parent
+            for candidate in (root / 'LeagueClient' / 'lockfile', root / 'lockfile'):
+                item = _emit(candidate, False)
+                if item:
+                    yield item
+    except Exception:
+        pass
+
+
+def _is_lockfile_live(pid, port, *, active_pids=None, from_env=False):
+    """Confirm a lockfile belongs to a live client rather than a stale crash leftover."""
+    if active_pids is not None and pid in active_pids:
+        return True
+    if active_pids is not None and not active_pids and not from_env:
+        # Process snapshot succeeded and confirmed no League client is running.
+        return False
+    if _tcp_port_open(port, timeout=0.15):
+        return True
+    if _pid_alive(pid):
+        if from_env:
+            return True
+        exe = _process_image_path(pid)
+        if exe and exe.name.lower() in ('leagueclient.exe', 'leagueclientux.exe'):
+            return True
+    return False
+
+
+def _lcu_port_token_from_lockfile(ux_pids=None):
+    """Discover `(port, token)` from LeagueClient's `lockfile` with zero PowerShell overhead."""
+    client_pids = _pt_cache.get('league_client_pids')
+    if ux_pids is not None or client_pids is not None:
+        active_pids = set(ux_pids or ()) | set(client_pids or ())
+    else:
+        active_pids = None
+    for path, from_env in _lcu_lockfile_candidates(client_pids=client_pids, ux_pids=ux_pids):
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        raw = _read_lockfile_shared(path)
+        parsed = parse_lockfile_content(raw)
+        if not parsed:
+            continue
+        if _is_lockfile_live(parsed['pid'], parsed['port'], active_pids=active_pids, from_env=from_env):
+            return (str(parsed['port']), parsed['password'])
+    return None
+
+
+def _lcu_client_presence(now, *, force=False):
     """Probe cheaply and invalidate a negative result when the client appears."""
-    if now - _pt_cache.get('process_probe_at', float('-inf')) < LCU_PROCESS_PROBE_INTERVAL:
+    if not force and now - _pt_cache.get('process_probe_at', float('-inf')) < LCU_PROCESS_PROBE_INTERVAL:
         return _pt_cache.get('process_probe_ids')
     try:
         ids = _lcu_process_ids()
@@ -158,36 +469,44 @@ def _lcu_client_presence(now):
 
 
 def lcu_port_token(force=False):
-    """从 LeagueClientUx.exe 命令行取 (port, token)。凭据只在本进程内存里，不打印不落盘。"""
-    now = time.time()
-    if not force and _pt_cache['pt'] and now - _pt_cache['at'] < 600:
+    """优先从 LeagueClient `lockfile` 取 (port, token)（零 PowerShell / 兼容 WeGame 提权），
+    仅在 `lockfile` 不可用时回退 WMI 命令行。凭据只在本进程内存里，不打印不落盘。"""
+    with _pt_lock:
+        now = time.time()
+        if not force and _pt_cache['pt'] and now - _pt_cache['at'] < 600:
+            return _pt_cache['pt']
+        clients = _lcu_client_presence(now, force=force)
+        has_client = bool(clients) or bool(_pt_cache.get('league_client_pids'))
+        retry_after = LCU_RUNNING_NEG_TTL if has_client else NEG_TTL
+        if not force and now - _pt_cache['neg_at'] < retry_after:
+            return None                  # 客户端存在时较快重试，缺失或未知时维持低开销
+
+        discovered = _lcu_port_token_from_lockfile(clients)
+        if discovered is None:
+            try:
+                out = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command',
+                     "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
+                     "| Select-Object -ExpandProperty CommandLine"],
+                    capture_output=True, text=True, timeout=5,
+                    creationflags=_NO_WINDOW).stdout or ''
+            except Exception:
+                _pt_cache['neg_at'] = now
+                return _pt_cache['pt']
+            m = re.search(r'--app-port=(\d+)', out)
+            n = re.search(r'--remoting-auth-token=([\w-]+)', out)
+            if m and n:
+                discovered = (m.group(1), n.group(1))
+
+        if not discovered:
+            _pt_cache['neg_at'] = now
+            return None
+        if discovered != _pt_cache['pt']:
+            _forget_draft()
+        _pt_cache['pt'] = discovered
+        _pt_cache['neg_at'] = 0.0
+        _pt_cache['at'] = time.time()
         return _pt_cache['pt']
-    clients = _lcu_client_presence(now)
-    retry_after = LCU_RUNNING_NEG_TTL if clients else NEG_TTL
-    if not force and now - _pt_cache['neg_at'] < retry_after:
-        return None                  # 客户端存在时较快重试，缺失或未知时维持低开销
-    try:
-        out = subprocess.run(
-            ['powershell', '-NoProfile', '-Command',
-             "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
-             "| Select-Object -ExpandProperty CommandLine"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=_NO_WINDOW).stdout or ''
-    except Exception:
-        _pt_cache['neg_at'] = now
-        return _pt_cache['pt']
-    m = re.search(r'--app-port=(\d+)', out)
-    n = re.search(r'--remoting-auth-token=([\w-]+)', out)
-    if not (m and n):
-        _pt_cache['neg_at'] = now
-        return None
-    discovered = (m.group(1), n.group(1))
-    if discovered != _pt_cache['pt']:
-        _forget_draft()
-    _pt_cache['pt'] = discovered
-    _pt_cache['neg_at'] = 0.0
-    _pt_cache['at'] = time.time()
-    return _pt_cache['pt']
 
 
 _draft = {'data': None, 'at': 0.0, 'phase': None}
@@ -839,6 +1158,14 @@ def champ_select_payload(now=None):
     _pt_cache['log_phase'] = None
     if phase == 'ChampSelect':
         d = lcu_draft(min_gap=_DRAFT_POLL)
+        if d is None:
+            # Transient LCU timeout fallback: reuse client log only when live LCU draft failed.
+            ux = _lcu_client_presence(time.time())
+            _client_log.poll(_pt_cache.get('league_client_pids'), ux)
+            _pt_cache['log_phase'] = _client_log.phase
+            if _client_log.phase == 'ChampSelect' and _client_log.draft:
+                d = _client_log.draft
+                source = 'client-log-champ-select'
     elif phase is None:
         ux = _lcu_client_presence(time.time())
         _client_log.poll(_pt_cache.get('league_client_pids'), ux)
@@ -864,6 +1191,9 @@ def champ_select_payload(now=None):
         ps['draft'] = d
         if d.get('queueId'):
             ps['queueId'] = d['queueId']
+        bp = d.get('bp')
+        if isinstance(bp, dict) and 'anonymous' in bp:
+            ps['draftAnonymous'] = bool(bp['anonymous'])
     _champ.update(id=cid, name=cname, at=ps['wall'])
     return ps
 
@@ -893,6 +1223,7 @@ class ChampSelectTracker:
         if isinstance(bp, dict):
             bp_key = (
                 bp.get('queueId'),
+                bp.get('anonymous'),
                 bp.get('hasPendingBans'),
                 tuple(bp.get('bans') or ()),
                 tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
@@ -1008,6 +1339,9 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                     hb['draft'] = cst.draft
                     if cst.draft.get('queueId'):
                         hb['queueId'] = cst.draft['queueId']
+                    bp_hb = cst.draft.get('bp')
+                    if isinstance(bp_hb, dict) and 'anonymous' in bp_hb:
+                        hb['draftAnonymous'] = bool(bp_hb['anonymous'])
                 emit(hb)
             # 还在选人、英雄没换：不落盘，也绝不能往下走去 fetch 发一条 offline
             time.sleep(interval)

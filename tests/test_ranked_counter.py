@@ -715,6 +715,73 @@ class BpLogicAndFlexInferenceTests(unittest.TestCase):
         self.assertTrue(any(c['consensus'] for c in yasuo_mid['counters'][:3]))
         self.assertTrue(rc.is_flex_champion(79, snap))
 
+    def test_queue_metadata_normalizes_missing_id_from_type(self):
+        solo_no_id = rc.queue_metadata({'gameData': {'queue': {'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'}}})
+        self.assertEqual(solo_no_id['queueId'], 420)
+        self.assertTrue(solo_no_id['isRanked'])
+        self.assertTrue(solo_no_id['isRankedSolo'])
+
+        flex_no_id = rc.queue_metadata({'gameData': {'queue': {'type': 'RANKED_FLEX_SR', 'gameMode': 'CLASSIC'}}})
+        self.assertEqual(flex_no_id['queueId'], 440)
+        self.assertTrue(flex_no_id['isRanked'])
+        self.assertTrue(flex_no_id['isRankedFlex'])
+
+        normal = rc.queue_metadata({'gameData': {'queue': {'type': 'NORMAL', 'gameMode': 'CLASSIC'}}})
+        self.assertIsNone(normal['queueId'])
+        self.assertFalse(normal['isRanked'])
+
+    def test_dynamic_champ_select_anonymity_detection(self):
+        p1 = '11111111-1111-1111-1111-111111111111'
+        p2 = '22222222-2222-2222-2222-222222222222'
+        zero = '00000000-0000-0000-0000-000000000000'
+
+        # CN Ranked Solo 420 with public teammates (puuid or summonerId) -> anonymous=False!
+        cn_public = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': p1, 'summonerId': 101, 'nameVisibilityType': 'VISIBLE', 'championId': 157},
+                {'cellId': 1, 'puuid': p2, 'summonerId': 102, 'nameVisibilityType': 'VISIBLE', 'championId': 64},
+            ],
+            'theirTeam': [],
+        }
+        self.assertFalse(rc.is_champ_select_anonymous(cn_public, queue_id=420))
+        self.assertFalse(rc.parse_bp_session(cn_public, queue_id=420)['anonymous'])
+
+        # CN Ranked Solo 420 where teammate only exposes summonerId > 0 and non-HIDDEN visibility -> anonymous=False!
+        cn_sid_only = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': p1, 'championId': 157},
+                {'cellId': 1, 'puuid': '', 'summonerId': 202, 'nameVisibilityType': 'VISIBLE', 'championId': 64},
+            ],
+            'theirTeam': [],
+        }
+        self.assertFalse(rc.is_champ_select_anonymous(cn_sid_only, queue_id=420))
+
+        # Global / CN Master+ anonymous 420: all non-self teammates HIDDEN -> anonymous=True!
+        global_hidden = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': p1, 'summonerId': 101, 'nameVisibilityType': 'VISIBLE', 'championId': 157},
+                {'cellId': 1, 'puuid': p2, 'summonerId': 102, 'nameVisibilityType': 'HIDDEN', 'championId': 64},
+                {'cellId': 2, 'puuid': zero, 'summonerId': 0, 'nameVisibilityType': 'HIDDEN', 'championId': 122},
+            ],
+            'theirTeam': [],
+        }
+        self.assertTrue(rc.is_champ_select_anonymous(global_hidden, queue_id=420))
+        self.assertTrue(rc.parse_bp_session(global_hidden, queue_id=420)['anonymous'])
+
+        # All non-self teammates have zero PUUID and summonerId=0 -> anonymous=True!
+        empty_ids = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': p1, 'summonerId': 101, 'championId': 157},
+                {'cellId': 1, 'puuid': zero, 'summonerId': 0, 'championId': 64},
+            ],
+            'theirTeam': [],
+        }
+        self.assertTrue(rc.is_champ_select_anonymous(empty_ids, queue_id=420))
+
 
 if __name__ == '__main__':
     unittest.main()

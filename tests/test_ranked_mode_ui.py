@@ -201,7 +201,7 @@ Write-Output 'XAML_LOAD_OK'
             dummy = work / 'dummy.bin'
             dummy.write_bytes(b'123')
             ver = work / 'ReleaseVersion.cs'
-            ver.write_text('[assembly: System.Reflection.AssemblyInformationalVersion("0.1.93")]\n', encoding='utf-8-sig')
+            ver.write_text('[assembly: System.Reflection.AssemblyInformationalVersion("0.1.94")]\n', encoding='utf-8-sig')
             target = work / 'test-desktop.exe'
             refs = [
                 'System.Web.Extensions.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
@@ -229,7 +229,8 @@ Write-Output 'XAML_LOAD_OK'
             self.assertEqual(proc.returncode, 0, f'csc.exe /warnaserror+ failed:\n{proc.stdout}\n{proc.stderr}')
             self.assertTrue(target.is_file())
 
-            # Load compiled assembly in PowerShell and assert real ConnectionLabel outputs for Ranked 420/440 & ARAM
+            # Load compiled assembly in PowerShell and assert real ConnectionLabel outputs (420 public vs anonymous, 440, ARAM)
+            # plus Program.IsNewerVersion upgrade takeover helper.
             pwsh = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
             verify_script = r"""
 $ErrorActionPreference = 'Stop'
@@ -238,8 +239,10 @@ $win = $asm.GetType('AssistantWindow', $true)
 $flags = [System.Reflection.BindingFlags]'Static,NonPublic'
 $m6 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string]), $null)
 if ($null -eq $m6) { throw 'ConnectionLabel(6) not found' }
-$cases = @(
-    @('champ_select', $true, $true, $false, 420, 'ChampSelect', '排位单双排 (420) · 选人阶段（匿名保护）'),
+$m7 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string],[bool]), $null)
+if ($null -eq $m7) { throw 'ConnectionLabel(7) not found' }
+$cases6 = @(
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', '排位单双排 (420) · 选人阶段'),
     @('champ_select', $true, $true, $false, 440, 'ChampSelect', '排位灵活组排 (440) · 选人阶段'),
     @('loading', $true, $true, $true, 420, 'GameStart', '排位单双排 (420) · 加载中（正在读取 10 人战绩）'),
     @('in_game', $true, $true, $true, 420, 'InProgress', '排位单双排 (420) · 对局中（零截屏休眠 · 按 Tab/~ 查看）'),
@@ -250,11 +253,28 @@ $cases = @(
     @('offline', $true, $true, $false, $null, 'Lobby', '客户端已打开，未进入对局'),
     @('offline', $false, $false, $false, $null, $null, '英雄联盟客户端未打开')
 )
-foreach ($c in $cases) {
+foreach ($c in $cases6) {
     $q = if ($null -eq $c[4]) { $null } else { [Nullable[int]][int]$c[4] }
     $actual = $m6.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5]))
-    if ($actual -ne $c[6]) { throw "Mismatch: expected '$($c[6])' got '$actual'" }
+    if ($actual -ne $c[6]) { throw "Mismatch(6): expected '$($c[6])' got '$actual'" }
 }
+$cases7 = @(
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $false, '排位单双排 (420) · 选人阶段'),
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $true, '排位单双排 (420) · 选人阶段（匿名保护）'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $false, '排位灵活组排 (440) · 选人阶段'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $true, '排位灵活组排 (440) · 选人阶段（匿名保护）')
+)
+foreach ($c in $cases7) {
+    $q = [Nullable[int]][int]$c[4]
+    $actual = $m7.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5], $c[6]))
+    if ($actual -ne $c[7]) { throw "Mismatch(7): expected '$($c[7])' got '$actual'" }
+}
+$prog = $asm.GetType('Program', $true)
+$isNewer = $prog.GetMethod('IsNewerVersion', $flags, $null, @([string],[string]), $null)
+if ($null -eq $isNewer) { throw 'Program.IsNewerVersion not found' }
+if (-not $isNewer.Invoke($null, @('0.1.94', '0.1.90'))) { throw '0.1.94 should be newer than 0.1.90' }
+if ($isNewer.Invoke($null, @('0.1.94', '0.1.94'))) { throw '0.1.94 should not be newer than 0.1.94' }
+if ($isNewer.Invoke($null, @('0.1.90', '0.1.94'))) { throw '0.1.90 should not be newer than 0.1.94' }
 Write-Output 'CONN_LABELS_OK'
 """
             vproc = subprocess.run(
