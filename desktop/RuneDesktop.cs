@@ -1265,6 +1265,8 @@ internal sealed class ShortcutSettings {
     internal int draftRankFrameWidth=2;
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
+    internal bool rankedStats=true, rankedBpCounter=true;
+    internal string rankedCounterSource="dual";
     internal string effect="full";
     internal int volume=100;
     static bool DefaultOn(XmlElement node) { return node==null || node.GetAttribute("type")!="boolean" || node.InnerText!="false"; }
@@ -1292,6 +1294,10 @@ internal sealed class ShortcutSettings {
         settings.loading=DefaultOn(root["loading_stats_enabled"]);
         settings.tab=DefaultOn(root["tab_strip_enabled"]);
         settings.shop=DefaultOn(root["shop_panel_enabled"]);
+        settings.rankedStats=DefaultOn(root["ranked_stats_enabled"]);
+        settings.rankedBpCounter=DefaultOn(root["ranked_bp_counter_enabled"]);
+        var src=root["ranked_counter_source"];
+        if(src!=null && src.GetAttribute("type")=="string" && (src.InnerText=="dual" || src.InnerText=="qq101" || src.InnerText=="opgg")) settings.rankedCounterSource=src.InnerText;
         var effect=root["choice_effect_mode"];
         if(effect!=null && effect.GetAttribute("type")=="string" && (effect.InnerText=="off" || effect.InnerText=="static")) settings.effect=effect.InnerText;
         var volume=root["recommendation_volume"];
@@ -1328,6 +1334,9 @@ internal sealed class ShortcutSettings {
         SetValue("loading_stats_enabled","boolean",loading?"true":"false");
         SetValue("tab_strip_enabled","boolean",tab?"true":"false");
         SetValue("shop_panel_enabled","boolean",shop?"true":"false");
+        SetValue("ranked_stats_enabled","boolean",rankedStats?"true":"false");
+        SetValue("ranked_bp_counter_enabled","boolean",rankedBpCounter?"true":"false");
+        SetValue("ranked_counter_source","string",rankedCounterSource);
         SetValue("choice_effect_mode","string",effect);
         SetValue("recommendation_volume","number",volume.ToString(System.Globalization.CultureInfo.InvariantCulture));
         SetValue("recommendation_sound", "boolean", recommendationSound ? "true" : "false");

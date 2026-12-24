@@ -35,3 +35,13 @@ python -B cloud/exercise.py --feed ../feed --live --exe ../HextechAssistant-0.1.
 ```
 
 工作流依赖已审核的旧版种子。保留 data 分支的 .gitattributes 以避免换行变化。若仓库定时任务停用，需要在 Actions 里恢复。详见 [GitHub 定时任务说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。
+
+## 排位 BP Counter 离线双源快照刷新
+
+排位 BP 外侧 Top 3 Counter 默认读取随包内置的双源交叉校验快照 `mvp-src/data/ranked-counters-dual.json`（打包后位于 `mvp/data/ranked-counters-dual.json`），融合国服腾讯 101（`qq101`）与 OP.GG 韩服翡翠+（`opgg` `kr` / `emerald_plus`）。可用以下命令在联网环境下礼貌限速刷新全量快照（支持 `--cache-dir` 断点续传）：
+
+```sh
+python -B cloud/ranked_counter_sync.py --source dual --region kr --tier emerald_plus --workers 4 --delay 0.12 --cache-dir .cache/ranked-counter --out mvp-src/data/ranked-counters-dual.json
+```
+
+也支持通过 `--source qq101` 或 `--source opgg` 单独生成单源快照。运行期还可通过环境变量 `LOL_RANKED_COUNTERS` 或用户目录 `%LOCALAPPDATA%\Temp\lol-probe\ranked-counters\ranked-counters-{source}.json` 覆盖内置快照。

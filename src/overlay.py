@@ -232,6 +232,22 @@ def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusi
         return None
 
 
+def _is_ranked_event(ev):
+    """True strictly for Ranked Solo/Duo (420) or Ranked Flex (440)."""
+    if not isinstance(ev, dict):
+        return False
+    if ev.get('queueId') in (420, 440):
+        return True
+    draft = ev.get('draft')
+    if isinstance(draft, dict):
+        if draft.get('queueId') in (420, 440):
+            return True
+        bp = draft.get('bp')
+        if isinstance(bp, dict) and bp.get('isRanked'):
+            return True
+    return False
+
+
 class Shower:
     # Direct previews use the foreground. The live loop binds one verified owner per frame.
     frame_target = _UNBOUND
@@ -278,6 +294,13 @@ class Shower:
         self.draft_right = self.draft_right_key = None
         self.draft_route = 0
         self.draft_bench_open = False
+        self.ranked_stats = None
+        self.ranked_bp_left = self.ranked_bp_right = None
+        self.ranked_bp_key = None
+        self.ranked_loading_windows = [None, None]
+        self.ranked_loading_key = None
+        self.ranked_tab_panel = None
+        self.ranked_tab_key = None
         self.visit = None
         self.dismissed_views = {}
 
@@ -386,6 +409,10 @@ class Shower:
             self._choice_probe_worker = self._pending_choice_probe = None
         if self._choice_capture is not None:
             self._choice_capture.close();self._choice_capture=None
+        stats_svc = getattr(self, 'ranked_stats', None)
+        if stats_svc is not None:
+            stats_svc.close()
+            self.ranked_stats = None
 
     def panel_for(self):
         target = foreground_target() if self.frame_target is _UNBOUND else self.frame_target
@@ -631,6 +658,202 @@ class Shower:
         if panel.show_image(image,hotspots=controls):
             self.draft_right_key=key
 
+    def _ranked_stats_service(self):
+        svc = getattr(self, 'ranked_stats', None)
+        if svc is None:
+            from ranked_stats import RankedStatsService
+            svc = self.ranked_stats = RankedStatsService()
+        return svc
+
+    def hide_ranked_bp(self):
+        for attr in ('ranked_bp_left', 'ranked_bp_right'):
+            panel = getattr(self, attr, None)
+            if panel is not None and panel.desired:
+                panel.hide()
+        self.ranked_bp_key = None
+
+    def hide_ranked_tab(self):
+        panel = getattr(self, 'ranked_tab_panel', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_tab_key = None
+
+    def clear_ranked_loading(self):
+        for window in getattr(self, 'ranked_loading_windows', ()) or ():
+            if window is not None and window.desired:
+                window.hide()
+        self.ranked_loading_key = None
+
+    def refresh_ranked_bp(self, target, ev, focused, *, force=False):
+        """Render click-through outer Counter strips (and Flex teammate stats) in Ranked BP."""
+        from ranked_bp_overlay import compute_strip_geometry, render_bp_counter_strip
+        from ranked_counter import compute_bp_counters
+
+        p = self.panel
+        if p is not None and p.desired:
+            p.hide()
+        self.hide_draft_right()
+        if getattr(self, 'draft_panel', None) and self.draft_panel.desired:
+            self.draft_panel.hide()
+
+        bp = (ev.get('draft') or {}).get('bp')
+        if not focused or not target or target[2] != 'client' or not isinstance(bp, dict) or not bp.get('isRanked'):
+            self.hide_ranked_bp()
+            return
+
+        bp_enabled = getattr(self.settings, 'ranked_bp_counter_enabled', True)
+        stats_enabled = getattr(self.settings, 'ranked_stats_enabled', True) and not bp.get('anonymous')
+        if not bp_enabled and not stats_enabled:
+            self.hide_ranked_bp()
+            return
+
+        source = getattr(self.settings, 'ranked_counter_source', 'dual')
+        counters = compute_bp_counters(bp, source=source) if bp_enabled else {
+            'active': False, 'myTeam': [], 'theirTeam': [], 'source': source,
+        }
+        allies_stats = None
+        if stats_enabled:
+            sig = (bp.get('queueId'), tuple((s.get('cellId'), s.get('championId')) for s in bp.get('myTeam') or ()))
+            snapshot = self._ranked_stats_service().request_champ_select(bp.get('queueId'), sig)
+            if snapshot and snapshot.get('phase') == 'champ_select' and not snapshot.get('anonymous'):
+                allies_stats = snapshot.get('allies')
+
+        mon = p.mon if p is not None else self.mons[self.last_idx or 0]
+        mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        stats_sig = tuple(
+            (s.get('status'), s.get('tierLabel'), s.get('recentWinRate'), s.get('streakTag'))
+            for s in (allies_stats or ())
+        )
+        key = (
+            target, mon_rect, bp.get('queueId'), bp_enabled, stats_enabled, source,
+            tuple(bp.get('bans') or ()),
+            tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
+                  for s in bp.get('myTeam') or ()),
+            tuple((s.get('slot'), s.get('championId'), s.get('locked'))
+                  for s in bp.get('theirTeam') or ()),
+            stats_sig,
+        )
+        if not force and key == getattr(self, 'ranked_bp_key', None):
+            return
+
+        left_geo = compute_strip_geometry(mon, target[1], 'left', has_stats_header=bool(allies_stats))
+        right_geo = compute_strip_geometry(mon, target[1], 'right', has_stats_header=False)
+        left_img = render_bp_counter_strip(counters.get('myTeam') or [], left_geo, teammate_stats=allies_stats)
+        right_img = render_bp_counter_strip(counters.get('theirTeam') or [], right_geo)
+
+        for attr, view_name, img, geo in (
+            ('ranked_bp_left', 'ranked-bp-left', left_img, left_geo),
+            ('ranked_bp_right', 'ranked-bp-right', right_img, right_geo),
+        ):
+            panel = getattr(self, attr, None)
+            if img is None:
+                if panel is not None and panel.desired:
+                    panel.hide()
+                continue
+            if panel is None:
+                panel = Panel(mon, log_path=SELFCHECK_LOG, decorative=True)
+                setattr(self, attr, panel)
+            panel.mon = mon
+            panel.target_hwnd, panel.target_rect, panel.target_kind = target
+            panel.view_kind = view_name
+            panel.inline_anchor = geo['anchor']
+            panel.show_decoration(img)
+        self.ranked_bp_key = key
+
+    def refresh_ranked_loading(self, owner, ev, *, force=False):
+        from ranked_stats_views import render_loading_ranked_row
+
+        if not _is_ranked_event(ev) or not getattr(self.settings, 'ranked_stats_enabled', True):
+            self.clear_ranked_loading()
+            return
+        rect = getattr(owner, 'target_rect', None)
+        if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
+            self.clear_ranked_loading()
+            return
+        sig = (owner.target_hwnd, ev.get('queueId'), ev.get('heroId'))
+        snapshot = self._ranked_stats_service().request_match(sig, self_champion_id=ev.get('heroId'))
+        if not snapshot or snapshot.get('phase') != 'match':
+            return
+        teams = (snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [])
+        if not any(teams):
+            return
+        card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
+        card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
+        stats_sig = tuple(
+            tuple((p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
+            for side in teams
+        )
+        key = (owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig)
+        if not force and key == getattr(self, 'ranked_loading_key', None):
+            return
+        width, height = rect[2] - rect[0], rect[3] - rect[1]
+        windows = getattr(self, 'ranked_loading_windows', None)
+        if windows is None:
+            windows = self.ranked_loading_windows = [None, None]
+        for idx, team in enumerate(teams):
+            row_ids = list(card_rows[idx]) if len(card_rows) == 2 and len(card_rows[idx]) == 5 else None
+            rendered = render_loading_ranked_row(team, width, height, idx, card_row=row_ids)
+            window = windows[idx]
+            if rendered is None:
+                if window is not None and window.desired:
+                    window.hide()
+                continue
+            image, anchor = rendered
+            if window is None:
+                window = windows[idx] = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+            window.mon = owner.mon
+            window.target_hwnd, window.target_rect, window.target_kind = owner.target_hwnd, rect, 'game'
+            window.view_kind = 'ranked-loading'
+            window.inline_anchor = anchor
+            window.show_decoration(image)
+        self.ranked_loading_key = key
+
+    def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True):
+        from ranked_stats_views import render_tab_ranked_board
+
+        if (not focused or not tab_held or not fresh
+                or not getattr(self.settings, 'ranked_stats_enabled', True)
+                or not _is_ranked_event(state)
+                or state.get('state') not in ('in_game', 'death')):
+            self.hide_ranked_tab()
+            return
+        rect = getattr(owner, 'target_rect', None)
+        if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
+            self.hide_ranked_tab()
+            return
+        sig = (owner.target_hwnd, state.get('queueId'), state.get('heroId'))
+        snapshot = self._ranked_stats_service().request_match(sig, self_champion_id=state.get('heroId'))
+        if not snapshot or snapshot.get('phase') != 'match':
+            return
+        team_one = snapshot.get('teamOne') or []
+        team_two = snapshot.get('teamTwo') or []
+        if not team_one and not team_two:
+            return
+        stats_sig = tuple(
+            tuple((p.get('championId'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
+            for side in (team_one, team_two)
+        )
+        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig)
+        panel = getattr(self, 'ranked_tab_panel', None)
+        if key == getattr(self, 'ranked_tab_key', None) and panel is not None and panel.visible:
+            return
+        rendered = render_tab_ranked_board(
+            team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
+            queue_id=state.get('queueId') or snapshot.get('queueId'),
+        )
+        if rendered is None:
+            self.hide_ranked_tab()
+            return
+        image, anchor = rendered
+        if panel is None:
+            panel = self.ranked_tab_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+        panel.mon = owner.mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
+        panel.view_kind = 'ranked-tab'
+        panel.inline_anchor = anchor
+        if panel.show_decoration(image):
+            self.ranked_tab_key = key
+
     def draft_rail_event(self, event):
         return {**event,'draftBenchOpen':getattr(self,'draft_bench_open',False)}
 
@@ -638,6 +861,7 @@ class Shower:
         if self.mode == 'draft' and self.panel is not None and self.panel.desired:
             self.panel.hide()
         self.hide_draft_right()
+        self.hide_ranked_bp()
         panel = getattr(self, 'draft_panel', None)
         if panel is not None and panel.desired:
             panel.hide()
@@ -695,6 +919,7 @@ class Shower:
             if self.draft_panel and self.draft_panel.desired:
                 self.draft_panel.hide()
             self.hide_draft_right()
+            self.hide_ranked_bp()
             self.draft_frames = self.draft_painted = None
             initial_cards = getattr(self, 'draft_initial', None)
             if initial_cards is not None:
@@ -703,6 +928,11 @@ class Shower:
         now = time.monotonic()
         focused = self.frame_target is _UNBOUND or target[0] == foreground()
         draft = ev.get('draft') or {}
+        bp = draft.get('bp')
+        if isinstance(bp, dict) and bp.get('isRanked'):
+            self.refresh_ranked_bp(target, ev, focused, force=force)
+            return
+        self.hide_ranked_bp()
         if draft.get('initialSelectionPending'):
             if p.desired:
                 p.hide()
@@ -792,7 +1022,12 @@ class Shower:
 
     def show_loading(self, ev):
         """Attach historical readings to confirmed loading cards."""
-        if not self.settings.loading_stats_enabled:
+        is_ranked_mode = _is_ranked_event(ev)
+        if is_ranked_mode:
+            if not getattr(self.settings, 'ranked_stats_enabled', True):
+                self.clear_loading()
+                return True
+        elif not self.settings.loading_stats_enabled:
             self.clear_loading()
             return True
         if not self.owner_visible():
@@ -805,8 +1040,18 @@ class Shower:
         if getattr(owner, 'target_kind', None) != 'game' or not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
             self.clear_loading()
             return True
-        from player_overview import snapshot
         self.loading_event = ev
+        if is_ranked_mode:
+            if getattr(self, 'loading_readings', None):
+                self.loading_readings.hide()
+            self.refresh_ranked_loading(owner, ev, force=True)
+            return True
+        self.clear_ranked_loading()
+        if not self.settings.loading_stats_enabled:
+            if getattr(self, 'loading_readings', None):
+                self.loading_readings.hide()
+            return True
+        from player_overview import snapshot
         self.loading_hero_table = snapshot().get('rows') or {}
         self.loading_readings.refresh(owner, ev, self.choice_capture, Panel, time.monotonic(),
                                       force=True, table=self.loading_hero_table)
@@ -815,12 +1060,14 @@ class Shower:
     def clear_loading(self):
         if getattr(self, 'loading_readings', None):
             self.loading_readings.hide()
+        self.clear_ranked_loading()
         self.loading_event = self.loading_hero_table = None
 
     def hide(self, *, suspend_choice_entry=False, detector_evidence_at=None):
         self.cancel_exit_probe()
         self.hide_draft()
         self.clear_loading()
+        self.hide_ranked_tab()
         mini=getattr(self,'comparison_panel',None)
         if mini:mini.hide()
         if self.panel is not None:
@@ -1037,11 +1284,17 @@ class Shower:
             if focused or (self.mode in ('draft','strategy') and self.panel.target_kind == 'client'):
                 self.consume_actions(self.panel)
             if self.mode == 'loading' and self.loading_event and self.panel.target_kind == 'game':
-                self.loading_readings.refresh(self.panel, self.loading_event, self.choice_capture,
-                                              Panel, time.monotonic(), table=self.loading_hero_table)
-                for window in self.loading_readings.windows:
-                    if window and window.desired:
-                        window.tick(allow_background=not focused)
+                if _is_ranked_event(self.loading_event):
+                    self.refresh_ranked_loading(self.panel, self.loading_event)
+                    for window in getattr(self, 'ranked_loading_windows', ()) or ():
+                        if window and window.desired:
+                            window.tick(allow_background=not focused)
+                else:
+                    self.loading_readings.refresh(self.panel, self.loading_event, self.choice_capture,
+                                                  Panel, time.monotonic(), table=self.loading_hero_table)
+                    for window in self.loading_readings.windows:
+                        if window and window.desired:
+                            window.tick(allow_background=not focused)
             if self.mode == 'draft' and self.draft_event:
                 if self.draft_panel and self.draft_panel.desired:
                     self.draft_panel.tick(allow_background=not focused)
@@ -1049,7 +1302,14 @@ class Shower:
                 if right and right.desired:
                     right.tick(allow_background=not focused)
                     self.consume_actions(right)
+                for attr in ('ranked_bp_left', 'ranked_bp_right'):
+                    bp_win = getattr(self, attr, None)
+                    if bp_win and bp_win.desired:
+                        bp_win.tick(allow_background=False)
                 self.refresh_draft()
+            tab_win = getattr(self, 'ranked_tab_panel', None)
+            if tab_win and tab_win.desired:
+                tab_win.tick(allow_background=False)
             mini=getattr(self,'comparison_panel',None)
             if mini:
                 mini.tick(allow_background=not focused)
@@ -1261,8 +1521,12 @@ def main():
                 configured = read_key(hotkey_config)
                 settings = sh.settings = read_game_settings(hotkey_config)
                 guide.apply_settings(settings)
-                if not settings.loading_stats_enabled and sh.loading_event:
-                    sh.clear_loading()
+                if sh.loading_event:
+                    if _is_ranked_event(sh.loading_event):
+                        if not settings.ranked_stats_enabled:
+                            sh.clear_loading()
+                    elif not settings.loading_stats_enabled:
+                        sh.clear_loading()
                 if configured != hotkey.label:
                     hotkey.close()
                     hotkey = GameHotkey(configured)
@@ -1333,10 +1597,16 @@ def main():
                 time.sleep(.04)
                 continue
             if target:
+                # I6: Resolve active monitor BEFORE tick() so cross-monitor drag updates p.mon first.
+                p = sh.panel_for()
                 sh.tick(focused)
                 if guide.panel:
                     guide.panel.tick(allow_background=not focused)
-                p = sh.panel_for()
+                if target[2] == 'game' and mode_allowed:
+                    state_fresh = now - policy.state_at <= policy.STATE_TTL
+                    sh.refresh_ranked_tab(p, policy.state, focused, held_tab, fresh=state_fresh)
+                else:
+                    sh.hide_ranked_tab()
             if focused and not tab_down:
                 registered = hotkey.sync(True, p.hwnd)
                 paging=(sh.mode=='strategy' or
@@ -1384,7 +1654,9 @@ def main():
             if (current_pick or (policy.state.get('state')=='death' and now-policy.state_at<=policy.STATE_TTL)) and policy.manual:
                 policy.manual=False
             mode = policy.choose(now)
-            if mode == 'loading' and not settings.loading_stats_enabled:
+            is_ranked_loading = _is_ranked_event(policy.state)
+            if mode == 'loading' and ((is_ranked_loading and not settings.ranked_stats_enabled)
+                                      or (not is_ranked_loading and not settings.loading_stats_enabled)):
                 mode = None
             view_offer = policy.pick
             if policy.native_tracking and mode in ('pick', 'recognizing'):
@@ -1645,6 +1917,13 @@ def main():
         if sh.draft_panel: sh.draft_panel.close()
         if getattr(sh,'draft_right',None): sh.draft_right.close()
         if getattr(sh,'comparison_panel',None):sh.comparison_panel.close()
+        for attr in ('ranked_bp_left', 'ranked_bp_right', 'ranked_tab_panel'):
+            win = getattr(sh, attr, None)
+            if win is not None:
+                win.close()
+        for win in getattr(sh, 'ranked_loading_windows', ()) or ():
+            if win is not None:
+                win.close()
 
 
 if __name__ == '__main__':

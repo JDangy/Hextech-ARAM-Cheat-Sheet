@@ -39,6 +39,9 @@ class GamePreferences(NamedTuple):
     draft_rank_enabled: bool = True
     draft_rank_frame: bool = False
     draft_rank_frame_width: int = 2
+    ranked_stats_enabled: bool = True
+    ranked_bp_counter_enabled: bool = True
+    ranked_counter_source: str = 'dual'
 
 
 def read_game_settings(path):
@@ -51,6 +54,7 @@ def read_game_settings(path):
     effect = config.get('choice_effect_mode')
     volume = config.get('recommendation_volume')
     width = config.get('draft_rank_frame_width')
+    counter_source = config.get('ranked_counter_source')
     return GamePreferences(
         shift_paging=config.get('playbookShiftArrows') is not False,
         champion_portrait_on_cards=config.get('champion_portrait_on_cards') is True,
@@ -65,7 +69,10 @@ def read_game_settings(path):
         tab_strip_enabled=config.get('tab_strip_enabled') is not False,
         shop_panel_enabled=config.get('shop_panel_enabled') is not False,
         choice_effect_mode=effect if effect in ('full', 'static', 'off') else 'full',
-        recommendation_volume=volume if type(volume) is int and 0 <= volume <= 100 else 100)
+        recommendation_volume=volume if type(volume) is int and 0 <= volume <= 100 else 100,
+        ranked_stats_enabled=config.get('ranked_stats_enabled') is not False,
+        ranked_bp_counter_enabled=config.get('ranked_bp_counter_enabled') is not False,
+        ranked_counter_source=counter_source if counter_source in ('dual', 'qq101', 'opgg') else 'dual')
 
 
 def read_game_preferences(path, *, with_audio=False):

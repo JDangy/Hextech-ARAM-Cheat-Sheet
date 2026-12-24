@@ -192,12 +192,45 @@ def lcu_port_token(force=False):
 
 _draft = {'data': None, 'at': 0.0, 'phase': None}
 _champ = {'id': None, 'name': None, 'at': 0.0}
+_gameflow = {'data': None, 'at': 0.0}
 _DRAFT_CLEAR = _PREGAME + ('None', 'TerminatedInError', 'EndOfGame', 'PreEndOfGame', 'WaitingForStats')
 
 
 def _forget_draft(phase=None):
     _draft.update(data=None, at=0.0, phase=phase)
     _champ.update(id=None, name=None, at=0.0)
+    _gameflow.update(data=None, at=0.0)
+
+
+def lcu_gameflow_session(min_gap=1.5, timeout=1.0):
+    """Strictly read-only GET /lol-gameflow/v1/session (cached)."""
+    now = time.time()
+    if _gameflow['data'] is not None and now - _gameflow['at'] < min_gap:
+        return _gameflow['data']
+    pt = lcu_port_token()
+    if not pt:
+        _gameflow.update(data=None, at=now)
+        return None
+    port, token = pt
+    auth = base64.b64encode(f'riot:{token}'.encode()).decode()
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port}/lol-gameflow/v1/session',
+        headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as response:
+            data = json.load(response)
+        _pt_cache.pop('gameflow_timeout_port', None)
+        _gameflow.update(data=data if isinstance(data, dict) else None, at=now)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _endpoint_failure(port, e, now, 'gameflow')
+        _gameflow.update(data=None, at=now)
+    return _gameflow['data']
+
+
+def lcu_queue_info(min_gap=1.5, timeout=1.0):
+    """Return normalized queue/mode metadata from the local read-only gameflow session."""
+    from ranked_counter import queue_metadata
+    return queue_metadata(lcu_gameflow_session(min_gap=min_gap, timeout=timeout))
 
 
 def _endpoint_failure(port, error, now, stage):
@@ -323,6 +356,14 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
         except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             _endpoint_failure(port, e, now, 'choices')
             # Keep a truthful pending state instead of the background hero.
+    qinfo = lcu_queue_info(min_gap=1.5, timeout=timeout)
+    if qinfo.get('queueId'):
+        parsed['queueId'] = qinfo['queueId']
+    if qinfo.get('isRanked'):
+        from ranked_counter import parse_bp_session
+        bp = parse_bp_session(raw, queue_id=qinfo['queueId'])
+        if bp is not None:
+            parsed['bp'] = bp
     _draft['data'], _draft['at'], _draft['phase'] = parsed, now, ph
     return _draft['data']
 
@@ -820,6 +861,8 @@ def champ_select_payload(now=None):
           'source': source}
     if d is not None:
         ps['draft'] = d
+        if d.get('queueId'):
+            ps['queueId'] = d['queueId']
     _champ.update(id=cid, name=cname, at=ps['wall'])
     return ps
 
@@ -844,10 +887,23 @@ class ChampSelectTracker:
         self.draft = p.get('draft')
         self.source = p['source']
         d = p.get('draft') or {}
+        bp = d.get('bp')
+        bp_key = None
+        if isinstance(bp, dict):
+            bp_key = (
+                bp.get('queueId'),
+                tuple(bp.get('bans') or ()),
+                tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
+                      for s in (bp.get('myTeam') or ())),
+                tuple((s.get('slot'), s.get('championId'), s.get('locked'))
+                      for s in (bp.get('theirTeam') or ())),
+            )
         key = (p['heroId'], p['hero'],
                d.get('initialSelectionPending'),d.get('opponentsVisible'),tuple(d.get('initialChoices') or ()),
                tuple(d.get('bench') or ()),
                tuple((t.get('cellId'), t.get('championId'), t.get('isSelf')) for t in (d.get('team') or ())),
+               d.get('queueId'),
+               bp_key,
                self.source)
         if key == self.key:
             return None
@@ -912,6 +968,8 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                       'level': None, 'source': cst.source}
                 if cst.draft:
                     hb['draft'] = cst.draft
+                    if cst.draft.get('queueId'):
+                        hb['queueId'] = cst.draft['queueId']
                 emit(hb)
             # 还在选人、英雄没换：不落盘，也绝不能往下走去 fetch 发一条 offline
             time.sleep(interval)
@@ -947,12 +1005,18 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                 sm.loading_roster, next_roster_poll = None, 0.0
         evs = sm.feed(s)
         wrote = False
+        active_queue_id = None
+        if sm.state in (LOADING, WAITING, IN_GAME, DEATH):
+            qinfo = lcu_queue_info(min_gap=5.0, timeout=0.6)
+            active_queue_id = qinfo.get('queueId')
         for kind, payload in evs:
             fresh = (now - last_write) >= heartbeat
             if (kind == 'state' or fresh or payload.get('state') != last_state or payload.get('gameMode') != last_mode
                     or payload.get('inventoryIds') != last_inventory
                     or payload.get('loadingRoster') != last_roster):
                 payload = dict(payload, wall=round(now, 3), source='lcu2999')
+                if active_queue_id and 'queueId' not in payload:
+                    payload['queueId'] = active_queue_id
                 emit(payload, confirmed_lobby)
                 wrote = True
                 if kind == 'state':
@@ -961,6 +1025,10 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         # 没有事件时也按心跳写一行, 让下游能判断「活着但没对局」
         if not wrote and (now - last_write) >= heartbeat:
             payload = {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': 'lcu2999'}
+            if active_queue_id:
+                payload['queueId'] = active_queue_id
+            if last_mode:
+                payload['gameMode'] = last_mode
             emit(payload, confirmed_lobby)
         time.sleep(interval)
 

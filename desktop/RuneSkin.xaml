@@ -590,6 +590,24 @@ SOFTWARE.
          <TextBlock x:Name="LoadingExample" Margin="257,0,50,0" Style="{StaticResource SettingsCopy}" Visibility="Collapsed" VerticalAlignment="Center"/>
          <CheckBox x:Name="LoadingStats" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="加载页胜率与位次"/>
         </Grid>
+        <Border Style="{StaticResource SettingsRule}" Margin="0,10,0,15"/>
+        <TextBlock Text="排位辅助（只读）" Style="{StaticResource SettingsTitle}"/>
+        <Grid Height="44" Margin="0,6,0,0">
+         <TextBlock Text="BP 外侧 Top 3 Counter 提示" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedBpCounter" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="排位 BP 外侧 Top 3 Counter 提示"/>
+        </Grid>
+        <Grid Height="40">
+         <TextBlock Text="Counter 数据源" VerticalAlignment="Center" Style="{StaticResource SettingsValue}"/>
+         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <Button x:Name="CounterSrcDual" Content="双源校验" Style="{StaticResource EffectChoice}"/>
+          <Button x:Name="CounterSrcQq101" Content="国服 101" Style="{StaticResource EffectChoice}" Margin="10,0"/>
+          <Button x:Name="CounterSrcOpgg" Content="OP.GG" Style="{StaticResource EffectChoice}"/>
+         </StackPanel>
+        </Grid>
+        <Grid Height="44">
+         <TextBlock Text="本地只读排位查战绩（不破匿名）" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <CheckBox x:Name="RankedStats" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="本地只读排位查战绩"/>
+        </Grid>
        </StackPanel>
        <StackPanel x:Name="ChoiceGroup" Visibility="Collapsed">
         <Grid Height="36">

@@ -1,0 +1,389 @@
+"""Offline unit tests for strictly read-only local LCU ranked stats queries.
+
+Covers:
+  - Read-only loopback & endpoint allowlist enforcement (anti-ban redlines)
+  - Queue 420 Solo/Duo anonymity vs Queue 440 Flex non-anonymous teammate queries
+  - Loading / InProgress 10-player queries (including Solo/Duo 420)
+  - Ranked stats & match history parsing (filtering ranked queues, remakes, KDA, champ WR, streaks)
+  - Per-PUUID TTL cache, concurrency cap (2..4), 403/404/429 silent degradation & backoff
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+
+import ranked_stats as rs
+
+
+PUUID_A = '11111111-1111-1111-1111-111111111111'
+PUUID_B = '22222222-2222-2222-2222-222222222222'
+PUUID_C = '33333333-3333-3333-3333-333333333333'
+
+
+class _FakeJsonResponse:
+    def __init__(self, payload, status=200):
+        self.status = status
+        self._stream = io.BytesIO(json.dumps(payload).encode('utf-8'))
+
+    def read(self, *args):
+        return self._stream.read(*args)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _FakeOpener:
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls = []
+        self.lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+
+    def open(self, req, timeout=1.5):
+        with self.lock:
+            self.calls.append((req.get_method(), req.full_url))
+            self.active += 1
+            if self.active > self.max_active:
+                self.max_active = self.active
+        try:
+            return self._handler(req)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+class RankedStatsAntiBanAndLogicTests(unittest.TestCase):
+    def test_readonly_url_and_method_allowlist_enforced(self):
+        # Allowed read-only local GETs
+        for ok_url in (
+            f'https://127.0.0.1:54321/lol-ranked/v1/ranked-stats/{PUUID_A}',
+            f'https://127.0.0.1:54321/lol-match-history/v1/products/lol/{PUUID_A}/matches?begIndex=0&endIndex=19',
+            'https://127.0.0.1:54321/lol-gameflow/v1/session',
+            'https://127.0.0.1:54321/lol-champ-select/v1/session',
+            'https://127.0.0.1:2999/liveclientdata/playerlist',
+        ):
+            self.assertEqual(rs.validate_local_readonly_url(ok_url, 'GET'), ok_url)
+
+        # Forbidden write methods
+        for bad_method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            with self.assertRaises(ValueError):
+                rs.validate_local_readonly_url('https://127.0.0.1:54321/lol-gameflow/v1/session', bad_method)
+
+        # Forbidden hosts, schemes, deanonymization / chat / action endpoints
+        for bad_url in (
+            'http://127.0.0.1:54321/lol-gameflow/v1/session',
+            'https://evil.example.com/lol-gameflow/v1/session',
+            'https://riot:secret@127.0.0.1:54321/lol-gameflow/v1/session',
+            'https://127.0.0.1:54321/chat/v5/participants/champ-select',
+            'https://127.0.0.1:54321/lol-matchmaking/v1/ready-check/accept',
+            'https://127.0.0.1:54321/lol-champ-select/v1/session/actions/1',
+            'https://127.0.0.1:54321/lol-gameflow/v1/session/../../chat/v5/participants',
+            'https://127.0.0.1:54321/lol-ranked/v1/ranked-stats/%2e%2e/%2e%2e/chat/v5/participants',
+            'https://127.0.0.1:54321/lol-ranked/v1/ranked-stats/%252e%252e/chat',
+            'https://127.0.0.1:54321/lol-ranked/v1/ranked-stats/foo%2fbar',
+        ):
+            with self.assertRaises(ValueError, msg=bad_url):
+                rs.validate_local_readonly_url(bad_url, 'GET')
+
+    def test_solo_duo_champ_select_strictly_anonymous_while_flex_queries_teammates(self):
+        opener = _FakeOpener(lambda req: _FakeJsonResponse({}))
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener,
+            jitter_range=(0.0, 0.0),
+        )
+        # Queue 420 Solo/Duo: must NOT make any HTTP call!
+        solo = client.query_champ_select(
+            session={'localPlayerCellId': 0, 'myTeam': [{'cellId': 0, 'puuid': PUUID_A, 'championId': 157}]},
+            queue_id=420,
+        )
+        self.assertTrue(solo['anonymous'])
+        self.assertEqual(solo['allies'], [])
+        self.assertEqual(opener.calls, [])
+
+        # Queue 440 Flex: queries teammates cleanly!
+        def flex_handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_FLEX_SR': {'tier': 'EMERALD', 'division': 'II', 'leaguePoints': 48, 'wins': 32, 'losses': 24},
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse({'games': {'games': []}})
+            raise AssertionError(req.full_url)
+
+        opener2 = _FakeOpener(flex_handler)
+        client2 = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener2,
+            jitter_range=(0.0, 0.0),
+        )
+        flex = client2.query_champ_select(
+            session={'localPlayerCellId': 0, 'myTeam': [{'cellId': 0, 'puuid': PUUID_A, 'championId': 157}]},
+            queue_id=440,
+        )
+        self.assertFalse(flex['anonymous'])
+        self.assertEqual(len(flex['allies']), 1)
+        self.assertEqual(flex['allies'][0]['tierLabel'], '翡翠II 48LP')
+        self.assertTrue(all(method == 'GET' for method, _ in opener2.calls))
+
+    def test_match_history_filters_ranked_remakes_and_computes_kda_champ_wr_and_streak(self):
+        raw_history = {
+            'games': {
+                'games': [
+                    # Ranked 420 win #1 (newest) on Yasuo (157)
+                    {'queueId': 420, 'gameCreation': 5000, 'gameDuration': 1800,
+                     'participants': [{'championId': 157, 'stats': {'win': True, 'kills': 10, 'deaths': 2, 'assists': 6}}]},
+                    # Remake (<240s) -> MUST be ignored!
+                    {'queueId': 420, 'gameCreation': 4500, 'gameDuration': 185,
+                     'participants': [{'championId': 157, 'stats': {'win': False, 'kills': 0, 'deaths': 0, 'assists': 0}}]},
+                    # ARAM (450) -> MUST be ignored!
+                    {'queueId': 450, 'gameCreation': 4200, 'gameDuration': 1100,
+                     'participants': [{'championId': 157, 'stats': {'win': False, 'kills': 1, 'deaths': 9, 'assists': 2}}]},
+                    # Ranked 440 win #2 on Yasuo (157)
+                    {'queueId': 440, 'gameCreation': 4000, 'gameDuration': 1700,
+                     'participants': [{'championId': 157, 'stats': {'win': True, 'kills': 8, 'deaths': 4, 'assists': 8}}]},
+                    # Ranked 420 win #3 on Yone (777)
+                    {'queueId': 420, 'gameCreation': 3000, 'gameDuration': 1600,
+                     'participants': [{'championId': 777, 'stats': {'win': True, 'kills': 6, 'deaths': 2, 'assists': 6}}]},
+                    # Ranked 420 loss #4 on Yasuo (157) -> breaks streak at 3 wins
+                    {'queueId': 420, 'gameCreation': 2000, 'gameDuration': 1900,
+                     'participants': [{'championId': 157, 'stats': {'win': False, 'kills': 4, 'deaths': 4, 'assists': 4}}]},
+                ]
+            }
+        }
+        summary = rs.parse_match_history_response(raw_history, PUUID_A, champion_id=157)
+        self.assertEqual(summary['recentGames'], 4)
+        self.assertEqual(summary['recentWins'], 3)
+        self.assertAlmostEqual(summary['recentWinRate'], 0.75, places=4)
+        # Total K=28, D=12, A=24 -> KDA = (28+24)/12 = 4.33
+        self.assertAlmostEqual(summary['kda'], 4.33, places=2)
+        # Yasuo (157): 3 games, 2 wins -> 66.67%
+        self.assertEqual(summary['champGames'], 3)
+        self.assertEqual(summary['champWins'], 2)
+        self.assertAlmostEqual(summary['champWinRate'], 2 / 3, places=4)
+        self.assertEqual(summary['streakKind'], 'win')
+        self.assertEqual(summary['streakCount'], 3)
+        self.assertEqual(summary['streakTag'], '3连胜')
+
+    def test_ttl_cache_concurrency_cap_and_403_404_429_degradation(self):
+        now = [100.0]
+
+        def handler(req):
+            if PUUID_A in req.full_url:
+                time.sleep(0.02)
+                if '/lol-ranked/' in req.full_url:
+                    return _FakeJsonResponse({
+                        'queueMap': {'RANKED_SOLO_5x5': {'tier': 'DIAMOND', 'division': 'IV', 'leaguePoints': 12, 'wins': 50, 'losses': 40}}
+                    })
+                return _FakeJsonResponse({'games': {'games': [
+                    {'queueId': 420, 'gameCreation': 1000, 'gameDuration': 1500,
+                     'participants': [{'championId': 157, 'stats': {'win': True, 'kills': 9, 'deaths': 3, 'assists': 6}}]},
+                ]}})
+            if PUUID_B in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+            if PUUID_C in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 429, 'Too Many Requests', {}, None)
+            # Other synthetic PUUIDs for concurrency test
+            time.sleep(0.02)
+            if '/lol-ranked/' in req.full_url:
+                return _FakeJsonResponse({'queueMap': {'RANKED_SOLO_5x5': {'tier': 'GOLD', 'division': 'I', 'leaguePoints': 5, 'wins': 10, 'losses': 10}}})
+            return _FakeJsonResponse({'games': {'games': []}})
+
+        opener = _FakeOpener(handler)
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener,
+            max_workers=3,
+            success_ttl=600.0,
+            negative_ttl=300.0,
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+        )
+
+        # 1. Query PUUID_A, then re-query with a different championId -> hits TTL cache, 0 extra requests!
+        first = client.query_player(puuid=PUUID_A, champion_id=157, queue_id=420)
+        self.assertEqual(first['status'], 'ok')
+        self.assertEqual(first['champGames'], 1)
+        calls_after_first = len(opener.calls)
+        second = client.query_player(puuid=PUUID_A, champion_id=777, queue_id=420)
+        self.assertEqual(len(opener.calls), calls_after_first)
+        self.assertEqual(second['champGames'], 0)
+
+        # 2. 403 Forbidden -> silent degradation to '隐藏/暂无' and negative TTL cached (no retry storm).
+        hidden = client.query_player(puuid=PUUID_B, champion_id=157, queue_id=420)
+        self.assertEqual(hidden['status'], 'hidden')
+        self.assertEqual(hidden['tierLabel'], '隐藏/暂无')
+        calls_after_403 = len(opener.calls)
+        hidden_again = client.query_player(puuid=PUUID_B, champion_id=157, queue_id=420)
+        self.assertEqual(hidden_again['status'], 'hidden')
+        self.assertEqual(len(opener.calls), calls_after_403)
+
+        # 3. 10-player batch in Loading/InProgress (Solo 420) respects concurrency cap <= 3!
+        gameflow = {
+            'phase': 'GameStart',
+            'gameData': {
+                'queue': {'id': 420, 'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'},
+                'teamOne': [{'puuid': f'aaaa0000-0000-0000-0000-00000000000{i}', 'championId': 10 + i} for i in range(5)],
+                'teamTwo': [{'puuid': f'bbbb0000-0000-0000-0000-00000000000{i}', 'championId': 20 + i} for i in range(5)],
+            },
+        }
+        match_res = client.query_match(gameflow_session=gameflow, live_playerlist=[], self_champion_id=10)
+        self.assertEqual(len(match_res['teamOne']), 5)
+        self.assertEqual(len(match_res['teamTwo']), 5)
+        self.assertLessEqual(opener.max_active, 3)
+
+        # 4. 429 triggers backoff window -> subsequent requests degrade immediately without hitting opener.
+        throttled = client.query_player(puuid=PUUID_C, champion_id=157, queue_id=420)
+        self.assertEqual(throttled['status'], 'hidden')
+        calls_after_429 = len(opener.calls)
+        next_call = client.query_player(puuid='99999999-9999-9999-9999-999999999999', champion_id=157, queue_id=420)
+        self.assertEqual(next_call['status'], 'hidden')
+        self.assertEqual(len(opener.calls), calls_after_429)
+
+    def test_m2_extract_participant_direct_puuid_and_no_wrong_fallback(self):
+        game_multi = {
+            'queueId': 420,
+            'gameCreation': 6000,
+            'gameDuration': 1500,
+            'participants': [
+                {'puuid': PUUID_B, 'championId': 64, 'stats': {'win': False, 'kills': 0, 'deaths': 10, 'assists': 0}},
+                {'puuid': PUUID_A, 'championId': 157, 'stats': {'win': True, 'kills': 12, 'deaths': 2, 'assists': 8}},
+            ],
+        }
+        summary = rs.parse_match_history_response({'games': {'games': [game_multi]}}, PUUID_A, champion_id=157)
+        self.assertEqual(summary['recentGames'], 1)
+        self.assertEqual(summary['recentWins'], 1)
+
+        # When PUUID_C is absent from a 2-participant game, must NOT fall back to participants[0]!
+        summary_missing = rs.parse_match_history_response({'games': {'games': [game_multi]}}, PUUID_C, champion_id=64)
+        self.assertEqual(summary_missing['recentGames'], 0)
+
+    def test_b3_service_retries_empty_roster_instead_of_locking_forever(self):
+        class _FlakyClient:
+            def __init__(self):
+                self.match_calls = 0
+                self.cs_calls = 0
+
+            def query_match(self, self_champion_id=None):
+                self.match_calls += 1
+                if self.match_calls == 1:
+                    return {'phase': 'match', 'queueId': 420, 'isRanked': True, 'teamOne': [], 'teamTwo': [], 'byChampionId': {}}
+                return {
+                    'phase': 'match', 'queueId': 420, 'isRanked': True,
+                    'teamOne': [{'championId': 157, 'status': 'ok', 'tierLabel': '翡翠II 10LP'}],
+                    'teamTwo': [], 'byChampionId': {},
+                }
+
+            def query_champ_select(self, queue_id=None):
+                self.cs_calls += 1
+                if self.cs_calls == 1:
+                    return {'phase': 'champ_select', 'queueId': 440, 'anonymous': False, 'allies': []}
+                return {
+                    'phase': 'champ_select', 'queueId': 440, 'anonymous': False,
+                    'allies': [{'championId': 157, 'status': 'ok', 'tierLabel': '黄金I 50LP'}],
+                }
+
+        flaky = _FlakyClient()
+        svc = rs.RankedStatsService(client=flaky)
+        try:
+            # 1. Match: first call returns empty -> must NOT lock _active_key, second call retries and succeeds!
+            svc.request_match(('match', 1), min_interval=0.0)
+            time.sleep(0.05)
+            self.assertIsNone(svc.current())
+            svc.request_match(('match', 1), min_interval=0.0)
+            time.sleep(0.05)
+            self.assertEqual(flaky.match_calls, 2)
+            self.assertEqual(len(svc.current()['teamOne']), 1)
+
+            # 2. Flex ChampSelect: first call returns empty allies -> retries and succeeds!
+            svc.reset()
+            svc.request_champ_select(440, ('cs', 1), min_interval=0.0)
+            time.sleep(0.05)
+            self.assertIsNone(svc.current())
+            svc.request_champ_select(440, ('cs', 1), min_interval=0.0)
+            time.sleep(0.05)
+            self.assertEqual(flaky.cs_calls, 2)
+            self.assertEqual(len(svc.current()['allies']), 1)
+        finally:
+            svc.close()
+
+    def test_i4_credentials_serialized_and_rediscovered_on_refused_or_401(self):
+        now = [100.0]
+        cred_lock_check = threading.Lock()
+        cred_active = [0]
+        cred_max_active = [0]
+        port_state = [('11111', 'old-tok')]
+        force_calls = []
+
+        def fake_creds(force=False):
+            with cred_lock_check:
+                cred_active[0] += 1
+                cred_max_active[0] = max(cred_max_active[0], cred_active[0])
+            try:
+                time.sleep(0.01)
+                if force:
+                    force_calls.append(now[0])
+                    port_state[0] = ('22222', 'new-tok')
+                return port_state[0]
+            finally:
+                with cred_lock_check:
+                    cred_active[0] -= 1
+
+        def handler(req):
+            if ':11111/' in req.full_url:
+                raise ConnectionRefusedError(10061, 'Connection refused')
+            if '/lol-ranked/' in req.full_url:
+                return _FakeJsonResponse({'queueMap': {'RANKED_SOLO_5x5': {'tier': 'PLATINUM', 'division': 'I', 'leaguePoints': 80, 'wins': 20, 'losses': 15}}})
+            return _FakeJsonResponse({'games': {'games': []}})
+
+        opener = _FakeOpener(handler)
+        client = rs.LocalRankedClient(
+            port_token_fn=fake_creds,
+            opener=opener,
+            max_workers=3,
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+        )
+        res = client.query_player(puuid=PUUID_A, champion_id=157, queue_id=420)
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(res['tierLabel'], '铂金I 80LP')
+        self.assertEqual(len(force_calls), 1)
+        self.assertEqual(cred_max_active[0], 1)
+
+        # HTTP 401 after another restart also rediscovers once cooldown passes.
+        now[0] += 10.0
+        port_state[0] = ('33333', 'expired-tok')
+
+        def handler_401(req):
+            if ':33333/' in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 401, 'Unauthorized', {}, None)
+            if '/lol-ranked/' in req.full_url:
+                return _FakeJsonResponse({'queueMap': {'RANKED_SOLO_5x5': {'tier': 'EMERALD', 'division': 'III', 'leaguePoints': 22, 'wins': 15, 'losses': 10}}})
+            return _FakeJsonResponse({'games': {'games': []}})
+
+        client._opener = _FakeOpener(handler_401)
+        res2 = client.query_player(puuid=PUUID_B, champion_id=157, queue_id=420)
+        self.assertEqual(res2['status'], 'ok')
+        self.assertEqual(res2['tierLabel'], '翡翠III 22LP')
+        self.assertEqual(len(force_calls), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

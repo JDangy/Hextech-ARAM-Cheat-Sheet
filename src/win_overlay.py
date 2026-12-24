@@ -743,7 +743,7 @@ class Panel:
         """
         anchor=getattr(self,'inline_anchor',None)
         if anchor is not None and (getattr(self,'target_kind','game')=='game'
-                                   or getattr(self,'view_kind',None) in ('draft','draft-bench','draft-right')):
+                                   or getattr(self,'view_kind',None) in ('draft','draft-bench','draft-right','ranked-bp-left','ranked-bp-right')):
             rect=getattr(self,'target_rect',None)
             if rect:return rect[0]+anchor[0],rect[1]+anchor[1]
         from overlay_policy import panel_position
@@ -912,7 +912,9 @@ class Panel:
         """盖在游戏上时每秒看一眼: 面板真的画出来了吗。连续两次看不到就停用, 不反复弹。"""
         # Draft bench readings are transparent lettering over the native portraits.
         # They deliberately have no solid panel background to sample.
-        if (getattr(self, 'view_kind', None) in ('status', 'draft-bench', 'draft-right','inline','choice-ranks','loading-reading') or not self.over_game
+        if (getattr(self, 'view_kind', None) in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks',
+                                                 'loading-reading', 'ranked-bp-left', 'ranked-bp-right',
+                                                 'ranked-loading', 'ranked-tab') or not self.over_game
                 or self.disabled or now < self.last_check or not HEAVY_WORK.allow()):
             return
         self.last_check = now + 1.0

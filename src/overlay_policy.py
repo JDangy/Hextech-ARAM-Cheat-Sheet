@@ -473,6 +473,8 @@ class DisplayPolicy:
         self.state, self.state_at = event, now
         if state != old.get('state'):self.suppressed=False
         if ((state, event.get('heroId')) != (old.get('state'), old.get('heroId'))
+            or event.get('queueId') != old.get('queueId')
+            or event.get('gameMode') != old.get('gameMode')
             or event.get('draft') != old.get('draft') or event.get('level') != old.get('level')
             or event.get('loadingRoster') != old.get('loadingRoster')
             or event.get('inventoryIds') != old.get('inventoryIds')

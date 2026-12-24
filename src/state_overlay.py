@@ -92,6 +92,10 @@ def build_event(ev):
         out['heldCoverage'] = ev.get('heldCoverage')
     if ev.get('draft') is not None:
         out['draft'] = ev.get('draft')
+    if ev.get('queueId') is not None:
+        out['queueId'] = ev.get('queueId')
+    if ev.get('gameMode') is not None:
+        out['gameMode'] = ev.get('gameMode')
     if loading:
         out['loadingRoster'] = ev.get('loadingRoster')
     return out

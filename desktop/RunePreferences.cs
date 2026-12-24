@@ -41,9 +41,14 @@ internal sealed partial class LeagueSkin {
         BindSwitch("DraftTeam",(s,v)=>s.team=v);
         BindSwitch("DraftRoutes",(s,v)=>s.routes=v);
         BindSwitch("LoadingStats",(s,v)=>s.loading=v);
+        BindSwitch("RankedBpCounter",(s,v)=>s.rankedBpCounter=v);
+        BindSwitch("RankedStats",(s,v)=>s.rankedStats=v);
         BindSwitch("TabStrip",(s,v)=>s.tab=v);
         BindSwitch("ShopPanel",(s,v)=>s.shop=v);
-        Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
+        Button("CounterSrcDual").Click+=delegate{ Change(s=>s.rankedCounterSource="dual"); };
+        Button("CounterSrcQq101").Click+=delegate{ Change(s=>s.rankedCounterSource="qq101"); };
+        Button("CounterSrcOpgg").Click+=delegate{ Change(s=>s.rankedCounterSource="opgg"); };
+        Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=s.rankedStats=s.rankedBpCounter=true;s.rankedCounterSource="dual";s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
         Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
         Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
         Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
@@ -116,6 +121,10 @@ internal sealed partial class LeagueSkin {
         Check("DraftRank").IsChecked=s.draftRankEnabled;
         Check("DraftTeam").IsChecked=s.team; Check("DraftRoutes").IsChecked=s.routes;
         Check("LoadingStats").IsChecked=s.loading; Check("TabStrip").IsChecked=s.tab; Check("ShopPanel").IsChecked=s.shop;
+        Check("RankedBpCounter").IsChecked=s.rankedBpCounter; Check("RankedStats").IsChecked=s.rankedStats;
+        SelectTag(Button("CounterSrcDual"),s.rankedCounterSource=="dual");
+        SelectTag(Button("CounterSrcQq101"),s.rankedCounterSource=="qq101");
+        SelectTag(Button("CounterSrcOpgg"),s.rankedCounterSource=="opgg");
         SelectTag(Button("FxFull"),s.effect=="full");SelectTag(Button("FxOff"),s.effect=="off");SelectTag(Button("FxStatic"),s.effect=="static");
         Volume.Value=s.volume;
         Volume.IsEnabled=Button("PlaySound").IsEnabled=s.recommendationSound;
