@@ -448,6 +448,11 @@ def find_game():
 class Panel:
     """一块一直存在、平时隐藏的分层窗口; show_image() 换图并贴到屏幕右上角。"""
 
+    _interactive = False
+    _on_click = None
+    _pressed_button = None
+    _pressed_action = None
+
     def __init__(self, mon, log_path=None, over_game=True, *, decorative=False, interactive=False, on_click=None):
         self.mon = mon
         self.log_path = log_path
@@ -562,13 +567,17 @@ class Panel:
 
     def hit_test_local(self, x, y):
         """Return matching interactive hotspot action name for local `(x, y)` pixels, or None."""
-        for action, (left, top, right, bottom) in self._interactive_hotspots.items():
+        hotspots = getattr(self, '_interactive_hotspots', None) or {}
+        for action, (left, top, right, bottom) in hotspots.items():
             if left <= x < right and top <= y < bottom:
                 return action
         return None
 
     def _emit_click(self, button, action):
-        self._click_events.append((button, action))
+        events = getattr(self, '_click_events', None)
+        if events is None:
+            events = self._click_events = []
+        events.append((button, action))
         if button == 'left':
             self._actions.append(action)
         cb = getattr(self, '_on_click', None)
@@ -595,7 +604,7 @@ class Panel:
                     u32.SetCapture(hwnd)
                 return 0
             if msg == WM_LBUTTONUP:
-                pressed = self._pressed == hwnd and self._pressed_button == 'left'
+                pressed = self._pressed == hwnd and getattr(self, '_pressed_button', None) in (None, 'left')
                 self._cancel_press()
                 action, (left, top, right, bottom) = self._controls[hwnd]
                 x = ctypes.c_short(lp & 0xffff).value
@@ -638,12 +647,12 @@ class Panel:
             return 0
         if msg == WM_MOUSEACTIVATE:
             return MA_NOACTIVATE
-        if self._interactive and hwnd == self.hwnd:
+        if getattr(self, '_interactive', False) and hwnd == self.hwnd:
             if (msg == WM_SETCURSOR and self.preserve_game_cursor and wp == hwnd
                     and (lp & 0xffff) == HTCLIENT and self._update_game_cursor(hwnd)):
                 return 1
             if msg == WM_NCHITTEST:
-                if not self._accepts_clicks() or not self._interactive_hotspots:
+                if not self._accepts_clicks() or not getattr(self, '_interactive_hotspots', None):
                     return HTTRANSPARENT
                 sx = ctypes.c_short(lp & 0xffff).value
                 sy = ctypes.c_short((lp >> 16) & 0xffff).value
@@ -701,7 +710,10 @@ class Panel:
 
     def take_click_events(self):
         """Drain `(button, action)` left/right click events on this panel."""
-        pending, self._click_events = self._click_events, []
+        events = getattr(self, '_click_events', None)
+        if not events:
+            return []
+        pending, self._click_events = events, []
         self._actions.clear()
         if not pending or not self._accepts_clicks():
             return []
@@ -752,7 +764,9 @@ class Panel:
     def _hide_controls(self):
         self._cancel_press()
         self._actions.clear()
-        self._click_events.clear()
+        events = getattr(self, '_click_events', None)
+        if events is not None:
+            events.clear()
         for hwnd in self._controls:
             u32.ShowWindow(hwnd, 0)
 
@@ -782,7 +796,7 @@ class Panel:
             right, bottom = min(width, right), min(height, bottom)
             if left < right and top < bottom:
                 regions[action] = left, top, right, bottom
-        if self._interactive:
+        if getattr(self, '_interactive', False):
             self._interactive_hotspots = regions
             return
         for hwnd, (action, old_rect) in list(self._controls.items()):
