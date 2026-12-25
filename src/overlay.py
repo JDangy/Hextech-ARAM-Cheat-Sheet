@@ -800,8 +800,9 @@ class Shower:
     def _ranked_stats_service(self):
         svc = getattr(self, 'ranked_stats', None)
         if svc is None:
-            from ranked_stats import RankedStatsService
-            svc = self.ranked_stats = RankedStatsService()
+            from ranked_stats import LocalRankedClient, RankedStatsService
+            client = LocalRankedClient(log_fn=log)
+            svc = self.ranked_stats = RankedStatsService(client=client)
         return svc
 
     def reset_ranked_stats(self):
@@ -813,7 +814,9 @@ class Shower:
         svc = getattr(self, 'ranked_ledger', None)
         if svc is None:
             from ranked_ledger import RankedLedgerService
-            client = self._ranked_stats_service().client
+            from ranked_stats import LocalRankedClient
+            # Isolate background ledger sync from real-time stats semaphore & backoff state.
+            client = LocalRankedClient(max_workers=1)
             svc = self.ranked_ledger = RankedLedgerService(client=client)
         return svc
 
@@ -1880,7 +1883,11 @@ class Shower:
         mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
         from ranked_stats import resolve_display_winrate
         stats_sig = tuple(
-            (s.get('status'), s.get('tierLabel'), resolve_display_winrate(s), s.get('streakTag'))
+            (
+                s.get('status'), s.get('tierLabel'), resolve_display_winrate(s),
+                s.get('kda'), s.get('streakTag'), s.get('premadeGroupId'), s.get('premadeLabel'),
+                s.get('archetypeTag'), bool(s.get('historyPending')),
+            )
             for s in (allies_stats or ())
         )
         open_sig = (open_menu['side'], open_menu['slot']) if isinstance(open_menu, dict) else None
@@ -2050,7 +2057,9 @@ class Shower:
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                resolve_display_winrate(p), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                resolve_display_winrate(p), p.get('kda'), p.get('streakTag'),
+                p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                bool(p.get('historyPending')),
             ) for p in side)
             for side in teams
         )
@@ -2285,8 +2294,9 @@ class Shower:
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                resolve_display_winrate(p), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
-                p.get('itemGold'),
+                resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
+                p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                bool(p.get('historyPending')), p.get('itemGold'),
             ) for p in side)
             for side in (team_one, team_two)
         )

@@ -1006,7 +1006,7 @@ class BanOverlayMutualExclusionAndPackagingTests(unittest.TestCase):
             self.assertEqual(len(tl_calls), 30)
             svc.close()
 
-        # Verify overlay.Shower shares LocalRankedClient between RankedStatsService and RankedLedgerService
+        # Verify overlay.Shower isolates RankedLedgerService onto its own 1-worker LocalRankedClient
         stubs = {}
         for mod in ('cv2', 'mss', 'mss.exception', 'match_headliner'):
             if mod not in sys.modules:
@@ -1026,7 +1026,9 @@ class BanOverlayMutualExclusionAndPackagingTests(unittest.TestCase):
             sh.ranked_ledger = None
             st_svc = sh._ranked_stats_service()
             lg_svc = sh._ranked_ledger_service()
-            self.assertIs(lg_svc._client, st_svc.client)
+            self.assertIsNot(lg_svc._client, st_svc.client)
+            self.assertEqual(lg_svc._client.max_workers, 1)
+            self.assertIsNotNone(st_svc.client.log_fn)
             st_svc.close()
             lg_svc.close()
 

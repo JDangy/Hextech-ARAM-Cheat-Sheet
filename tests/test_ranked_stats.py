@@ -1819,5 +1819,485 @@ class RankedLossesStrippedAndDisplayWinrateTests(unittest.TestCase):
             self.assertEqual(render_calls[1], (6300, 6300))
 
 
+class RankedMatchHistoryTimeoutRetryTests(unittest.TestCase):
+    @staticmethod
+    def _ranked_payload(tier='EMERALD', division='II', lp=55, wins=40, losses=32):
+        return {
+            'queueMap': {
+                'RANKED_SOLO_5x5': {
+                    'tier': tier, 'division': division, 'leaguePoints': lp,
+                    'wins': wins, 'losses': losses,
+                },
+            }
+        }
+
+    @staticmethod
+    def _history_games(puuid: str, champ_id: int, *, total: int = 12, champ_games: int = 8,
+                       wins: int = 8, shared_game_ids: tuple[int, ...] = (), lane: str = 'TOP',
+                       string_champ_id: bool = False):
+        games = []
+        for idx in range(total):
+            gid = shared_game_ids[idx] if idx < len(shared_game_ids) else (700000 + idx)
+            cid = champ_id if idx < champ_games else 86
+            games.append({
+                'gameId': gid,
+                'queueId': 420,
+                'gameCreation': 200000 - idx * 1000,
+                'gameDuration': 1800,
+                'participants': [{
+                    'puuid': puuid,
+                    'teamId': 100,
+                    'championId': str(cid) if string_champ_id else cid,
+                    'teamPosition': lane,
+                    'stats': {
+                        'win': idx < wins,
+                        'kills': 9 if idx < wins else 2,
+                        'deaths': 3,
+                        'assists': 6,
+                    },
+                }],
+            })
+        return {'games': {'games': games}}
+
+    def test_match_history_uses_independent_timeout_and_string_champion_id(self):
+        timeouts_by_path: list[tuple[str, float]] = []
+
+        class _TimeoutSpyOpener:
+            def open(self, req, timeout=None):
+                timeouts_by_path.append((req.full_url, float(timeout)))
+                if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                    return _FakeJsonResponse(RankedMatchHistoryTimeoutRetryTests._ranked_payload())
+                if '/lol-match-history/' in req.full_url:
+                    return _FakeJsonResponse(
+                        RankedMatchHistoryTimeoutRetryTests._history_games(
+                            PUUID_A, 157, total=10, champ_games=8, wins=7, lane='MIDDLE', string_champ_id=True,
+                        )
+                    )
+                raise AssertionError(req.full_url)
+
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'secret-tok-xyz'),
+            opener=_TimeoutSpyOpener(),
+            timeout=1.5,
+            match_history_timeout=4.5,
+            jitter_range=(0.0, 0.0),
+        )
+        res = client.query_player(puuid=PUUID_A, champion_id=157, queue_id=420, position='middle')
+        self.assertEqual(res['status'], 'ok')
+        self.assertFalse(res['historyPending'])
+        self.assertEqual(res['historyStatus'], 200)
+        # String championId '157' parsed cleanly into int -> champGames=8 & archetypeTag='绝活'
+        self.assertEqual(res['champGames'], 8)
+        self.assertEqual(res['archetypeTag'], '绝活')
+
+        ranked_timeouts = [t for url, t in timeouts_by_path if '/lol-ranked/' in url]
+        history_timeouts = [t for url, t in timeouts_by_path if '/lol-match-history/' in url]
+        self.assertEqual(ranked_timeouts, [1.5])
+        self.assertEqual(history_timeouts, [4.5])
+
+        # fetch_match_history_raw also uses match_history_timeout
+        timeouts_by_path.clear()
+        raw = client.fetch_match_history_raw(PUUID_A, beg_index=0, end_index=5)
+        self.assertIsInstance(raw, dict)
+        self.assertEqual([t for _, t in timeouts_by_path], [4.5])
+
+    def test_transient_match_history_failures_never_poison_600s_cache_while_403_does_not_retry(self):
+        now = [100.0]
+        p_timeout = '10000000-0000-0000-0000-000000000001'
+        p_503 = '10000000-0000-0000-0000-000000000002'
+        p_429 = '10000000-0000-0000-0000-000000000003'
+        p_403 = '10000000-0000-0000-0000-000000000004'
+        fail_mode = {p_timeout: 'timeout', p_503: '503', p_429: '429', p_403: '403'}
+
+        def handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse(self._ranked_payload(tier='DIAMOND', division='III', lp=42))
+            if '/lol-match-history/' in req.full_url:
+                for p, mode in fail_mode.items():
+                    if p in req.full_url:
+                        if mode == 'timeout':
+                            raise TimeoutError('match-history timed out')
+                        if mode == '503':
+                            raise urllib.error.HTTPError(req.full_url, 503, 'Service Unavailable', {}, None)
+                        if mode == '429':
+                            raise urllib.error.HTTPError(req.full_url, 429, 'Too Many Requests', {}, None)
+                        if mode == '403':
+                            raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+                        return _FakeJsonResponse(self._history_games(p, 122, total=10, champ_games=7, wins=6))
+            raise AssertionError(req.full_url)
+
+        opener = _FakeOpener(handler)
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener,
+            success_ttl=600.0,
+            history_denied_ttl=120.0,
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+        )
+
+        # 1. Timeout (m_status=0): keeps tier/LP, marks historyPending=True, NEVER writes _puuid_cache!
+        r_to = client.query_player(puuid=p_timeout, champion_id=122, queue_id=420, position='top')
+        self.assertEqual(r_to['status'], 'ok')
+        self.assertEqual(r_to['tierLabel'], '钻石III 42LP')
+        self.assertTrue(r_to['historyPending'])
+        self.assertEqual(r_to['historyStatus'], 0)
+        self.assertNotIn(p_timeout, client._puuid_cache)
+
+        # 2. HTTP 503: keeps tier/LP, marks historyPending=True, NEVER writes _puuid_cache!
+        r_503 = client.query_player(puuid=p_503, champion_id=122, queue_id=420, position='top')
+        self.assertEqual(r_503['status'], 'ok')
+        self.assertEqual(r_503['tierLabel'], '钻石III 42LP')
+        self.assertTrue(r_503['historyPending'])
+        self.assertEqual(r_503['historyStatus'], 503)
+        self.assertNotIn(p_503, client._puuid_cache)
+
+        # 3. HTTP 429 on match-history: keeps tier/LP, marks historyPending=True, NEVER writes _puuid_cache!
+        r_429 = client.query_player(puuid=p_429, champion_id=122, queue_id=420, position='top')
+        self.assertEqual(r_429['status'], 'ok')
+        self.assertEqual(r_429['tierLabel'], '钻石III 42LP')
+        self.assertTrue(r_429['historyPending'])
+        self.assertEqual(r_429['historyStatus'], 429)
+        self.assertNotIn(p_429, client._puuid_cache)
+
+        # Advance past 429 backoff
+        now[0] += 10.0
+
+        # 4. HTTP 403 on match-history: confirmed private -> historyPending=False, cached for 120s (no retry storm)!
+        r_403 = client.query_player(puuid=p_403, champion_id=122, queue_id=420, position='top')
+        self.assertEqual(r_403['status'], 'ok')
+        self.assertEqual(r_403['tierLabel'], '钻石III 42LP')
+        self.assertFalse(r_403['historyPending'])
+        self.assertEqual(r_403['historyStatus'], 403)
+        self.assertIn(p_403, client._puuid_cache)
+        self.assertAlmostEqual(client._puuid_cache[p_403][0], now[0] + 120.0, places=2)
+        calls_before = len(opener.calls)
+        r_403_again = client.query_player(puuid=p_403, champion_id=122, queue_id=420, position='top')
+        self.assertFalse(r_403_again['historyPending'])
+        self.assertEqual(len(opener.calls), calls_before)
+
+        # 5. Once transient failures recover, re-querying immediately succeeds and populates KDA + 绝活!
+        fail_mode[p_timeout] = 'ok'
+        r_to_ok = client.query_player(puuid=p_timeout, champion_id=122, queue_id=420, position='top')
+        self.assertFalse(r_to_ok['historyPending'])
+        self.assertEqual(r_to_ok['historyStatus'], 200)
+        self.assertIsNotNone(r_to_ok['kda'])
+        self.assertEqual(r_to_ok['archetypeTag'], '绝活')
+        self.assertIn(p_timeout, client._puuid_cache)
+
+    def test_service_bounded_match_retry_recovers_kda_archetypes_premade_and_logs_sanitized_summary(self):
+        now = [100.0]
+        p_ok = 'aaaa1000-0000-0000-0000-000000000001'
+        p_rec1 = 'aaaa1000-0000-0000-0000-000000000002'  # times out round 1, recovers retry 1 -> 绝活 + 双排 with p_ok
+        p_rec2 = 'aaaa1000-0000-0000-0000-000000000003'  # 503 round 1, recovers retry 1 -> 首秀
+        p_403 = 'aaaa1000-0000-0000-0000-000000000004'   # 403 -> never retried
+        p_stuck = 'aaaa1000-0000-0000-0000-000000000005' # always times out -> stops after max 2 retries
+        secret_tok = 'SUPER-SECRET-LCU-TOKEN-9999'
+
+        hist_calls: dict[str, int] = {p: 0 for p in (p_ok, p_rec1, p_rec2, p_403, p_stuck)}
+        ranked_calls: dict[str, int] = {p: 0 for p in (p_ok, p_rec1, p_rec2, p_403, p_stuck)}
+        log_lines: list[str] = []
+
+        gameflow = {
+            'phase': 'InProgress',
+            'gameData': {
+                'queue': {'id': 420, 'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'},
+                'teamOne': [
+                    {'puuid': p_ok, 'championId': 64, 'selectedPosition': 'JUNGLE'},
+                    {'puuid': p_rec1, 'championId': 122, 'selectedPosition': 'TOP'},
+                    {'puuid': p_rec2, 'championId': 103, 'selectedPosition': 'MIDDLE'},
+                    {'puuid': p_403, 'championId': 222, 'selectedPosition': 'BOTTOM'},
+                    {'puuid': p_stuck, 'championId': 412, 'selectedPosition': 'UTILITY'},
+                ],
+                'teamTwo': [],
+            },
+        }
+
+        def handler(req):
+            if '/lol-gameflow/v1/session' in req.full_url:
+                return _FakeJsonResponse(gameflow)
+            if '/liveclientdata/playerlist' in req.full_url:
+                return _FakeJsonResponse([])
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                for p in ranked_calls:
+                    if p in req.full_url:
+                        ranked_calls[p] += 1
+                return _FakeJsonResponse(self._ranked_payload(tier='PLATINUM', division='I', lp=66, wins=35, losses=0))
+            if '/lol-match-history/' in req.full_url:
+                for p in hist_calls:
+                    if p in req.full_url:
+                        hist_calls[p] += 1
+                        c = hist_calls[p]
+                        if p == p_ok:
+                            return _FakeJsonResponse(
+                                self._history_games(p, 64, total=10, champ_games=2, wins=6,
+                                                    shared_game_ids=(91001, 91002, 91003), lane='JUNGLE')
+                            )
+                        if p == p_rec1:
+                            if c == 1:
+                                raise TimeoutError('transient timeout')
+                            return _FakeJsonResponse(
+                                self._history_games(p, 122, total=10, champ_games=8, wins=7,
+                                                    shared_game_ids=(91001, 91002, 91003), lane='TOP')
+                            )
+                        if p == p_rec2:
+                            if c == 1:
+                                raise urllib.error.HTTPError(req.full_url, 503, 'Service Unavailable', {}, None)
+                            # 10 middle games on champion 86 -> 0 games on current Ahri(103) -> 首秀
+                            return _FakeJsonResponse(
+                                self._history_games(p, 103, total=10, champ_games=0, wins=5, lane='MIDDLE')
+                            )
+                        if p == p_403:
+                            raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+                        if p == p_stuck:
+                            raise TimeoutError('persistent timeout')
+            raise AssertionError(req.full_url)
+
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', secret_tok),
+            opener=_FakeOpener(handler),
+            max_workers=2,
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+            log_fn=log_lines.append,
+        )
+        svc = rs.RankedStatsService(
+            client=client,
+            retry_delays=(8.0, 20.0),
+            clock=lambda: now[0],
+        )
+        try:
+            # Round 1: initial fetch publishes snapshot immediately with tiers intact and 3 pending players
+            svc.request_match(('m', 1), self_champion_id=64, min_interval=0.0)
+            for _ in range(50):
+                if svc.current() is not None and not svc._in_flight:
+                    break
+                time.sleep(0.01)
+            snap1 = svc.current()
+            self.assertIsNotNone(snap1)
+            by_p = {r['puuid']: r for r in snap1['teamOne']}
+            self.assertEqual(by_p[p_rec1]['tierLabel'], '铂金I 66LP')
+            self.assertTrue(by_p[p_rec1]['historyPending'])
+            self.assertIsNone(by_p[p_rec1]['kda'])
+            self.assertIsNone(by_p[p_rec1]['archetypeTag'])
+            self.assertEqual(by_p[p_ok]['premadeLabel'], '')
+            self.assertFalse(by_p[p_403]['historyPending'])
+
+            # Before 8s retry delay -> does NOT launch retry yet
+            now[0] += 5.0
+            svc.request_match(('m', 1), self_champion_id=64, min_interval=0.0)
+            time.sleep(0.02)
+            self.assertEqual(hist_calls[p_rec1], 1)
+
+            # Past 8s delay -> Retry 1 runs ONLY for the 3 pending players (0 extra calls for p_ok/p_403, 0 extra ranked!)
+            now[0] += 4.0
+            svc.request_match(('m', 1), self_champion_id=64, min_interval=0.0)
+            for _ in range(50):
+                if not svc._in_flight and hist_calls[p_rec1] >= 2:
+                    break
+                time.sleep(0.01)
+            snap2 = svc.current()
+            by_p2 = {r['puuid']: r for r in snap2['teamOne']}
+            self.assertFalse(by_p2[p_rec1]['historyPending'])
+            self.assertIsNotNone(by_p2[p_rec1]['kda'])
+            self.assertEqual(by_p2[p_rec1]['archetypeTag'], '绝活')
+            self.assertEqual(by_p2[p_rec1]['premadeLabel'], '双排')
+            self.assertEqual(by_p2[p_ok]['premadeLabel'], '双排')
+            self.assertEqual(by_p2[p_rec2]['archetypeTag'], '首秀')
+            self.assertFalse(by_p2[p_rec2]['historyPending'])
+            self.assertTrue(by_p2[p_stuck]['historyPending'])
+            # Already-resolved players (p_ok, p_403) were NOT re-queried; ranked-stats was NOT re-queried!
+            self.assertEqual(hist_calls[p_ok], 1)
+            self.assertEqual(hist_calls[p_403], 1)
+            self.assertTrue(all(v == 1 for v in ranked_calls.values()))
+
+            # Past 20s second retry delay -> Retry 2 runs ONLY for p_stuck
+            now[0] += 21.0
+            svc.request_match(('m', 1), self_champion_id=64, min_interval=0.0)
+            for _ in range(50):
+                if not svc._in_flight and hist_calls[p_stuck] >= 3:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(hist_calls[p_stuck], 3)
+            self.assertEqual(hist_calls[p_rec1], 2)
+
+            # Max 2 retries reached -> advancing clock 100s triggers ZERO additional retries!
+            now[0] += 100.0
+            svc.request_match(('m', 1), self_champion_id=64, min_interval=0.0)
+            time.sleep(0.03)
+            self.assertEqual(hist_calls[p_stuck], 3)
+
+            # Verify sanitized batch summary logs: 3 lines (initial + retry1 + retry2), zero sensitive leaks!
+            self.assertEqual(len(log_lines), 3)
+            self.assertIn('ranked200=5/5', log_lines[0])
+            self.assertIn('history200=1/5', log_lines[0])
+            self.assertIn('timeout=2', log_lines[0])
+            self.assertIn('h403=1', log_lines[0])
+            self.assertIn('err={503:1}', log_lines[0])
+            self.assertIn('pending=3', log_lines[0])
+            self.assertIn('match(补拉1)', log_lines[1])
+            self.assertIn('history200=3/5', log_lines[1])
+            self.assertIn('pending=1', log_lines[1])
+            self.assertIn('match(补拉2)', log_lines[2])
+            for line in log_lines:
+                self.assertNotIn(secret_tok, line)
+                for p in (p_ok, p_rec1, p_rec2, p_403, p_stuck):
+                    self.assertNotIn(p, line)
+        finally:
+            svc.close()
+
+    def test_bp_transient_timeout_recovers_in_bp_retry_and_never_poisons_match_phase(self):
+        now = [50.0]
+        p_ally = 'bbbb2000-0000-0000-0000-000000000001'
+        hist_attempts = [0]
+
+        cs_session = {
+            'localPlayerCellId': 0,
+            'myTeam': [
+                {'cellId': 0, 'puuid': p_ally, 'championId': 157, 'nameVisibilityType': 'VISIBLE'},
+            ],
+        }
+        gf_session = {
+            'phase': 'GameStart',
+            'gameData': {
+                'queue': {'id': 440, 'type': 'RANKED_FLEX_SR', 'gameMode': 'CLASSIC'},
+                'teamOne': [{'puuid': p_ally, 'championId': 157, 'selectedPosition': 'MIDDLE'}],
+                'teamTwo': [],
+            },
+        }
+
+        def handler(req):
+            if '/lol-champ-select/v1/session' in req.full_url:
+                return _FakeJsonResponse(cs_session)
+            if '/lol-gameflow/v1/session' in req.full_url:
+                return _FakeJsonResponse(gf_session)
+            if '/liveclientdata/playerlist' in req.full_url:
+                return _FakeJsonResponse([])
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse(self._ranked_payload(tier='GOLD', division='I', lp=88))
+            if '/lol-match-history/' in req.full_url:
+                hist_attempts[0] += 1
+                if hist_attempts[0] == 1:
+                    raise TimeoutError('BP transient timeout')
+                return _FakeJsonResponse(
+                    self._history_games(p_ally, 157, total=10, champ_games=7, wins=6, lane='MIDDLE')
+                )
+            raise AssertionError(req.full_url)
+
+        # Scenario A: BP times out -> enters match immediately -> match fetches clean history (no poison cache!)
+        client_a = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(handler),
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+        )
+        bp_res = client_a.query_champ_select(session=cs_session, queue_id=440)
+        self.assertTrue(bp_res['allies'][0]['historyPending'])
+        self.assertNotIn(p_ally, client_a._puuid_cache)
+        match_res = client_a.query_match(gameflow_session=gf_session, live_playerlist=[], self_puuid=p_ally)
+        self.assertFalse(match_res['teamOne'][0]['historyPending'])
+        self.assertEqual(match_res['teamOne'][0]['archetypeTag'], '绝活')
+        self.assertIsNotNone(match_res['teamOne'][0]['kda'])
+
+        # Scenario B: BP times out -> stays in BP -> bounded BP retry recovers history!
+        hist_attempts[0] = 0
+        client_b = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(handler),
+            jitter_range=(0.0, 0.0),
+            clock=lambda: now[0],
+            sleep=lambda _: None,
+        )
+        svc_b = rs.RankedStatsService(client=client_b, bp_retry_delays=(8.0, 20.0), clock=lambda: now[0])
+        try:
+            svc_b.request_champ_select(440, ('bp', 1), anonymous=False, min_interval=0.0)
+            for _ in range(50):
+                if svc_b.current() is not None and not svc_b._in_flight:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(svc_b.current()['allies'][0]['historyPending'])
+            now[0] += 9.0
+            svc_b.request_champ_select(440, ('bp', 1), anonymous=False, min_interval=0.0)
+            for _ in range(50):
+                if not svc_b._in_flight and not svc_b.current()['allies'][0]['historyPending']:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(svc_b.current()['allies'][0]['historyPending'])
+            self.assertEqual(svc_b.current()['allies'][0]['archetypeTag'], '绝活')
+        finally:
+            svc_b.close()
+
+    def test_overlay_tab_redraws_automatically_when_retry_completes_kda_and_archetype(self):
+        from unittest.mock import MagicMock, patch
+        import overlay as ov
+        import ranked_stats_views as rv
+
+        sh = ov.Shower.__new__(ov.Shower)
+        sh.settings = MagicMock(
+            ranked_stats_enabled=True,
+            ranked_mode_enabled=True,
+            ranked_spell_stopwatch_enabled=False,
+        )
+        fake_panel = MagicMock()
+        fake_panel.visible = True
+        fake_panel.show_decoration.return_value = True
+        sh.ranked_tab_panel = fake_panel
+        sh.ranked_tab_key = None
+        sh.ranked_bp_final_lanes = None
+        sh.ranked_loading_roster_cache = None
+        sh.hide_ranked_tab = MagicMock()
+        sh.hide_ranked_tab_timers = MagicMock()
+
+        snap_state = {
+            'cur': {
+                'phase': 'match', 'queueId': 420, 'isRanked': True,
+                'teamOne': [{
+                    'championId': 122, 'position': 'top', 'status': 'ok', 'tierLabel': '钻石III 42LP',
+                    'primaryRank': {'tier': 'DIAMOND', 'division': 'III', 'lp': 42, 'wins': 30, 'losses': 25, 'games': 55, 'winRate': 0.5455, 'lossesKnown': True},
+                    'kda': None, 'champGames': 0, 'champWinRate': None, 'streakTag': '',
+                    'premadeGroupId': None, 'premadeLabel': '', 'archetypeTag': None, 'historyPending': True,
+                }],
+                'teamTwo': [],
+            }
+        }
+        fake_svc = MagicMock()
+        fake_svc.request_match.side_effect = lambda *_a, **_kw: snap_state['cur']
+        fake_svc.request_live_item_gold.return_value = None
+        fake_svc.current_live_playerlist.return_value = None
+        sh._ranked_stats_service = lambda: fake_svc
+
+        owner = MagicMock(target_hwnd=2001, target_rect=(0, 0, 1920, 1080), mon={'left': 0, 'top': 0, 'width': 1920, 'height': 1080})
+        st = {'state': 'in_game', 'queueId': 420, 'heroId': 122, 'gameMode': 'CLASSIC'}
+
+        render_snapshots = []
+        orig_render = rv.render_tab_ranked_board
+
+        def _spy_render(t1, t2, *args, **kwargs):
+            render_snapshots.append((t1[0].get('kda'), t1[0].get('archetypeTag'), t1[0].get('historyPending')))
+            return orig_render(t1, t2, *args, **kwargs)
+
+        with patch('ranked_stats_views.render_tab_ranked_board', side_effect=_spy_render):
+            sh.refresh_ranked_tab(owner, st, True, True, fresh=True)
+            self.assertEqual(len(render_snapshots), 1)
+            self.assertEqual(render_snapshots[0], (None, None, True))
+            # Retry finishes and fills KDA + champGames (even if tier/season WR unchanged) -> MUST redraw!
+            snap_state['cur'] = {
+                'phase': 'match', 'queueId': 420, 'isRanked': True,
+                'teamOne': [{
+                    'championId': 122, 'position': 'top', 'status': 'ok', 'tierLabel': '钻石III 42LP',
+                    'primaryRank': {'tier': 'DIAMOND', 'division': 'III', 'lp': 42, 'wins': 30, 'losses': 25, 'games': 55, 'winRate': 0.5455, 'lossesKnown': True},
+                    'kda': 4.2, 'champGames': 9, 'champWinRate': 0.67, 'streakTag': '3连胜',
+                    'premadeGroupId': None, 'premadeLabel': '', 'archetypeTag': '绝活', 'historyPending': False,
+                }],
+                'teamTwo': [],
+            }
+            sh.refresh_ranked_tab(owner, st, True, True, fresh=True)
+            self.assertEqual(len(render_snapshots), 2)
+            self.assertEqual(render_snapshots[1], (4.2, '绝活', False))
+
+
 if __name__ == '__main__':
     unittest.main()
