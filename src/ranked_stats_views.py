@@ -63,6 +63,20 @@ _TIER_ZH = {
     'NONE': '未定级',
     '': '未定级',
 }
+_TIER_SHORT_ZH = {
+    'IRON': '铁',
+    'BRONZE': '铜',
+    'SILVER': '银',
+    'GOLD': '黄',
+    'PLATINUM': '铂',
+    'EMERALD': '翡',
+    'DIAMOND': '钻',
+    'MASTER': '大师',
+    'GRANDMASTER': '宗师',
+    'CHALLENGER': '王者',
+    'NONE': '未定级',
+    '': '未定级',
+}
 _APEX_TIERS = frozenset(('MASTER', 'GRANDMASTER', 'CHALLENGER'))
 
 # Native loading-screen readout palette (matches loading_card_readings.py frameless aesthetic)
@@ -488,28 +502,197 @@ def _gold_value_color(my_gold: int | None, opp_gold: int | None) -> tuple[int, i
     if opp_gold is not None:
         diff = my_gold - opp_gold
         if diff >= 300:
-            return hx.SEM_GOLD_LEAD          # Restrained warm antique gold for lane gold lead
+            return hx.SEM_GOLD_LEAD          # #F2D58B crisp warm gold for lane gold lead
         if diff <= -300:
-            return (142, 138, 128, 224)      # Quiet muted ash for trailing opponent
-    return (214, 206, 190, 245)
+            return hx.ARCH_COOL_WHITE        # #98AAB8 cool slate-white for trailing side
+    return hx.TEXT_IVORY
 
 
-def _draw_self_row_wash(image: Image.Image, x0: int, y0: int, width: int, height: int) -> None:
-    """Draw a soft horizontally-tapered obsidian-gold wash behind the local player's row (no hard box)."""
+def _format_tab_tier(player: dict[str, Any] | None) -> str:
+    """Compact low-noise tier label for Tab rows (e.g. `翡I 62`, `钻IV 28`, `大师 145`, `隐藏`)."""
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return '隐藏'
+    primary = player.get('primaryRank') or {}
+    if isinstance(primary, dict):
+        tier = str(primary.get('tier') or '').upper()
+        if tier and tier not in ('NONE', 'UNRANKED'):
+            short_zh = _TIER_SHORT_ZH.get(tier, tier)
+            div = '' if tier in _APEX_TIERS else str(primary.get('division') or '').upper()
+            if div in ('NA', 'NONE'):
+                div = ''
+            lp = primary.get('lp')
+            if not isinstance(lp, int):
+                lp = primary.get('leaguePoints')
+            if isinstance(lp, int) and lp >= 0:
+                return f'{short_zh}{div} {lp}'
+            return f'{short_zh}{div}'
+    raw = str(player.get('tierLabel') or '未定级').strip()
+    if raw.upper().endswith('LP'):
+        raw = raw[:-2].rstrip()
+    for full_zh, short_zh in (('黑铁', '铁'), ('青铜', '铜'), ('白银', '银'), ('黄金', '黄'),
+                              ('铂金', '铂'), ('翡翠', '翡'), ('钻石', '钻')):
+        if raw.startswith(full_zh):
+            raw = short_zh + raw[len(full_zh):]
+            break
+    return raw or '未定级'
+
+
+def _format_gold_diff_compact(diff_gold: int) -> str:
+    """Format signed equipment gold difference (e.g. `+3.1k`, `+0.7k`)."""
+    abs_g = abs(int(diff_gold))
+    if abs_g >= 200:
+        return f'+{abs_g / 1000.0:.1f}k'
+    return '0'
+
+
+def _draw_lead_arrow(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    fill: tuple[int, int, int, int],
+    *,
+    direction: str = 'left',
+) -> None:
+    """Draw a razor-sharp geometric Hextech directional triangle (avoids missing Unicode glyphs)."""
+    if direction == 'left':
+        pts = [(cx - half_w, cy), (cx + half_w, cy - half_h), (cx + half_w, cy + half_h)]
+    else:
+        pts = [(cx + half_w, cy), (cx - half_w, cy - half_h), (cx - half_w, cy + half_h)]
+    draw.polygon(pts, fill=fill)
+
+
+def _draw_centered_diff_with_arrow(
+    draw: ImageDraw.ImageDraw,
+    mid_x: float,
+    cy: float,
+    text: str,
+    size: int,
+    fill: tuple[int, int, int, int],
+    *,
+    direction: str,
+    scale: float,
+) -> float:
+    """Draw a centered gold-diff numeral flanked by a crisp geometric left/right lead arrow."""
+    tw = hx.measure_mixed(text, size, bold=True, numeric_ascii=True)
+    aw = max(4.5, 5.4 * scale)
+    ah = max(3.6, 4.3 * scale)
+    gap = max(4.0, 5.0 * scale)
+    total_w = aw + gap + tw
+    x0 = mid_x - total_w / 2.0
+    if direction == 'left':
+        _draw_lead_arrow(draw, x0 + aw / 2.0, cy, aw / 2.0, ah, fill, direction='left')
+        hx.draw_mixed_text(
+            draw, x0 + aw + gap, cy, text, size, fill,
+            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+    else:
+        hx.draw_mixed_text(
+            draw, x0, cy, text, size, fill,
+            bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        _draw_lead_arrow(draw, x0 + tw + gap + aw / 2.0, cy, aw / 2.0, ah, fill, direction='right')
+    return total_w
+
+
+def _draw_self_row_wash(
+    image: Image.Image,
+    x0: int,
+    y0: int,
+    width: int,
+    height: int,
+    *,
+    anchor_right: bool = False,
+) -> None:
+    """Draw a soft horizontally-tapered warm-gold wash behind the local player's row."""
     w = max(8, int(width))
     h = max(4, int(height))
     u = np.linspace(0.0, 1.0, w, dtype=np.float32)
-    # Strongest near left accent bar, dissolving smoothly toward right
-    alpha = (1.0 - (u ** 1.45) * 0.78) * 96.0
+    if anchor_right:
+        u = u[::-1]
+    alpha = (1.0 - (u ** 1.45) * 0.80) * 86.0
     arr = np.zeros((h, w, 4), dtype=np.uint8)
-    arr[:, :, 0] = 200
-    arr[:, :, 1] = 166
-    arr[:, :, 2] = 96
+    arr[:, :, 0] = 212
+    arr[:, :, 1] = 176
+    arr[:, :, 2] = 98
     arr[:, :, 3] = np.rint(np.clip(alpha, 0, 255)).astype(np.uint8)[None, :]
     image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (int(x0), int(y0)))
-    # Crisp 2px antique gold vertical accent on the far left of the row
     draw = ImageDraw.Draw(image)
-    draw.rectangle((x0, y0 + 2, x0 + 1, y0 + h - 3), fill=(*hx.GOLD_BRIGHT, 235))
+    bx = (x0 + w - 2) if anchor_right else x0
+    draw.rectangle((bx, y0 + 2, bx + 1, y0 + h - 3), fill=(*hx.GOLD_BRIGHT, 240))
+
+
+def _draw_axis_gold_bar(
+    image: Image.Image,
+    axis_edge_x: int,
+    y0: int,
+    height: int,
+    bar_len: int,
+    *,
+    grow_left: bool,
+    rgb: tuple[int, int, int],
+    max_alpha: int = 86,
+) -> None:
+    """Draw a translucent horizontal equipment-value proportion bar extending away from the center axis."""
+    w = max(0, int(bar_len))
+    h = max(4, int(height))
+    if w <= 2:
+        return
+    u = np.linspace(0.0, 1.0, w, dtype=np.float32)
+    # Strongest right next to the center axis, dissolving smoothly outward
+    fade = (u ** 0.72) if grow_left else ((1.0 - u) ** 0.72)
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[:, :, 0] = rgb[0]
+    arr[:, :, 1] = rgb[1]
+    arr[:, :, 2] = rgb[2]
+    arr[:, :, 3] = np.rint(np.clip((0.28 + 0.72 * fade) * max_alpha, 0, 255)).astype(np.uint8)[None, :]
+    x0 = int(axis_edge_x - w) if grow_left else int(axis_edge_x)
+    image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (x0, int(y0)))
+    # Crisp 2px vertical edge accent right on the center axis
+    draw = ImageDraw.Draw(image)
+    ex = (axis_edge_x - 2) if grow_left else axis_edge_x
+    draw.rectangle((ex, y0, ex + 1, y0 + h - 1), fill=(rgb[0], rgb[1], rgb[2], min(225, max_alpha + 110)))
+
+
+def _draw_team_gold_progress_bar(
+    image: Image.Image,
+    x0: int,
+    y0: int,
+    width: int,
+    height: int,
+    order_g: int,
+    chaos_g: int,
+) -> None:
+    """Draw the centered dual-tone team equipment proportion bar with a 50% gold center tick."""
+    w = max(24, int(width))
+    h = max(3, int(height))
+    tot = max(1, int(order_g) + int(chaos_g))
+    frac = max(0.10, min(0.90, float(order_g) / float(tot)))
+    split = max(2, min(w - 2, round(w * frac)))
+
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    # Left (Blue) gradient: deep cyan-blue -> bright aqua near split
+    t_l = np.linspace(0.0, 1.0, split, dtype=np.float32)
+    for ch, (c0, c1) in enumerate(zip((32, 108, 128), (82, 198, 208))):
+        arr[:, :split, ch] = np.rint(c0 + (c1 - c0) * (t_l ** 0.8)).astype(np.uint8)
+    arr[:, :split, 3] = 236
+
+    # Right (Red) gradient: bright coral near split -> deep crimson outward
+    rw = w - split
+    t_r = np.linspace(0.0, 1.0, rw, dtype=np.float32)
+    for ch, (c0, c1) in enumerate(zip((222, 112, 106), (118, 46, 48))):
+        arr[:, split:, ch] = np.rint(c0 + (c1 - c0) * (t_r ** 0.8)).astype(np.uint8)
+    arr[:, split:, 3] = 236
+
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((x0 - 1, y0 - 1, x0 + w, y0 + h), fill=(5, 11, 19, 215))
+    image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (int(x0), int(y0)))
+    draw = ImageDraw.Draw(image)
+    # Crisp clash seam & exact 50% antique-gold midpoint tick
+    draw.line((x0 + split, y0, x0 + split, y0 + h - 1), fill=(246, 238, 220, 235), width=1)
+    mid_x = x0 + w // 2
+    draw.line((mid_x, y0 - 2, mid_x, y0 + h + 1), fill=(*hx.GOLD_BRIGHT, 240), width=1)
 
 
 def render_tab_ranked_board(
@@ -521,7 +704,15 @@ def render_tab_ranked_board(
     queue_id: int | None = None,
     item_gold: dict[str, Any] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render a frameless alpha-feathered Hextech 5v5 ranked stats banner above the in-game Tab scoreboard."""
+    """Render Plan A · Esports Center-Axis Equipment Gold Clash banner above the Tab scoreboard.
+
+    Visual grammar (v5 · aligned with docs/images/scoreboard.jpg):
+      - Frameless left/right alpha-feathered dark obsidian veil framed by fine top & bottom gold rules.
+      - Center top bar spotlight: large team equipment totals (`22.9k` ◀ `+3.1k` `19.8k`) + dual-color
+        team gold proportion bar with 50% gold tick (zero filler header prose).
+      - Strictly mirrored 5-row layout converging on a dedicated center axis that shows oversized
+        19px Beaufort personal equipment values + normalized horizontal gold bars + per-lane diffs.
+    """
     if width < 800 or height < 600 or (not team_one and not team_two):
         return None
     from ranked_insights import format_gold_compact
@@ -531,10 +722,10 @@ def render_tab_ranked_board(
         and (item_gold.get('byChampionId') or item_gold.get('orderTotal') or item_gold.get('chaosTotal'))
     )
     scale = max(0.6, min(height / 1080.0, width / 1920.0, 2.2))
-    logical_w = 1260 if has_gold else 1180
-    logical_h = 244
+    logical_w = 1220
+    logical_h = 208
     pw = min(width - 16, round(logical_w * scale))
-    ph = min(round(height * 0.245), round(logical_h * scale))
+    ph = min(round(height * 0.215), round(logical_h * scale))
     s = min(pw / logical_w, ph / logical_h)
     img_w = round(logical_w * s)
     img_h = round(logical_h * s)
@@ -547,225 +738,384 @@ def render_tab_ranked_board(
         img_w,
         img_h,
         fade_x=wing_fade,
-        fade_top=max(6, px(10)),
-        rule_y_offset=max(4, px(5)),
+        fade_top=max(5, px(8)),
+        rule_y_offset=max(3, px(4)),
     )
     draw = ImageDraw.Draw(img)
 
-    head_sz = max(10, px(13.5))
-    sub_head_sz = max(9, px(12.2))
-    row_sz = max(10, px(12.8))
-    num_sz = max(10, px(13.0))
-    tag_sz = max(9, px(11.6))
-
-    safe_l = wing_fade + px(4)
-    safe_r = img_w - wing_fade - px(4)
+    safe_l = wing_fade + px(6)
+    safe_r = img_w - wing_fade - px(6)
     mid_x = img_w // 2
-    head_cy = px(18)
+    axis_half = px(44)
+    axis_l = mid_x - axis_half
+    axis_r = mid_x + axis_half
 
-    mode_label = '单双排战绩速览' if queue_id == 420 else ('灵活排位战绩速览' if queue_id == 440 else '排位战绩速览')
-    blue_title = '蓝方阵容'
-    red_title = '红方阵容'
+    # --- Top Bar: Golden C-Position Team Equipment Gold Clash + Quiet Column Hints ---
+    top_h = px(46)
+    team_num_sz = max(14, px(21.0))
+    team_lbl_sz = max(10, px(12.8))
+    diff_badge_sz = max(11, px(14.5))
+    col_hint_sz = max(9, px(10.6))
+    hint_col = (154, 160, 166, 178)
 
-    # Left team header
-    blue_w = hx.draw_mixed_text(
-        draw, safe_l, head_cy, blue_title, head_sz, HEX_BLUE,
-        bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-    )
-    # Center mode title with flanking micro-diamonds
-    tw = hx.draw_serif_display(
-        draw, mid_x, head_cy, mode_label, head_sz, (*hx.GOLD_BRIGHT, 255),
-        align='center', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-    )
-    flank_off = tw / 2.0 + px(11)
-    for sign in (-1.0, 1.0):
-        hx.draw_hex_diamond(draw, mid_x + sign * flank_off, head_cy, max(1.8, 2.2 * s), (*hx.GOLD_MAIN, 210))
+    order_g = int(item_gold.get('orderTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
+    chaos_g = int(item_gold.get('chaosTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
 
-    # Right team header
-    red_w = hx.draw_mixed_text(
-        draw, safe_r, head_cy, red_title, head_sz, HEX_RED,
-        bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-    )
-
-    # Team visible equipment gold totals beside each side header
-    if has_gold and isinstance(item_gold, dict):
-        order_g = int(item_gold.get('orderTotal') or 0)
-        chaos_g = int(item_gold.get('chaosTotal') or 0)
-        if order_g > 0 or chaos_g > 0:
-            blue_col = hx.SEM_GOLD_LEAD if order_g >= chaos_g + 500 else hx.TEXT_SECONDARY
-            red_col = hx.SEM_GOLD_LEAD if chaos_g >= order_g + 500 else hx.TEXT_SECONDARY
-            b_txt = f'装备 {format_gold_compact(order_g)}'
-            r_txt = f'装备 {format_gold_compact(chaos_g)}'
-            b_dot_x = safe_l + blue_w + px(10)
-            hx.draw_hex_diamond(draw, b_dot_x, head_cy, max(1.5, 1.8 * s), (*hx.GOLD_ANTIQUE, 165))
-            hx.draw_mixed_text(
-                draw, b_dot_x + px(8), head_cy, b_txt, sub_head_sz, blue_col,
-                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    if has_gold and (order_g > 0 or chaos_g > 0):
+        tot_diff = order_g - chaos_g
+        badge_cy = px(16.0)
+        if tot_diff >= 200:
+            diff_txt = _format_gold_diff_compact(tot_diff)
+            badge_col = (128, 228, 218, 255) if tot_diff < 1500 else hx.SEM_GOLD_LEAD
+            b_num_col = hx.SEM_GOLD_LEAD
+            r_num_col = hx.ARCH_COOL_WHITE
+            badge_w = _draw_centered_diff_with_arrow(
+                draw, mid_x, badge_cy, diff_txt, diff_badge_sz, badge_col,
+                direction='left', scale=s,
             )
-            r_dot_x = safe_r - red_w - px(10)
-            hx.draw_hex_diamond(draw, r_dot_x, head_cy, max(1.5, 1.8 * s), (*hx.GOLD_ANTIQUE, 165))
-            hx.draw_mixed_text(
-                draw, r_dot_x - px(8), head_cy, r_txt, sub_head_sz, red_col,
-                bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        elif tot_diff <= -200:
+            diff_txt = _format_gold_diff_compact(tot_diff)
+            badge_col = (238, 128, 122, 255)
+            b_num_col = hx.ARCH_COOL_WHITE
+            r_num_col = (242, 152, 146, 255)
+            badge_w = _draw_centered_diff_with_arrow(
+                draw, mid_x, badge_cy, diff_txt, diff_badge_sz, badge_col,
+                direction='right', scale=s,
+            )
+        else:
+            badge_col = HEX_MUTED
+            b_num_col = HEX_IVORY
+            r_num_col = HEX_IVORY
+            badge_w = hx.draw_mixed_text(
+                draw, mid_x, badge_cy, '均势', diff_badge_sz, badge_col,
+                bold=True, align='center', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
             )
 
-    # Delicate tapered header separator & subtle vertical center divider
-    hx.draw_tapered_divider(
-        img, safe_l - px(16), px(34), safe_r + px(16), px(34),
-        color=hx.GOLD_ANTIQUE, max_alpha=135, diamond=False,
-    )
-    hx.draw_tapered_divider(
-        img, mid_x, px(40), mid_x, img_h - px(14),
-        color=hx.GOLD_ANTIQUE, max_alpha=125, diamond=False,
-    )
+        side_gap = max(px(54), round(badge_w / 2.0) + px(18))
 
-    def _draw_side(
-        players: list[dict[str, Any]],
-        opponents: list[dict[str, Any]],
-        team_key: str,
-        opp_team_key: str,
-        x_start: int,
-        col_w: int,
-    ) -> None:
-        nonlocal draw
-        row_h = px(38)
-        y0 = px(38)
-        avatar_sz = max(16, px(28))
-        ring_w = max(1, round(1.5 * s))
-        gold_col_w = px(50) if has_gold else 0
-        side_preset = 'ally' if team_key == 'ORDER' else 'enemy'
+        # Left (Blue): `蓝方` + oversized `22.9k`
+        b_num_txt = format_gold_compact(order_g)
+        b_num_x = mid_x - side_gap
+        b_num_w = hx.draw_mixed_text(
+            draw, b_num_x, badge_cy, b_num_txt, team_num_sz, b_num_col,
+            bold=True, numeric_ascii=True, align='right',
+            stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        hx.draw_mixed_text(
+            draw, b_num_x - b_num_w - px(8), badge_cy + px(1), '蓝方', team_lbl_sz, HEX_BLUE,
+            bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
 
-        for idx in range(5):
-            y = y0 + idx * row_h
-            cy = y + row_h / 2.0
-            p = players[idx] if idx < len(players) else None
-            if p is None:
-                continue
-            opp = _find_lane_opponent(p, opponents, idx)
-            is_self = bool(p.get('isSelf'))
+        # Right (Red): oversized `19.8k` + `红方`
+        r_num_txt = format_gold_compact(chaos_g)
+        r_num_x = mid_x + side_gap
+        r_num_w = hx.draw_mixed_text(
+            draw, r_num_x, badge_cy, r_num_txt, team_num_sz, r_num_col,
+            bold=True, numeric_ascii=True, align='left',
+            stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
+        hx.draw_mixed_text(
+            draw, r_num_x + r_num_w + px(8), badge_cy + px(1), '红方', team_lbl_sz, HEX_RED,
+            bold=True, align='left', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
 
+        # Dual-color team equipment proportion bar snugly beneath the clash readout (zero overlap with column hints)
+        pbar_w = px(164)
+        _draw_team_gold_progress_bar(img, mid_x - pbar_w // 2, px(34), pbar_w, max(3, px(4.5)), order_g, chaos_g)
+        draw = ImageDraw.Draw(img)
+    else:
+        head_cy = px(20)
+        hx.draw_mixed_text(draw, mid_x, head_cy, 'VS', max(12, px(15.0)), (*hx.GOLD_BRIGHT, 240),
+                           bold=True, numeric_ascii=True, align='center')
+        hx.draw_mixed_text(draw, mid_x - px(48), head_cy, '蓝方', max(11, px(14.0)), HEX_BLUE,
+                           bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW)
+        hx.draw_mixed_text(draw, mid_x + px(48), head_cy, '红方', max(11, px(14.0)), HEX_RED,
+                           bold=True, align='left', stroke_width=1, stroke_fill=hx.TEXT_SHADOW)
+
+    # Quiet subtle column headers on outer wings to decode denoised numeric columns at a glance
+    hint_y = px(34)
+    hx.draw_mixed_text(draw, safe_l + px(36), hint_y, '段位', col_hint_sz, hint_col)
+    hx.draw_mixed_text(draw, safe_l + px(112), hint_y, '胜率', col_hint_sz, hint_col)
+    hx.draw_mixed_text(draw, safe_l + px(198), hint_y, 'KDA · 英雄', col_hint_sz, hint_col)
+    if has_gold:
+        hx.draw_mixed_text(draw, mid_x - px(96), hint_y, '装备价值', col_hint_sz, (*hx.GOLD_ANTIQUE, 195), align='right')
+        hx.draw_mixed_text(draw, mid_x + px(96), hint_y, '装备价值', col_hint_sz, (*hx.GOLD_ANTIQUE, 195), align='left')
+    hx.draw_mixed_text(draw, safe_r - px(198), hint_y, 'KDA · 英雄', col_hint_sz, hint_col, align='right')
+    hx.draw_mixed_text(draw, safe_r - px(112), hint_y, '胜率', col_hint_sz, hint_col, align='right')
+    hx.draw_mixed_text(draw, safe_r - px(36), hint_y, '段位', col_hint_sz, hint_col, align='right')
+
+    # Clean 1px header hairline separator
+    hx.draw_arch_hline(img, safe_l - px(18), safe_r + px(18), top_h, color=hx.GOLD_ANTIQUE, alpha=105, feather=px(30))
+
+    # Recessed center-axis vertical glass track spanning the 5 rows
+    y0 = top_h + px(2)
+    row_h = px(31)
+    rows_bot = min(img_h - px(5), y0 + 5 * row_h)
+    if has_gold:
+        axis_bg = Image.new('RGBA', (axis_r - axis_l, max(1, rows_bot - y0)), (4, 10, 18, 86))
+        img.alpha_composite(axis_bg, (axis_l, y0))
+        hx.draw_arch_vline(img, axis_l, y0, rows_bot - 1, color=hx.ARCH_HAIRLINE, alpha=68, feather=px(8))
+        hx.draw_arch_vline(img, axis_r, y0, rows_bot - 1, color=hx.ARCH_HAIRLINE, alpha=68, feather=px(8))
+    else:
+        hx.draw_arch_vline(img, mid_x, y0, rows_bot - 1, color=hx.ARCH_HAIRLINE, alpha=78, feather=px(10))
+    draw = ImageDraw.Draw(img)
+
+    # Pre-collect all 10 visible equipment gold values so personal bars normalize to the richest player
+    all_golds: list[int] = []
+    if has_gold:
+        for p in team_one[:5]:
+            g = _player_visible_gold(p, 'ORDER', item_gold)
+            if isinstance(g, int) and g > 0:
+                all_golds.append(g)
+        for p in team_two[:5]:
+            g = _player_visible_gold(p, 'CHAOS', item_gold)
+            if isinstance(g, int) and g > 0:
+                all_golds.append(g)
+    max_player_gold = max(all_golds) if all_golds else 1000
+
+    # Typography sizes for the 5 mirrored rows
+    tier_sz = max(10, px(13.0))
+    wr_sz = max(11, px(14.0))
+    sub_sz = max(9, px(11.6))
+    kda_sz = max(10, px(12.5))
+    streak_sz = max(9, px(12.0))
+    gold_sz = max(13, px(19.0))
+    axis_diff_sz = max(10, px(13.2))
+    avatar_sz = max(18, px(26))
+    ring_w = max(1, round(1.5 * s))
+    max_bar_w = px(108)
+
+    for idx in range(5):
+        ry = y0 + idx * row_h
+        cy = ry + row_h / 2.0
+        p_blue = team_one[idx] if idx < len(team_one) else None
+        p_red = team_two[idx] if idx < len(team_two) else None
+
+        # Ultra-faint horizontal row hairline
+        if idx > 0:
+            hx.draw_arch_hline(img, safe_l + px(30), axis_l - px(4), ry, color=(132, 120, 94), alpha=42, feather=px(14))
+            hx.draw_arch_hline(img, axis_r + px(4), safe_r - px(30), ry, color=(132, 120, 94), alpha=42, feather=px(14))
+            draw = ImageDraw.Draw(img)
+
+        # --- BLUE SIDE (Left -> Right converging toward center axis) ---
+        blue_g: int | None = None
+        opp_for_blue = _find_lane_opponent(p_blue, team_two, idx) if p_blue is not None else None
+        opp_blue_g = _player_visible_gold(opp_for_blue, 'CHAOS', item_gold) if has_gold else None
+
+        if p_blue is not None:
+            is_self = bool(p_blue.get('isSelf'))
             if is_self:
-                _draw_self_row_wash(img, x_start + px(2), y + px(3), col_w - px(10), row_h - px(6))
+                _draw_self_row_wash(img, safe_l - px(4), ry + px(2), (axis_l - safe_l) + px(2), row_h - px(4))
                 draw = ImageDraw.Draw(img)
 
-            # Ultra-faint row hairline separator for horizontal readability without grid clutter
-            if idx > 0:
-                hx.draw_tapered_divider(
-                    img, x_start + px(42), y, x_start + col_w - px(10), y,
-                    color=(126, 114, 88), max_alpha=44, diamond=False,
-                )
-                draw = ImageDraw.Draw(img)
-
-            cid = p.get('championId')
-            ax = x_start + px(8)
-            ay = y + (row_h - avatar_sz) // 2
-            portrait = _circle_portrait(cid, avatar_sz) if cid else None
+            cid = p_blue.get('championId')
+            ax = safe_l + px(2)
+            ay = ry + (row_h - avatar_sz) // 2
             hx.composite_metallic_circle(
-                img,
-                ax,
-                ay,
-                avatar_sz,
-                portrait,
-                preset='self' if is_self else side_preset,
-                ring_width=ring_w,
+                img, ax, ay, avatar_sz, _circle_portrait(cid, avatar_sz) if cid else None,
+                preset='self' if is_self else 'ally', ring_width=ring_w,
             )
             draw = ImageDraw.Draw(img)
 
-            tx = ax + avatar_sz + px(11)
-
-            # Rightmost lane visible equipment gold column (always shown even if ranked stats hidden)
+            # Personal equipment gold bar + oversized Beaufort numeral (ALWAYS shown even if stats hidden!)
             if has_gold:
-                my_g = _player_visible_gold(p, team_key, item_gold)
-                opp_g = _player_visible_gold(opp, opp_team_key, item_gold)
-                g_txt = format_gold_compact(my_g) if my_g is not None else '—'
+                blue_g = _player_visible_gold(p_blue, 'ORDER', item_gold)
+                if isinstance(blue_g, int) and blue_g > 0:
+                    bar_len = max(px(14), round(max_bar_w * (blue_g / float(max_player_gold))))
+                    leads = (opp_blue_g is not None and blue_g >= opp_blue_g + 300)
+                    bar_rgb = (212, 178, 96) if leads else (72, 152, 174)
+                    _draw_axis_gold_bar(
+                        img, axis_l - px(2), ry + px(4), row_h - px(8), bar_len,
+                        grow_left=True, rgb=bar_rgb, max_alpha=76 if leads else 54,
+                    )
+                    draw = ImageDraw.Draw(img)
+                g_txt = format_gold_compact(blue_g) if blue_g is not None else '—'
                 hx.draw_mixed_text(
-                    draw,
-                    x_start + col_w - px(12),
-                    cy,
-                    g_txt,
-                    num_sz,
-                    _gold_value_color(my_g, opp_g),
-                    bold=True,
-                    numeric_ascii=True,
-                    align='right',
-                    stroke_width=1,
-                    stroke_fill=hx.TEXT_SHADOW,
-                )
-
-            if p.get('status') != 'ok':
-                hx.draw_mixed_text(
-                    draw, tx, cy, '隐藏/暂无', row_sz, HEX_MUTED,
-                    bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                )
-                continue
-
-            # Column 1: Tier label
-            tier_txt = p.get('tierLabel') or '未定级'
-            hx.draw_mixed_text(
-                draw, tx, cy, tier_txt, row_sz, tier_color(p),
-                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-            )
-
-            # Column 2: Winrate (ivory/soft semantic) + games (muted ash)
-            primary = p.get('primaryRank') or {}
-            wr = primary.get('winRate') if primary.get('games', 0) > 0 else p.get('recentWinRate')
-            wr_txt = f'{wr * 100:.0f}%' if wr is not None else '—'
-            games_n = primary.get('games') or p.get('recentGames') or 0
-            wr_x = x_start + px(176)
-            if games_n > 0:
-                w_adv = hx.draw_mixed_text(
-                    draw, wr_x, cy, wr_txt, num_sz, wr_color(wr),
-                    bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                )
-                hx.draw_mixed_text(
-                    draw, wr_x + w_adv + px(2), cy, f'({games_n}场)', tag_sz, HEX_MUTED,
-                    bold=False, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                )
-            else:
-                hx.draw_mixed_text(
-                    draw, wr_x, cy, '—', row_sz, HEX_MUTED,
-                    bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                )
-
-            # Column 3: KDA (muted label + crisp Beaufort ivory numeral)
-            kda = p.get('kda')
-            kda_x = x_start + px(282)
-            lbl_adv = hx.draw_mixed_text(
-                draw, kda_x, cy, 'KDA ', tag_sz, HEX_MUTED,
-                bold=False, numeric_ascii=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-            )
-            kda_val = f'{kda:.1f}' if kda is not None else '—'
-            hx.draw_mixed_text(
-                draw, kda_x + lbl_adv, cy, kda_val, num_sz, HEX_IVORY,
-                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-            )
-
-            # Column 4: Champion games & WR
-            champ_g = int(p.get('champGames') or 0)
-            champ_wr = p.get('champWinRate')
-            if champ_g > 0 and champ_wr is not None:
-                champ_txt = f'英雄 {champ_wr * 100:.0f}%/{champ_g}'
-                hx.draw_mixed_text(
-                    draw, x_start + px(356), cy, champ_txt, tag_sz, hx.TEXT_SECONDARY,
-                    bold=False, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                )
-
-            # Column 5: Streak tag (restrained teal win streak / muted crimson loss streak)
-            streak = p.get('streakTag') or ''
-            if streak:
-                s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
-                right_edge = x_start + col_w - px(14) - (gold_col_w + px(8) if has_gold else 0)
-                hx.draw_mixed_text(
-                    draw, right_edge, cy, streak, tag_sz, s_col,
+                    draw, axis_l - px(9), cy, g_txt, gold_sz, _gold_value_color(blue_g, opp_blue_g),
                     bold=True, numeric_ascii=True, align='right',
                     stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
 
-    left_w = (mid_x - px(6)) - safe_l
-    right_x = mid_x + px(8)
-    right_w = safe_r - right_x
-    _draw_side(team_one, team_two, 'ORDER', 'CHAOS', safe_l, left_w)
-    _draw_side(team_two, team_one, 'CHAOS', 'ORDER', right_x, right_w)
+            tier_x = safe_l + px(36)
+            if p_blue.get('status') != 'ok':
+                hx.draw_mixed_text(
+                    draw, tier_x, cy, '隐藏', tier_sz, (148, 152, 158, 210),
+                    bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                )
+            else:
+                # 1. Compact Tier
+                hx.draw_mixed_text(
+                    draw, tier_x, cy, _format_tab_tier(p_blue), tier_sz, tier_color(p_blue),
+                    bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                )
+                # 2. Winrate + (games)
+                primary = p_blue.get('primaryRank') or {}
+                wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_blue.get('recentWinRate')
+                games_n = primary.get('games') or p_blue.get('recentGames') or 0
+                wr_x = safe_l + px(112)
+                if wr is not None:
+                    w_adv = hx.draw_mixed_text(
+                        draw, wr_x, cy, f'{wr * 100:.0f}%', wr_sz, wr_color(wr),
+                        bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+                    if games_n > 0:
+                        hx.draw_mixed_text(
+                            draw, wr_x + w_adv + px(3), cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
+                            bold=False, numeric_ascii=True,
+                        )
+                else:
+                    hx.draw_mixed_text(draw, wr_x, cy, '—', tier_sz, HEX_MUTED)
+
+                # 3. Denoised KDA · Champ WR/games (zero redundant `KDA` / `英雄` labels!)
+                kda = p_blue.get('kda')
+                champ_g = int(p_blue.get('champGames') or 0)
+                champ_wr = p_blue.get('champWinRate')
+                meta_parts: list[str] = []
+                if isinstance(kda, (int, float)):
+                    meta_parts.append(f'{kda:.1f}')
+                if champ_g > 0 and isinstance(champ_wr, (int, float)):
+                    meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
+                if meta_parts:
+                    hx.draw_mixed_text(
+                        draw, safe_l + px(198), cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
+                        bold=False, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+
+                # 4. Streak Tag
+                streak = str(p_blue.get('streakTag') or '').strip()
+                if streak:
+                    s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
+                    hx.draw_mixed_text(
+                        draw, axis_l - px(118), cy, streak, streak_sz, s_col,
+                        bold=True, numeric_ascii=True, align='right',
+                        stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+
+        # --- RED SIDE (Exact Mirror: Center Axis -> Right) ---
+        red_g: int | None = None
+        opp_for_red = _find_lane_opponent(p_red, team_one, idx) if p_red is not None else None
+        opp_red_g = _player_visible_gold(opp_for_red, 'ORDER', item_gold) if has_gold else None
+
+        if p_red is not None:
+            is_self = bool(p_red.get('isSelf'))
+            if is_self:
+                _draw_self_row_wash(img, axis_r + px(2), ry + px(2), (safe_r - axis_r) + px(2), row_h - px(4),
+                                    anchor_right=True)
+                draw = ImageDraw.Draw(img)
+
+            cid = p_red.get('championId')
+            ax = safe_r - px(2) - avatar_sz
+            ay = ry + (row_h - avatar_sz) // 2
+            hx.composite_metallic_circle(
+                img, ax, ay, avatar_sz, _circle_portrait(cid, avatar_sz) if cid else None,
+                preset='self' if is_self else 'enemy', ring_width=ring_w,
+            )
+            draw = ImageDraw.Draw(img)
+
+            # Personal equipment gold bar (growing rightward from center axis) + oversized Beaufort numeral
+            if has_gold:
+                red_g = _player_visible_gold(p_red, 'CHAOS', item_gold)
+                if isinstance(red_g, int) and red_g > 0:
+                    bar_len = max(px(14), round(max_bar_w * (red_g / float(max_player_gold))))
+                    leads = (opp_red_g is not None and red_g >= opp_red_g + 300)
+                    bar_rgb = (212, 178, 96) if leads else (188, 92, 90)
+                    _draw_axis_gold_bar(
+                        img, axis_r + px(2), ry + px(4), row_h - px(8), bar_len,
+                        grow_left=False, rgb=bar_rgb, max_alpha=76 if leads else 54,
+                    )
+                    draw = ImageDraw.Draw(img)
+                g_txt = format_gold_compact(red_g) if red_g is not None else '—'
+                hx.draw_mixed_text(
+                    draw, axis_r + px(9), cy, g_txt, gold_sz, _gold_value_color(red_g, opp_red_g),
+                    bold=True, numeric_ascii=True, align='left',
+                    stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                )
+
+            tier_rx = safe_r - px(36)
+            if p_red.get('status') != 'ok':
+                hx.draw_mixed_text(
+                    draw, tier_rx, cy, '隐藏', tier_sz, (148, 152, 158, 210),
+                    bold=False, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                )
+            else:
+                # 1. Compact Tier (right-aligned)
+                hx.draw_mixed_text(
+                    draw, tier_rx, cy, _format_tab_tier(p_red), tier_sz, tier_color(p_red),
+                    bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                )
+                # 2. Winrate + (games) (mirrored, right-aligned to `safe_r - 112`)
+                primary = p_red.get('primaryRank') or {}
+                wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_red.get('recentWinRate')
+                games_n = primary.get('games') or p_red.get('recentGames') or 0
+                wr_rx = safe_r - px(112)
+                if wr is not None:
+                    g_adv = 0.0
+                    if games_n > 0:
+                        g_adv = hx.draw_mixed_text(
+                            draw, wr_rx, cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
+                            bold=False, numeric_ascii=True, align='right',
+                        ) + px(3)
+                    hx.draw_mixed_text(
+                        draw, wr_rx - g_adv, cy, f'{wr * 100:.0f}%', wr_sz, wr_color(wr),
+                        bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+                else:
+                    hx.draw_mixed_text(draw, wr_rx, cy, '—', tier_sz, HEX_MUTED, align='right')
+
+                # 3. Denoised KDA · Champ WR/games (right-aligned)
+                kda = p_red.get('kda')
+                champ_g = int(p_red.get('champGames') or 0)
+                champ_wr = p_red.get('champWinRate')
+                meta_parts = []
+                if isinstance(kda, (int, float)):
+                    meta_parts.append(f'{kda:.1f}')
+                if champ_g > 0 and isinstance(champ_wr, (int, float)):
+                    meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
+                if meta_parts:
+                    hx.draw_mixed_text(
+                        draw, safe_r - px(198), cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
+                        bold=False, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+
+                # 4. Streak Tag (left-aligned outward from gold bar)
+                streak = str(p_red.get('streakTag') or '').strip()
+                if streak:
+                    s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
+                    hx.draw_mixed_text(
+                        draw, axis_r + px(118), cy, streak, streak_sz, s_col,
+                        bold=True, numeric_ascii=True, align='left',
+                        stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+                    )
+
+        # --- CENTER AXIS: Per-Lane Equipment Gold Diff (`◀ +1.2k` / `+0.4k ▶` / `—`) ---
+        if has_gold and blue_g is not None and red_g is not None:
+            # Prefer direct row pair when lanes match; otherwise compare blue vs lane opponent
+            pair_red_g = red_g
+            if (p_blue is not None and p_red is not None
+                    and _normalize_pos(p_blue.get('position'))
+                    and _normalize_pos(p_red.get('position'))
+                    and _normalize_pos(p_blue.get('position')) != _normalize_pos(p_red.get('position'))
+                    and opp_blue_g is not None):
+                pair_red_g = opp_blue_g
+            lane_diff = blue_g - pair_red_g
+            if lane_diff >= 200:
+                strong = lane_diff >= 1000
+                d_txt = _format_gold_diff_compact(lane_diff)
+                d_col = hx.SEM_GOLD_LEAD if strong else (126, 224, 214, 255)
+                _draw_centered_diff_with_arrow(
+                    draw, mid_x, cy, d_txt, axis_diff_sz + (1 if strong else 0), d_col,
+                    direction='left', scale=s * 0.92,
+                )
+            elif lane_diff <= -200:
+                strong = lane_diff <= -1000
+                d_txt = _format_gold_diff_compact(lane_diff)
+                d_col = (242, 132, 126, 255) if strong else (222, 124, 118, 245)
+                _draw_centered_diff_with_arrow(
+                    draw, mid_x, cy, d_txt, axis_diff_sz + (1 if strong else 0), d_col,
+                    direction='right', scale=s * 0.92,
+                )
+            else:
+                hx.draw_mixed_text(draw, mid_x, cy, '—', axis_diff_sz, (132, 136, 140, 175), align='center')
 
     anchor_x = (width - img_w) // 2
     anchor_y = max(4, round(height * 0.010))

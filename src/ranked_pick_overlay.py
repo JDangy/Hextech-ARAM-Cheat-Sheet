@@ -1,15 +1,15 @@
-"""Bottom-edge BP late-pick weighted Top 3 recommendation plaque & hover breakdown renderer.
+"""Bottom-edge BP late-pick weighted Top 3 recommendation bar & hover breakdown renderer.
 
-Visual & UX contract:
+Visual & UX contract (v5 · aligned with docs/images/champ-select.jpg):
   - Reuses the exact bottom-outside centered slot of LeagueClientUx that stays empty while
     the local player has not yet locked a champion.
   - Strictly mutually exclusive with the bottom recommended rune bar:
-      * Late-pick & local player unlocked -> show `尾选推荐(分路)` Top 3 plaque
+      * Late-pick & local player unlocked -> show `尾选推荐(分路)` Top 3 bar
       * Local player locks in -> immediately hide and hand off the slot to the rune bar
-  - Native Hextech metallic obsidian-gold 45-degree chamfered plaque (`46px` tall @ 1280x720):
-      [尾选推荐(中路)] | [Avatar #1 +3.6%]  [Avatar #2 +2.9%]  [Avatar #3 +2.4%]
-  - Hovering any candidate portrait floats a single-line ultra-thin breakdown plaque cleanly
-    above the client's 1px bottom gold border (e.g. `沙皇 · 对位 +5.4% · 队友 +1.2% · 补AP`).
+  - Flat 90-degree architectural dark-gold hairline bar (`54px` tall @ 1280x720):
+      [尾选推荐(中路)] | [Avatar 40px +3.6%]  [Avatar 40px +2.9%]  [Avatar 40px +2.4%]
+  - Hovering any candidate portrait floats a crisp 90-degree single-line breakdown bar (13.5px)
+    cleanly above the client's 1px bottom gold border.
   - Zero focus stealing (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`), 100% pure offline rendering.
 """
 from __future__ import annotations
@@ -20,7 +20,6 @@ from PIL import Image, ImageDraw
 
 from ranked_matchup_overlay import _champion_name
 from ranked_rune_overlay import (
-    BAR_HEIGHT,
     CLIENT_BOTTOM_BORDER_CLEARANCE,
     OUTER_BOTTOM_GAP,
     SCREEN_MARGIN,
@@ -31,7 +30,8 @@ from ranked_rune_overlay import (
 )
 import ranked_ui_style as hx
 
-PORTRAIT_SIZE = 30
+BAR_HEIGHT = 54
+PORTRAIT_SIZE = 40
 
 HEX_GOLD = (223, 192, 122, 255)
 HEX_IVORY = hx.TEXT_IVORY
@@ -48,7 +48,7 @@ def compute_late_pick_bar_geometry(
     *,
     work_area: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Place the late-pick plaque centered outside the client bottom edge with taskbar clamping."""
+    """Place the late-pick bar centered outside the client bottom edge with taskbar clamping."""
     return compute_rune_bar_geometry(monitor, client_rect, bar_size, work_area=work_area)
 
 
@@ -137,7 +137,7 @@ def render_late_pick_bar(
     scale: float = 1.0,
     hover_index: int | None = None,
 ) -> tuple[Image.Image, dict[str, tuple[int, int, int, int]]] | None:
-    """Render the bottom-edge 45-degree chamfered Hextech `尾选推荐(分路)` Top 3 plaque.
+    """Render the bottom-edge flat 90-degree architectural `尾选推荐(分路)` Top 3 bar.
 
     Returns `(image, hotspots)` where `hotspots` maps `'pick-cand:{i}' -> (l, t, r, b)`,
     or `None` when `pick_data` is inactive or has no recommendations.
@@ -149,15 +149,15 @@ def render_late_pick_bar(
         return None
 
     s = max(0.45, min(float(scale), 2.5))
-    bar_h = max(26, round(BAR_HEIGHT * s))
-    pad_x = max(8, round(13 * s))
-    avatar_sz = max(18, min(bar_h - 10, round(PORTRAIT_SIZE * s)))
-    title_sz = max(9, round(11.0 * s))
-    score_sz = max(9, round(11.6 * s))
-    div_pad = max(6, round(9 * s))
-    div_w = max(1, round(1 * s))
-    gap_av_score = max(4, round(6.5 * s))
-    gap_item = max(8, round(12.5 * s))
+    bar_h = max(30, round(BAR_HEIGHT * s))
+    pad_x = max(12, round(16 * s))
+    avatar_sz = max(22, min(bar_h - 10, round(PORTRAIT_SIZE * s)))
+    title_sz = max(11, round(13.5 * s))
+    score_sz = max(11, round(14.5 * s))
+    div_pad = max(9, round(12 * s))
+    div_w = 1
+    gap_av_score = max(6, round(8.0 * s))
+    gap_item = max(12, round(16.0 * s))
 
     lane_full = str(pick_data.get('laneFullLabel') or pick_data.get('laneLabel') or '').strip()
     title_txt = f'尾选推荐({lane_full})' if lane_full else '尾选推荐'
@@ -168,7 +168,7 @@ def render_late_pick_bar(
         for r in recs
     ]
     score_widths = [
-        max(round(34 * s), round(hx.measure_mixed(st, score_sz, bold=True, numeric_ascii=True)))
+        max(round(40 * s), round(hx.measure_mixed(st, score_sz, bold=True, numeric_ascii=True)))
         for st in score_texts
     ]
 
@@ -187,24 +187,21 @@ def render_late_pick_bar(
         cursor = item_r + (gap_item if i < len(recs) - 1 else 0)
 
     bar_w = int(cursor + pad_x)
-    cut = max(5, round(7.5 * s))
 
-    image = hx.render_chamfer_plaque(
+    image = hx.render_arch_panel(
         bar_w,
         bar_h,
-        cut,
-        fill_top=hx.OBSIDIAN_TOP,
-        fill_bot=hx.OBSIDIAN_BOT,
+        fill_top=hx.ARCH_BG_TOP,
+        fill_bot=hx.ARCH_BG_BOT,
         fill_alpha=246,
-        border_top=hx.GOLD_SPECULAR,
-        border_mid=hx.GOLD_MAIN,
-        border_bot=hx.GOLD_SHADOW,
-        border_alpha=250,
-        border_width=max(1, round(1.2 * s)),
+        border_top=(186, 156, 98),
+        border_mid=(156, 126, 70),
+        border_bot=(74, 58, 30),
+        border_alpha=244,
+        border_width=1,
         inner_groove=True,
-        top_sheen=True,
-        diamond_top=True,
-        diamond_bottom=False,
+        top_highlight=True,
+        bottom_highlight=False,
     ).copy()
 
     cy = bar_h / 2.0
@@ -221,19 +218,9 @@ def render_late_pick_bar(
         stroke_fill=hx.TEXT_SHADOW,
     )
 
-    div_half = max(7, round(12 * s))
-    hx.draw_tapered_divider(
-        image,
-        div_x,
-        max(5, round(cy - div_half)),
-        div_x,
-        min(bar_h - 6, round(cy + div_half)),
-        color=hx.GOLD_ANTIQUE,
-        max_alpha=185,
-        thickness=div_w,
-        diamond=True,
-        diamond_radius=max(1.6, 1.9 * s),
-    )
+    div_top = max(7, round(bar_h * 0.22))
+    div_bot = min(bar_h - 8, round(bar_h * 0.78))
+    hx.draw_arch_vline(image, div_x, div_top, div_bot, color=hx.ARCH_HAIRLINE, alpha=96, thickness=1, feather=3)
 
     hotspots: dict[str, tuple[int, int, int, int]] = {}
     ring_w = max(2, round(1.8 * s))
@@ -290,15 +277,15 @@ def render_late_pick_hover_tooltip(
     scale: float = 1.0,
     champion_name: str | None = None,
 ) -> Image.Image | None:
-    """Render an ultra-thin 45-degree chamfered single-line breakdown plaque above the bar."""
+    """Render a crisp flat 90-degree single-line breakdown bar above the late-pick strip."""
     segments = build_late_pick_hover_segments(rec, champion_name=champion_name)
     if not segments:
         return None
 
     s = max(0.45, min(float(scale), 2.5))
-    tip_h = max(20, round(TIP_HEIGHT * s))
-    pad_x = max(9, round(12 * s))
-    font_sz = max(9, round(10.4 * s))
+    tip_h = max(22, round(TIP_HEIGHT * s))
+    pad_x = max(11, round(14 * s))
+    font_sz = max(11, round(13.2 * s))
 
     total_text_w = sum(
         hx.measure_mixed(txt, font_sz, bold=b, numeric_ascii=True)
@@ -308,21 +295,20 @@ def render_late_pick_hover_tooltip(
     if tip_w <= 0:
         return None
 
-    cut = max(4, round(4.8 * s))
-    image = hx.render_chamfer_plaque(
+    image = hx.render_arch_panel(
         tip_w,
         tip_h,
-        cut,
-        fill_top=hx.OBSIDIAN_TOP,
-        fill_bot=hx.OBSIDIAN_BOT,
+        fill_top=hx.ARCH_BG_TOP,
+        fill_bot=hx.ARCH_BG_BOT,
         fill_alpha=248,
-        border_top=hx.GOLD_SPECULAR,
-        border_mid=hx.GOLD_MAIN,
-        border_bot=hx.GOLD_SHADOW,
-        border_alpha=248,
+        border_top=(196, 166, 104),
+        border_mid=(176, 144, 82),
+        border_bot=(76, 58, 28),
+        border_alpha=246,
         border_width=1,
         inner_groove=True,
-        top_sheen=True,
+        top_highlight=True,
+        bottom_highlight=False,
     ).copy()
     draw = ImageDraw.Draw(image)
 

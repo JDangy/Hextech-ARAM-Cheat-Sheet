@@ -89,10 +89,14 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
         self.assertEqual(img.size, (geo['width'], geo['height']))
 
         # Check pixel colors inside slot 0 band: consensus gold ring AND fallback muted ring both present,
-        # while unlocked slot 4 band remains completely transparent!
+        # while unlocked slot 4 band preserves v5 unified full-height wing continuity (no counter rings!).
         b0_top, b0_bot = geo['slotBands'][0]
         b4_top, b4_bot = geo['slotBands'][4]
-        self.assertIsNone(img.crop((0, b4_top, img.width, b4_bot)).getchannel('A').getbbox())
+        slot4_crop = img.crop((0, b4_top, img.width, b4_bot))
+        self.assertIsNotNone(slot4_crop.getchannel('A').getbbox())
+        slot4_pixels = list(slot4_crop.getdata())
+        self.assertNotIn(bp_ui.HEX_CONSENSUS_RING, slot4_pixels)
+        self.assertNotIn(bp_ui.HEX_FALLBACK_RING, slot4_pixels)
 
         slot0_pixels = list(img.crop((0, b0_top, img.width, b0_bot)).getdata())
         self.assertIn(bp_ui.HEX_CONSENSUS_RING, slot0_pixels)
@@ -1173,6 +1177,68 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
             self.assertIs(bp_ui._circle_portrait_at, hx.circle_portrait_at)
             self.assertIs(rv._circle_portrait_at, hx.circle_portrait_at)
             self.assertIs(rm._circle_portrait_at, hx.circle_portrait_at)
+
+    def test_v5_bp_adaptive_widescreen_width_arch_corners_and_hitboxes(self):
+        """v5 BP wings expand to 248-252px on ample margins, contract smoothly on tight margins,
+        render sharp 90-degree architectural corners, and preserve non-overlapping lane hitboxes.
+        """
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+
+        # 1. Ample outer margin (centered 1280x720 on 1920x1080 -> 320px margin each side)
+        centered = (320, 180, 1600, 900)
+        l_wide = bp_ui.compute_strip_geometry(mon, centered, 'left', has_stats_header=True)
+        r_wide = bp_ui.compute_strip_geometry(mon, centered, 'right', has_stats_header=False)
+        self.assertEqual(l_wide['mode'], 'outer')
+        self.assertEqual(r_wide['mode'], 'outer')
+        self.assertTrue(236 <= l_wide['width'] <= 256, f'Unexpected wide left width: {l_wide["width"]}')
+        self.assertTrue(236 <= r_wide['width'] <= 256, f'Unexpected wide right width: {r_wide["width"]}')
+        self.assertLessEqual(l_wide['x'] + l_wide['width'], centered[0])
+        self.assertGreaterEqual(r_wide['x'], centered[2])
+
+        # 2. Moderate outer margin (214px left margin -> smooth contraction to outer-compact, zero client overlap)
+        tight_left = (214, 180, 1494, 900)
+        l_mid = bp_ui.compute_strip_geometry(mon, tight_left, 'left', has_stats_header=True)
+        self.assertEqual(l_mid['mode'], 'outer-compact')
+        self.assertGreaterEqual(l_mid['width'], bp_ui.COMPACT_STRIP_WIDTH)
+        self.assertLess(l_mid['width'], l_wide['width'])
+        self.assertLessEqual(l_mid['x'] + l_mid['width'], tight_left[0])
+
+        # 3. Tight 1600x900 client on 1080p -> clamps cleanly inside monitor bounds
+        big_client = (160, 90, 1760, 990)
+        r_big = bp_ui.compute_strip_geometry(mon, big_client, 'right')
+        self.assertGreaterEqual(r_big['x'], mon['left'])
+        self.assertLessEqual(r_big['x'] + r_big['width'], mon['left'] + mon['width'])
+
+        # 4. Sharp 90-degree architectural outer corners + exact hotspot alignment for locked slots
+        slots = [
+            {
+                'slot': 0, 'championId': 122, 'locked': True, 'isSelf': True,
+                'lane': 'top', 'laneLabel': '上',
+                'counters': [
+                    {'championId': 114, 'delta': 0.052, 'consensus': True},
+                    {'championId': 58, 'delta': 0.034, 'consensus': True},
+                    {'championId': 10, 'delta': 0.021, 'consensus': False},
+                ],
+            },
+            {
+                'slot': 1, 'championId': 64, 'locked': True, 'isSelf': False,
+                'lane': 'jungle', 'laneLabel': '野', 'isManualLane': True,
+                'counters': [{'championId': 234, 'delta': 0.038, 'consensus': True}],
+            },
+            *[{'slot': i, 'locked': False, 'counters': []} for i in range(2, 5)],
+        ]
+        img, spots = bp_ui.render_bp_counter_strip(slots, r_wide, return_hotspots=True)
+        self.assertEqual(set(spots.keys()), {'lane-btn:theirTeam:0', 'lane-btn:theirTeam:1'})
+        # Sharp 90-degree corners are opaque border pixels (no 45-deg transparent cutout)
+        for corner in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
+            self.assertGreater(img.getpixel(corner)[3], 200)
+        for idx in (0, 1):
+            bl, bt, br, bb = spots[f'lane-btn:theirTeam:{idx}']
+            b_top, b_bot = r_wide['slotBands'][idx]
+            self.assertGreaterEqual(bt, b_top)
+            self.assertLessEqual(bb, b_bot)
+            self.assertGreater(br - bl, 30)
+            self.assertGreater(bb - bt, 14)
 
 
 if __name__ == '__main__':

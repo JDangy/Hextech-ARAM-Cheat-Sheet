@@ -1,12 +1,13 @@
-"""Minimalist top-outside BP comp health & power-spike plaques for Ranked BP.
+"""Unified flat architectural top-outside BP comp health & power-spike bar for Ranked BP.
 
-Visual & UX contract:
+Visual & UX contract (v5 · aligned with docs/images/champ-select.jpg):
   - Anchored horizontally centered outside the TOP edge of LeagueClientUx.
   - Purely click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`), zero focus stealing.
-  - Sharp 45-degree chamfered Hextech bronze-gold metallic plaques (replacing rounded web pills),
-    obsidian vertical gradients, recessed inner grooves, and native Beaufort/Spiegel mixed typography.
+  - ONE unified flat 90-degree dark-gold hairline bar (replacing multiple fragmented chamfered
+    capsules), with clean 1px interior vertical hairlines separating 1-3 items and 13-14px
+    high-contrast typography.
   - Ultra-restrained: completely hidden (returns None) when no hard comp warning or clear
-    power-spike advantage triggers. At most 3 narrow Hextech plaques (~27px tall @ 720p).
+    power-spike advantage triggers.
   - Smoothly clamps downward inside monitor work area when the client sits near the top edge.
 """
 from __future__ import annotations
@@ -19,58 +20,17 @@ from ranked_rune_overlay import monitor_work_area
 import ranked_ui_style as hx
 
 # Logical dimensions at scale=1.0 (client height = 720px).
-PILL_HEIGHT = 27
+PILL_HEIGHT = 34
 PILL_GAP = 10
 OUTER_TOP_GAP = 6
 SCREEN_MARGIN = 4
 
-# Restrained Hextech metallic plaque styles per tone:
-# (fill_top, fill_bot, border_top, border_mid, border_bot, text_rgba, accent_rgba)
-_TONE_STYLES: dict[str, tuple[
-    tuple[int, int, int],
-    tuple[int, int, int],
-    tuple[int, int, int],
-    tuple[int, int, int],
-    tuple[int, int, int],
-    tuple[int, int, int, int],
-    tuple[int, int, int, int],
-]] = {
-    'warn': (
-        (24, 19, 14),
-        (10, 10, 12),
-        (242, 224, 178),
-        (200, 155, 60),
-        (78, 56, 22),
-        (236, 210, 146, 255),
-        (223, 180, 92, 255),
-    ),
-    'early': (
-        (8, 26, 36),
-        (4, 12, 20),
-        (158, 234, 224),
-        (43, 196, 179),
-        (20, 82, 80),
-        (178, 236, 228, 255),
-        (43, 196, 179, 255),
-    ),
-    'mid': (
-        (11, 24, 38),
-        (5, 12, 22),
-        (232, 214, 172),
-        (182, 148, 86),
-        (68, 52, 24),
-        (234, 218, 176, 255),
-        (208, 174, 106, 255),
-    ),
-    'late': (
-        (20, 20, 18),
-        (8, 11, 16),
-        (244, 230, 190),
-        (204, 164, 80),
-        (74, 54, 22),
-        (240, 222, 172, 255),
-        (223, 192, 122, 255),
-    ),
+# Restrained semantic text & icon accents per tone (text_rgba, accent_rgba)
+_TONE_ACCENTS: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {
+    'warn': ((240, 212, 146, 255), (226, 182, 92, 255)),
+    'early': ((166, 236, 226, 255), (43, 196, 179, 255)),
+    'mid': ((236, 220, 180, 255), (208, 174, 106, 255)),
+    'late': ((242, 222, 170, 255), (223, 192, 122, 255)),
 }
 
 
@@ -93,7 +53,7 @@ def _draw_warn_icon(
         fill=color,
         width=max(1, round(size * 0.15)),
     )
-    dot_r = max(0.8, size * 0.08)
+    dot_r = max(0.9, size * 0.08)
     draw.ellipse((cx - dot_r, bot_y - size * 0.17 - dot_r, cx + dot_r, bot_y - size * 0.17 + dot_r), fill=color)
 
 
@@ -105,7 +65,7 @@ def _draw_spike_pip(
     color: tuple[int, int, int, int],
     tone: str,
 ) -> None:
-    """Draw a subtle geometric Hextech diamond or chevron pip for power-spike plaques."""
+    """Draw a clean geometric chevron or diamond indicator for power-spike items."""
     r = size * 0.38
     if tone == 'early':
         pts = [(cx - r, cy + r * 0.30), (cx, cy - r * 0.65), (cx + r, cy + r * 0.30)]
@@ -175,9 +135,9 @@ def render_bp_comp_pills(
     *,
     scale: float = 1.0,
 ) -> Image.Image | None:
-    """Render 1~3 sharp 45-degree chamfered Hextech bronze-gold plaques for BP comp & spike hints.
+    """Render one unified flat 90-degree dark-gold hairline bar for 1-3 BP comp & spike hints.
 
-    Returns `None` when there are no active pills (zero draw overhead when quiet).
+    Returns `None` when there are no active items (zero draw overhead when quiet).
     """
     if not isinstance(analysis, dict):
         return None
@@ -186,59 +146,59 @@ def render_bp_comp_pills(
         return None
 
     s = max(0.45, min(float(scale), 2.5))
-    pill_h = max(19, round(PILL_HEIGHT * s))
-    gap = max(6, round(PILL_GAP * s))
-    pad_l = max(8, round(10.5 * s))
-    pad_r = max(8, round(11.0 * s))
-    icon_sz = max(9, round(10.8 * s))
-    icon_gap = max(4, round(5.5 * s))
-    font_sz = max(9, round(11.2 * s))
-    cut = max(4, round(5.5 * s))
+    bar_h = max(22, round(PILL_HEIGHT * s))
+    outer_pad = max(12, round(16.0 * s))
+    seg_pad = max(11, round(15.0 * s))
+    icon_sz = max(11, round(12.8 * s))
+    icon_gap = max(6, round(7.0 * s))
+    font_sz = max(11, round(13.5 * s))
 
     measured: list[tuple[dict[str, Any], str, int]] = []
     for pill in pills:
         raw_txt = str(pill.get('text') or '').strip()
         display_txt = raw_txt.lstrip('⚠').strip() if raw_txt.startswith('⚠') else raw_txt
         tw = hx.measure_mixed(display_txt, font_sz, bold=True, numeric_ascii=True)
-        pw = int(round(pad_l + icon_sz + icon_gap + tw + pad_r))
-        measured.append((pill, display_txt, pw))
+        item_w = int(round(icon_sz + icon_gap + tw))
+        measured.append((pill, display_txt, item_w))
 
-    total_w = sum(w for _, _, w in measured) + gap * (len(measured) - 1)
+    sep_span = seg_pad * 2 + 1
+    total_w = outer_pad * 2 + sum(w for _, _, w in measured) + sep_span * max(0, len(measured) - 1)
     if total_w <= 0:
         return None
 
-    image = Image.new('RGBA', (total_w, pill_h), (0, 0, 0, 0))
-    cy = pill_h / 2.0
+    image = hx.render_arch_panel(
+        total_w,
+        bar_h,
+        fill_top=hx.ARCH_BG_TOP,
+        fill_bot=hx.ARCH_BG_BOT,
+        fill_alpha=244,
+        border_top=(182, 152, 96),
+        border_mid=(140, 112, 64),
+        border_bot=(74, 58, 30),
+        border_alpha=240,
+        border_width=1,
+        inner_groove=True,
+        top_highlight=True,
+        bottom_highlight=False,
+    ).copy()
+    draw = ImageDraw.Draw(image)
 
-    cursor_x = 0
-    for idx, (pill, display_txt, pw) in enumerate(measured):
+    cy = bar_h / 2.0
+    cursor_x = outer_pad
+    div_top = max(5, round(bar_h * 0.22))
+    div_bot = min(bar_h - 6, round(bar_h * 0.78))
+
+    for idx, (pill, display_txt, item_w) in enumerate(measured):
         tone = str(pill.get('tone') or 'warn')
-        f_top, f_bot, b_top, b_mid, b_bot, txt_col, accent = _TONE_STYLES.get(tone, _TONE_STYLES['warn'])
-        plaque = hx.render_chamfer_plaque(
-            pw,
-            pill_h,
-            cut,
-            fill_top=f_top,
-            fill_bot=f_bot,
-            fill_alpha=244,
-            border_top=b_top,
-            border_mid=b_mid,
-            border_bot=b_bot,
-            border_alpha=248,
-            border_width=max(1, round(1.1 * s)),
-            inner_groove=True,
-            top_sheen=True,
-        )
-        image.alpha_composite(plaque, (cursor_x, 0))
-        draw = ImageDraw.Draw(image)
+        txt_col, accent = _TONE_ACCENTS.get(tone, _TONE_ACCENTS['warn'])
 
-        icon_cx = cursor_x + pad_l + icon_sz * 0.48
+        icon_cx = cursor_x + icon_sz * 0.48
         if tone == 'warn':
             _draw_warn_icon(draw, icon_cx, cy, icon_sz, accent)
         else:
             _draw_spike_pip(draw, icon_cx, cy, icon_sz, accent, tone)
 
-        tx = cursor_x + pad_l + icon_sz + icon_gap
+        tx = cursor_x + icon_sz + icon_gap
         hx.draw_mixed_text(
             draw,
             tx,
@@ -251,18 +211,19 @@ def render_bp_comp_pills(
             stroke_width=1,
             stroke_fill=hx.TEXT_SHADOW,
         )
+        cursor_x += item_w
 
-        # Delicate bronze micro-diamond separator between adjacent plaques
         if idx < len(measured) - 1:
-            sep_x = cursor_x + pw + gap / 2.0
-            hx.draw_hex_diamond(draw, sep_x, cy, max(1.6, 2.0 * s), (*hx.GOLD_ANTIQUE, 185))
-
-        cursor_x += pw + gap
+            sep_x = cursor_x + seg_pad
+            hx.draw_arch_vline(image, sep_x, div_top, div_bot, color=hx.ARCH_HAIRLINE, alpha=96, thickness=1, feather=2)
+            draw = ImageDraw.Draw(image)
+            cursor_x = sep_x + 1 + seg_pad
 
     return image
 
 
 __all__ = [
+    'PILL_HEIGHT',
     'compute_comp_bar_geometry',
     'monitor_work_area',
     'render_bp_comp_pills',

@@ -553,8 +553,11 @@ class TildeMatchupCardAndMutualExclusionTests(unittest.TestCase):
         rendered = matchup_ui.render_matchup_card(card, 1920, 1080)
         self.assertIsNotNone(rendered)
         img, (ax, ay) = rendered
-        # Must stay strictly in right-side upper-middle safe zone (never covering bottom-right minimap)
-        self.assertGreater(ax, 1920 // 2)
+        # v5: Horizontally centered widescreen solo card (740-780 x 270-300) in upper-middle safe zone
+        self.assertTrue(740 <= img.width <= 780, f'Unexpected solo card width: {img.width}')
+        self.assertTrue(270 <= img.height <= 300, f'Unexpected solo card height: {img.height}')
+        self.assertLessEqual(abs((ax + img.width // 2) - 1920 // 2), 2)
+        self.assertGreaterEqual(ay, round(1080 * 0.17))
         self.assertLessEqual(ay + img.height, round(1080 * 0.70))
 
         # Unmatched opponent degrades gracefully without crashing
@@ -1259,7 +1262,7 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertTrue(any('胜率偏低' in t for t in drawn_bot))
         self.assertFalse(any('相得益彰' in t or '配合偏弱' in t for t in drawn_bot))
 
-        # 4. Render bot_duo card at 1080p & 2K — non-empty, safe right-side zone, no exceptions
+        # 4. Render bot_duo card at 1080p & 2K — centered widescreen dual-column safe zone, no exceptions
         for vw, vh in ((1920, 1080), (2560, 1440)):
             rendered_adc = matchup_ui.render_matchup_card(adc_card, vw, vh)
             rendered_sup = matchup_ui.render_matchup_card(sup_card, vw, vh)
@@ -1267,8 +1270,12 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
             self.assertIsNotNone(rendered_sup)
             img_a, (ax, ay) = rendered_adc
             img_s, _ = rendered_sup
-            self.assertGreater(ax, vw // 2)
+            self.assertLessEqual(abs((ax + img_a.width // 2) - vw // 2), 2)
+            self.assertGreaterEqual(ay, round(vh * 0.16))
             self.assertLessEqual(ay + img_a.height, round(vh * 0.72))
+            if (vw, vh) == (1920, 1080):
+                self.assertTrue(860 <= img_a.width <= 920, f'Unexpected bot-duo width: {img_a.width}')
+                self.assertTrue(390 <= img_a.height <= 430, f'Unexpected bot-duo height: {img_a.height}')
             # Highlighted local lane differs visually between bottom & utility
             self.assertNotEqual(img_a.tobytes(), img_s.tobytes())
 
@@ -1459,6 +1466,77 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertIn('2v2 综合估算', captured)
         self.assertIn('不含跨位克制', captured)
         self.assertTrue(any('% ' in t for t in captured))
+
+    def test_v5_tab_center_axis_gold_clash_mirrored_and_hidden_player_gold(self):
+        """v5 Tab banner: esports center-axis team/lane gold clash, mirrored rows, hidden player still shows gold."""
+        import numpy as np
+        import ranked_preview as rp
+
+        snap = rp.build_preview_loading_snapshot()
+        drawn: list[str] = []
+        orig_draw = stats_ui.hx.draw_mixed_text
+
+        def _spy_tab_draw(draw, x, cy, text, *args, **kwargs):
+            drawn.append(text)
+            return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+        with patch.object(stats_ui.hx, 'draw_mixed_text', side_effect=_spy_tab_draw):
+            rendered = stats_ui.render_tab_ranked_board(
+                snap['teamOne'], snap['teamTwo'], 1920, 1080,
+                queue_id=420, item_gold=snap['itemGold'],
+            )
+        self.assertIsNotNone(rendered)
+        img, (ax, ay) = rendered
+        # Safe dimensions at 1080p: wide ~1120-1240px, compact height ~196-214px (never covering scoreboard)
+        self.assertTrue(1120 <= img.width <= 1240, f'Unexpected Tab width: {img.width}')
+        self.assertTrue(196 <= img.height <= 214, f'Unexpected Tab height: {img.height}')
+        self.assertLessEqual(abs((ax + img.width // 2) - 1920 // 2), 2)
+        self.assertLessEqual(ay + img.height, 232)
+
+        # Frameless alpha-feathered left/right wings
+        alpha = np.asarray(img)[:, :, 3]
+        self.assertLess(int(alpha[img.height // 2, 0]), 20)
+        self.assertLess(int(alpha[img.height // 2, img.width - 1]), 20)
+        self.assertGreater(int(alpha[img.height // 2, img.width // 2]), 200)
+
+        # Golden C-position team gold clash (zero filler header prose, vector lead arrows + pure numerals)
+        self.assertNotIn('单双排战绩速览', drawn)
+        self.assertIn('22.9k', drawn)
+        self.assertIn('19.8k', drawn)
+        self.assertIn('+3.1k', drawn)
+        # Per-lane center-axis gold diffs + hidden Thresh (3.2k vs 2.5k -> +0.7k) still displayed!
+        self.assertIn('隐藏', drawn)
+        self.assertIn('3.2k', drawn)
+        self.assertIn('+1.2k', drawn)
+        self.assertIn('+0.7k', drawn)
+        # No Unicode tofu-prone arrows passed to font renderer
+        self.assertFalse(any('◀' in t or '▶' in t for t in drawn))
+
+        # Preview controller keeps centered ~ card cleanly below Tab banner when showing both together
+        mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080, 'is_primary': True}
+        panels = {}
+
+        class _MiniPanel:
+            def __init__(self, m, **_kw):
+                self.mon = m
+                self.visible = self.desired = False
+                self.inline_anchor = (0, 0)
+                self.last_image = None
+            def show_decoration(self, im):
+                self.last_image = im
+                self.visible = self.desired = True
+                return True
+            def hide(self):
+                self.visible = self.desired = False
+            def close(self):
+                self.hide()
+
+        ctrl = rp.RankedPreviewController([mon], panel_factory=_MiniPanel)
+        ctrl._render_ingame(force=True)
+        tab_bot = ctrl.ingame_tab.inline_anchor[1] + ctrl.ingame_tab.last_image.height
+        matchup_top = ctrl.ingame_matchup.inline_anchor[1]
+        self.assertGreaterEqual(matchup_top, tab_bot + 10)
+        ctrl.close()
 
 
 if __name__ == '__main__':

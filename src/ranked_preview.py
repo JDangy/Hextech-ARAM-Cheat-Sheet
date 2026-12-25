@@ -282,26 +282,30 @@ def build_preview_bp_payload() -> dict[str, Any]:
 
 
 def build_preview_loading_snapshot() -> dict[str, Any]:
-    """Build realistic 10-player Ranked loading & Tab snapshot."""
+    """Build realistic 10-player Ranked loading & Tab snapshot (aligned with v5 showcase)."""
     team_one = [
         {
             'championId': 122, 'position': 'top', 'status': 'ok', 'isSelf': True,
-            'tierLabel': '翡翠I 64LP', 'recentWinRate': 0.62, 'kda': 3.4, 'streakTag': '4连胜',
-            'primaryRank': {'tier': 'EMERALD', 'division': 'I', 'lp': 64, 'games': 86, 'winRate': 0.58},
+            'tierLabel': '翡翠I 62LP', 'recentWinRate': 0.59, 'kda': 3.4, 'streakTag': '4连胜',
+            'champGames': 18, 'champWinRate': 0.67,
+            'primaryRank': {'tier': 'EMERALD', 'division': 'I', 'lp': 62, 'games': 74, 'winRate': 0.59},
         },
         {
             'championId': 64, 'position': 'jungle', 'status': 'ok', 'isSelf': False,
-            'tierLabel': '钻石IV 22LP', 'recentWinRate': 0.55, 'kda': 3.1, 'streakTag': '',
-            'primaryRank': {'tier': 'DIAMOND', 'division': 'IV', 'lp': 22, 'games': 112, 'winRate': 0.54},
+            'tierLabel': '钻石IV 28LP', 'recentWinRate': 0.55, 'kda': 3.1, 'streakTag': '',
+            'champGames': 22, 'champWinRate': 0.59,
+            'primaryRank': {'tier': 'DIAMOND', 'division': 'IV', 'lp': 28, 'games': 112, 'winRate': 0.55},
         },
         {
             'championId': 103, 'position': 'middle', 'status': 'ok', 'isSelf': False,
             'tierLabel': '翡翠II 48LP', 'recentWinRate': 0.52, 'kda': 2.9, 'streakTag': '',
+            'champGames': 14, 'champWinRate': 0.57,
             'primaryRank': {'tier': 'EMERALD', 'division': 'II', 'lp': 48, 'games': 64, 'winRate': 0.52},
         },
         {
             'championId': 222, 'position': 'bottom', 'status': 'ok', 'isSelf': False,
-            'tierLabel': '铂金I 82LP', 'recentWinRate': 0.42, 'kda': 2.1, 'streakTag': '3连败',
+            'tierLabel': '铂金I 82LP', 'recentWinRate': 0.44, 'kda': 2.1, 'streakTag': '3连败',
+            'champGames': 11, 'champWinRate': 0.45,
             'primaryRank': {'tier': 'PLATINUM', 'division': 'I', 'lp': 82, 'games': 48, 'winRate': 0.44},
         },
         {
@@ -312,40 +316,45 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
     team_two = [
         {
             'championId': 10, 'position': 'top', 'status': 'ok', 'isSelf': False,
-            'tierLabel': '大师 145LP', 'recentWinRate': 0.60, 'kda': 3.6, 'streakTag': '5连胜',
+            'tierLabel': '大师 145LP', 'recentWinRate': 0.59, 'kda': 3.6, 'streakTag': '5连胜',
+            'champGames': 26, 'champWinRate': 0.62,
             'primaryRank': {'tier': 'MASTER', 'division': '', 'lp': 145, 'games': 140, 'winRate': 0.59},
         },
         {
             'championId': 234, 'position': 'jungle', 'status': 'ok', 'isSelf': False,
             'tierLabel': '钻石III 51LP', 'recentWinRate': 0.53, 'kda': 3.0, 'streakTag': '',
+            'champGames': 19, 'champWinRate': 0.53,
             'primaryRank': {'tier': 'DIAMOND', 'division': 'III', 'lp': 51, 'games': 95, 'winRate': 0.53},
         },
         {
             'championId': 157, 'position': 'middle', 'status': 'ok', 'isSelf': False,
             'tierLabel': '翡翠I 18LP', 'recentWinRate': 0.45, 'kda': 1.9, 'streakTag': '2连败',
+            'champGames': 15, 'champWinRate': 0.40,
             'primaryRank': {'tier': 'EMERALD', 'division': 'I', 'lp': 18, 'games': 72, 'winRate': 0.45},
         },
         {
             'championId': 51, 'position': 'bottom', 'status': 'ok', 'isSelf': False,
             'tierLabel': '翡翠III 77LP', 'recentWinRate': 0.56, 'kda': 3.3, 'streakTag': '',
+            'champGames': 20, 'champWinRate': 0.60,
             'primaryRank': {'tier': 'EMERALD', 'division': 'III', 'lp': 77, 'games': 58, 'winRate': 0.56},
         },
         {
             'championId': 111, 'position': 'utility', 'status': 'ok', 'isSelf': False,
             'tierLabel': '黄金I 90LP', 'recentWinRate': 0.51, 'kda': 2.7, 'streakTag': '',
+            'champGames': 16, 'champWinRate': 0.50,
             'primaryRank': {'tier': 'GOLD', 'division': 'I', 'lp': 90, 'games': 60, 'winRate': 0.51},
         },
     ]
     item_gold = {
-        'orderTotal': 16850,
-        'chaosTotal': 15100,
+        'orderTotal': 22900,
+        'chaosTotal': 19800,
         'byTeamChampion': {
-            ('ORDER', 122): 4150, ('ORDER', 64): 3600, ('ORDER', 103): 3550, ('ORDER', 222): 3450, ('ORDER', 412): 2100,
-            ('CHAOS', 10): 3250, ('CHAOS', 234): 3500, ('CHAOS', 157): 3200, ('CHAOS', 51): 3350, ('CHAOS', 111): 1800,
+            ('ORDER', 122): 5200, ('ORDER', 64): 4850, ('ORDER', 103): 4600, ('ORDER', 222): 5050, ('ORDER', 412): 3200,
+            ('CHAOS', 10): 4000, ('CHAOS', 234): 4450, ('CHAOS', 157): 4350, ('CHAOS', 51): 4500, ('CHAOS', 111): 2500,
         },
         'byChampionId': {
-            122: 4150, 64: 3600, 103: 3550, 222: 3450, 412: 2100,
-            10: 3250, 234: 3500, 157: 3200, 51: 3350, 111: 1800,
+            122: 5200, 64: 4850, 103: 4600, 222: 5050, 412: 3200,
+            10: 4000, 234: 4450, 157: 4350, 51: 4500, 111: 2500,
         },
     }
     return {
@@ -896,12 +905,14 @@ class RankedPreviewController:
         snap = build_preview_loading_snapshot()
         width, height = mon['width'], mon['height']
 
+        tab_bottom = 0
         tab_rendered = render_tab_ranked_board(
             snap['teamOne'], snap['teamTwo'], width, height,
             queue_id=snap['queueId'], item_gold=snap['itemGold'],
         )
         if tab_rendered is not None:
             img, anchor = tab_rendered
+            tab_bottom = anchor[1] + img.height
             if self.ingame_tab is None:
                 self.ingame_tab = self._make_panel(mon, decorative=True)
             self.ingame_tab.mon = mon
@@ -914,12 +925,15 @@ class RankedPreviewController:
         matchup_rendered = render_matchup_card(card_data, width, height)
         if matchup_rendered is not None:
             img, anchor = matchup_rendered
+            # When previewing Tab and ~ card simultaneously, place the centered ~ card cleanly below Tab.
+            preview_y = max(anchor[1], tab_bottom + max(12, round(height * 0.015)))
+            preview_y = min(preview_y, max(12, height - img.height - 16))
             if self.ingame_matchup is None:
                 self.ingame_matchup = self._make_panel(mon, decorative=True)
             self.ingame_matchup.mon = mon
             self.ingame_matchup.target_hwnd, self.ingame_matchup.target_rect, self.ingame_matchup.target_kind = None, rect, 'game'
             self.ingame_matchup.view_kind = 'ranked-matchup-card'
-            self.ingame_matchup.inline_anchor = anchor
+            self.ingame_matchup.inline_anchor = (anchor[0], preview_y)
             self.ingame_matchup.show_decoration(img)
 
         self._render_key = key

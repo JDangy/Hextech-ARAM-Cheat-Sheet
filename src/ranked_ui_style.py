@@ -60,7 +60,17 @@ SEM_POS_STRONG = (132, 222, 188, 255)  # Crisp jade-mint for strong counter >= 2
 SEM_NEG = (217, 104, 104, 255)         # #D96868 loss streak / nemesis / negative delta
 SEM_NEG_SOFT = (226, 136, 130, 255)    # Readable muted coral-rose for small captions
 SEM_WARN_GOLD = (223, 192, 122, 255)   # #DFC07A flex warning / subtle gold lead
-SEM_GOLD_LEAD = (236, 208, 136, 255)   # Soft antique gold for Tab lane gold lead
+SEM_GOLD_LEAD = (242, 213, 139, 255)   # #F2D58B crisp warm antique gold for Tab lane gold lead
+ARCH_COOL_WHITE = (152, 170, 184, 255) # #98AAB8 cool slate-white for trailing equipment value
+
+# Architectural v5 panel tokens (aligned with docs/images/champ-select.jpg & playbook.png)
+ARCH_BG_TOP = (10, 21, 35)             # #0A1523 deep abyssal navy-slate
+ARCH_BG_MID = (7, 15, 26)              # #070F1A
+ARCH_BG_BOT = (4, 10, 19)              # #040A13
+ARCH_BORDER_TOP = (182, 152, 96)       # Restrained brushed brass top highlight
+ARCH_BORDER_MID = (132, 106, 60)       # Quiet dark-gold architectural outer frame
+ARCH_BORDER_BOT = (76, 60, 32)         # Deep bronze base
+ARCH_HAIRLINE = (156, 132, 86)         # Faint 1px interior architectural rule
 
 TEAM_BLUE = (106, 186, 204, 255)
 TEAM_RED = (214, 118, 114, 255)
@@ -472,6 +482,226 @@ def render_chamfer_plaque(
     return img
 
 
+# ---------------------------------------------------------------------------
+# v5 Architectural Sharp-Corner Panel & Hairline Primitives
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=128)
+def render_arch_panel(
+    width: int,
+    height: int,
+    *,
+    fill_top: tuple[int, int, int] = ARCH_BG_TOP,
+    fill_bot: tuple[int, int, int] = ARCH_BG_BOT,
+    fill_alpha: int = 242,
+    border_top: tuple[int, int, int] = ARCH_BORDER_TOP,
+    border_mid: tuple[int, int, int] = ARCH_BORDER_MID,
+    border_bot: tuple[int, int, int] = ARCH_BORDER_BOT,
+    border_alpha: int = 235,
+    border_width: int = 1,
+    inner_groove: bool = True,
+    top_highlight: bool = True,
+    bottom_highlight: bool = False,
+) -> Image.Image:
+    """Render a crisp 90-degree architectural Hextech panel matching the native ARAM UI.
+
+    Visual grammar (docs/images/champ-select.jpg & docs/images/playbook.png):
+      - Sharp rectangular silhouette (no 45° chamfered corners or busy diamond ornaments)
+      - Deep abyssal obsidian-navy vertical gradient with subtle top metallic sheen
+      - Ultra-fine 1px antique dark-gold outer border + optional 1px inner top/bottom gleam
+    """
+    w = max(4, int(width))
+    h = max(4, int(height))
+    bw = max(1, int(border_width))
+
+    mid_fill = tuple((a + b) // 2 for a, b in zip(fill_top, fill_bot))
+    fill_rgb = _vertical_gradient_rgb(w, h, fill_top, mid_fill, fill_bot).astype(np.float32)
+
+    # Subtle ambient top-edge sheen fading smoothly within the upper 18% of the panel
+    if h >= 16:
+        y_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        sheen = np.exp(-y_norm * 7.0) * 7.5
+        fill_rgb[:, :, 0] = np.clip(fill_rgb[:, :, 0] + sheen * 0.85, 0, 255)
+        fill_rgb[:, :, 1] = np.clip(fill_rgb[:, :, 1] + sheen * 0.95, 0, 255)
+        fill_rgb[:, :, 2] = np.clip(fill_rgb[:, :, 2] + sheen * 1.10, 0, 255)
+
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.rint(np.clip(fill_rgb, 0, 255)).astype(np.uint8)
+    rgba[:, :, 3] = int(np.clip(fill_alpha, 0, 255))
+
+    # Optional subtle 1px recessed inner dark groove just inside the gold frame
+    if inner_groove and w >= 2 * bw + 4 and h >= 2 * bw + 4:
+        g = bw
+        rgba[g, g:w - g, :3] = (rgba[g, g:w - g, :3].astype(np.float32) * 0.62).astype(np.uint8)
+        rgba[h - 1 - g, g:w - g, :3] = (rgba[h - 1 - g, g:w - g, :3].astype(np.float32) * 0.62).astype(np.uint8)
+        rgba[g:h - g, g, :3] = (rgba[g:h - g, g, :3].astype(np.float32) * 0.68).astype(np.uint8)
+        rgba[g:h - g, w - 1 - g, :3] = (rgba[g:h - g, w - 1 - g, :3].astype(np.float32) * 0.68).astype(np.uint8)
+
+    # Crisp vertical metallic-gradient outer hairline border
+    border_rgb = _vertical_gradient_rgb(w, h, border_top, border_mid, border_bot)
+    ba = int(np.clip(border_alpha, 0, 255))
+    rgba[:bw, :, :3] = border_rgb[:bw, :, :]
+    rgba[:bw, :, 3] = ba
+    rgba[h - bw:, :, :3] = border_rgb[h - bw:, :, :]
+    rgba[h - bw:, :, 3] = ba
+    rgba[:, :bw, :3] = border_rgb[:, :bw, :]
+    rgba[:, :bw, 3] = ba
+    rgba[:, w - bw:, :3] = border_rgb[:, w - bw:, :]
+    rgba[:, w - bw:, 3] = ba
+
+    img = Image.fromarray(rgba, mode='RGBA')
+
+    # Delicate tapered 1px top/bottom metallic highlight hairlines right along the inner rim
+    if top_highlight and w >= 16 and h >= 8:
+        draw_arch_hline(img, bw, w - 1 - bw, bw, color=GOLD_SPECULAR, alpha=48, feather=max(4, w // 6))
+    if bottom_highlight and w >= 16 and h >= 8:
+        draw_arch_hline(img, bw, w - 1 - bw, h - 1 - bw, color=GOLD_ANTIQUE, alpha=42, feather=max(4, w // 6))
+
+    return img
+
+
+@lru_cache(maxsize=128)
+def render_arch_button(
+    width: int,
+    height: int,
+    *,
+    fill_top: tuple[int, int, int] = (14, 26, 40),
+    fill_bot: tuple[int, int, int] = (8, 17, 29),
+    fill_alpha: int = 242,
+    border_color: tuple[int, int, int, int] = (168, 134, 72, 255),
+    top_gleam_alpha: int = 44,
+) -> Image.Image:
+    """Render a restrained flat 90-degree architectural hairline button (zero bevel clutter)."""
+    w = max(6, int(width))
+    h = max(6, int(height))
+    mid_fill = tuple((a + b) // 2 for a, b in zip(fill_top, fill_bot))
+    fill_rgb = _vertical_gradient_rgb(w, h, fill_top, mid_fill, fill_bot)
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = fill_rgb
+    rgba[:, :, 3] = int(np.clip(fill_alpha, 0, 255))
+
+    bc = (int(border_color[0]), int(border_color[1]), int(border_color[2]), int(border_color[3]))
+    rgba[0, :, :] = bc
+    rgba[h - 1, :, :] = bc
+    rgba[:, 0, :] = bc
+    rgba[:, w - 1, :] = bc
+
+    img = Image.fromarray(rgba, mode='RGBA')
+    if top_gleam_alpha > 0 and w >= 6 and h >= 5:
+        draw_arch_hline(img, 1, w - 2, 1, color=GOLD_SPECULAR, alpha=top_gleam_alpha, feather=0)
+    return img
+
+
+def draw_arch_hline(
+    image: Image.Image,
+    x0: int,
+    x1: int,
+    y: int,
+    *,
+    color: tuple[int, int, int] = ARCH_HAIRLINE,
+    alpha: int = 76,
+    thickness: int = 1,
+    feather: int = 0,
+) -> None:
+    """Draw a crisp 1px horizontal architectural separator line (optional gentle end feather)."""
+    left, right = max(0, min(int(x0), int(x1))), min(image.width - 1, max(int(x0), int(x1)))
+    yy = int(y)
+    t = max(1, int(thickness))
+    span = right - left + 1
+    if span <= 0 or yy < 0 or yy >= image.height:
+        return
+    if feather <= 0:
+        strip = np.zeros((t, span, 4), dtype=np.uint8)
+        strip[:, :, 0] = color[0]
+        strip[:, :, 1] = color[1]
+        strip[:, :, 2] = color[2]
+        strip[:, :, 3] = int(np.clip(alpha, 0, 255))
+    else:
+        fx = min(float(feather), span / 2.0)
+        x = np.arange(span, dtype=np.float32)
+        d = np.minimum(x, (span - 1) - x)
+        u = np.clip(d / max(1.0, fx), 0.0, 1.0)
+        fade = u * u * (3.0 - 2.0 * u)
+        strip = np.zeros((t, span, 4), dtype=np.uint8)
+        strip[:, :, 0] = color[0]
+        strip[:, :, 1] = color[1]
+        strip[:, :, 2] = color[2]
+        strip[:, :, 3] = np.rint(np.clip(fade * alpha, 0, 255)).astype(np.uint8)[None, :]
+    image.alpha_composite(Image.fromarray(strip, mode='RGBA'), (left, yy))
+
+
+def draw_arch_vline(
+    image: Image.Image,
+    x: int,
+    y0: int,
+    y1: int,
+    *,
+    color: tuple[int, int, int] = ARCH_HAIRLINE,
+    alpha: int = 76,
+    thickness: int = 1,
+    feather: int = 0,
+) -> None:
+    """Draw a crisp 1px vertical architectural separator line (optional gentle end feather)."""
+    top, bot = max(0, min(int(y0), int(y1))), min(image.height - 1, max(int(y0), int(y1)))
+    xx = int(x)
+    t = max(1, int(thickness))
+    span = bot - top + 1
+    if span <= 0 or xx < 0 or xx >= image.width:
+        return
+    if feather <= 0:
+        strip = np.zeros((span, t, 4), dtype=np.uint8)
+        strip[:, :, 0] = color[0]
+        strip[:, :, 1] = color[1]
+        strip[:, :, 2] = color[2]
+        strip[:, :, 3] = int(np.clip(alpha, 0, 255))
+    else:
+        fy = min(float(feather), span / 2.0)
+        y = np.arange(span, dtype=np.float32)
+        d = np.minimum(y, (span - 1) - y)
+        u = np.clip(d / max(1.0, fy), 0.0, 1.0)
+        fade = u * u * (3.0 - 2.0 * u)
+        strip = np.zeros((span, t, 4), dtype=np.uint8)
+        strip[:, :, 0] = color[0]
+        strip[:, :, 1] = color[1]
+        strip[:, :, 2] = color[2]
+        strip[:, :, 3] = np.rint(np.clip(fade * alpha, 0, 255)).astype(np.uint8)[:, None]
+    image.alpha_composite(Image.fromarray(strip, mode='RGBA'), (xx, top))
+
+
+def apply_radial_glow(
+    image: Image.Image,
+    cx: float,
+    cy: float,
+    radius_x: float,
+    radius_y: float,
+    rgb: tuple[int, int, int],
+    *,
+    max_alpha: int = 38,
+    clip_box: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Composite a restrained elliptical atmospheric radial glow strictly inside `clip_box`."""
+    w, h = image.size
+    if clip_box is not None:
+        x0 = max(0, int(clip_box[0]))
+        y0 = max(0, int(clip_box[1]))
+        x1 = min(w, int(clip_box[2]))
+        y1 = min(h, int(clip_box[3]))
+    else:
+        x0, y0, x1, y1 = 1, 1, w - 1, h - 1
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= 2 or bh <= 2 or radius_x <= 1 or radius_y <= 1 or max_alpha <= 0:
+        return
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    dist = np.hypot((xx - float(cx)) / float(radius_x), (yy - float(cy)) / float(radius_y))
+    falloff = np.clip(1.0 - dist, 0.0, 1.0) ** 2.2
+    arr = np.zeros((bh, bw, 4), dtype=np.uint8)
+    arr[:, :, 0] = rgb[0]
+    arr[:, :, 1] = rgb[1]
+    arr[:, :, 2] = rgb[2]
+    arr[:, :, 3] = np.rint(np.clip(falloff * max_alpha, 0, 255)).astype(np.uint8)
+    image.alpha_composite(Image.fromarray(arr, mode='RGBA'), (x0, y0))
+
+
 def draw_hex_diamond(
     draw: ImageDraw.ImageDraw,
     cx: float,
@@ -752,43 +982,27 @@ def _render_feathered_banner_cached(w: int, h: int, fx: int, ft: int, rule_y: in
     arr[:, :, 3] = np.rint(alpha * 255.0).astype(np.uint8)
     img = Image.fromarray(arr, mode='RGBA')
 
-    # Delicate tapered metallic gold bottom rule + central Hextech diamond ornament
+    # Restrained top & bottom tapered antique-gold hairlines (echoing docs/images/scoreboard.jpg)
     u = np.linspace(0.0, 1.0, w, dtype=np.float32)
-    # Taper cleanly to 0 at both edges; strongest across inner 80%
     rule_fade = _smoothstep(edge_dist / float(fx * 1.15))
-    # Metallic sheen peaking near center and mid-wings
-    sheen = 0.76 + 0.24 * np.sin(u * np.pi)
-    rule_h = max(2, round(h / 110.0))
-    rule_strip = np.zeros((rule_h, w, 4), dtype=np.uint8)
-    for row_i in range(rule_h):
-        base_col = GOLD_BRIGHT if row_i == 0 else GOLD_MAIN
-        row_a = 235 if row_i == 0 else 145
-        for ch in range(3):
-            rule_strip[row_i, :, ch] = np.rint(np.clip(base_col[ch] * sheen, 0, 255)).astype(np.uint8)
-        rule_strip[row_i, :, 3] = np.rint(np.clip(rule_fade * row_a, 0, 255)).astype(np.uint8)
-    img.alpha_composite(Image.fromarray(rule_strip, mode='RGBA'), (0, rule_y - rule_h // 2))
+    sheen = 0.78 + 0.22 * np.sin(u * np.pi)
 
-    # Crisp centered Hextech diamond ornament sitting on the bottom gold rule
-    draw = ImageDraw.Draw(img)
-    dr = max(3.0, min(5.0, h * 0.019))
-    draw_hex_diamond(
-        draw,
-        (w - 1) / 2.0,
-        float(rule_y),
-        dr,
-        (*GOLD_SPECULAR, 255),
-        outline=(*GOLD_SHADOW, 235),
-    )
-    # Tiny twin accent dots flanking the central diamond
-    flank = dr * 2.6
-    for sign in (-1.0, 1.0):
-        draw_hex_diamond(
-            draw,
-            (w - 1) / 2.0 + sign * flank,
-            float(rule_y),
-            max(1.5, dr * 0.44),
-            (*GOLD_MAIN, 225),
-        )
+    # Top hairline (1px subtle brushed gold)
+    top_strip = np.zeros((1, w, 4), dtype=np.uint8)
+    for ch in range(3):
+        top_strip[0, :, ch] = np.rint(np.clip(GOLD_ANTIQUE[ch] * sheen, 0, 255)).astype(np.uint8)
+    top_strip[0, :, 3] = np.rint(np.clip(rule_fade * 155.0, 0, 255)).astype(np.uint8)
+    img.alpha_composite(Image.fromarray(top_strip, mode='RGBA'), (0, 1))
+
+    # Bottom metallic gold hairline cleanly anchoring the banner above the native scoreboard
+    bot_strip = np.zeros((2, w, 4), dtype=np.uint8)
+    for row_i in range(2):
+        base_col = GOLD_BRIGHT if row_i == 0 else GOLD_MAIN
+        row_a = 215 if row_i == 0 else 115
+        for ch in range(3):
+            bot_strip[row_i, :, ch] = np.rint(np.clip(base_col[ch] * sheen, 0, 255)).astype(np.uint8)
+        bot_strip[row_i, :, 3] = np.rint(np.clip(rule_fade * row_a, 0, 255)).astype(np.uint8)
+    img.alpha_composite(Image.fromarray(bot_strip, mode='RGBA'), (0, max(2, rule_y - 1)))
     return img
 
 
@@ -862,6 +1076,8 @@ def clear_style_caches() -> None:
     _resolve_cjk_font_path_cached.cache_clear()
     _serif_index.cache_clear()
     render_chamfer_plaque.cache_clear()
+    render_arch_panel.cache_clear()
+    render_arch_button.cache_clear()
     _build_metallic_ring.cache_clear()
     _render_feathered_banner_cached.cache_clear()
     circle_portrait_at.cache_clear()

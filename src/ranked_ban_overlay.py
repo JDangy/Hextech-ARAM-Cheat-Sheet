@@ -1,12 +1,12 @@
-"""Minimalist top-outside personal nemesis Ban recommendation plaque for Ranked BP.
+"""Unified flat architectural top-outside personal nemesis Ban bar for Ranked BP.
 
-Visual & UX contract:
+Visual & UX contract (v5 · aligned with docs/images/champ-select.jpg):
   - Reuses the exact top-outside centered slot of LeagueClientUx (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
-  - Sharp 45-degree chamfered Hextech obsidian & muted crimson-bronze metallic plaque,
-    4x supersampled metallic portrait rings, tapered micro-diamond divider, and Beaufort numerals.
+  - Flat 90-degree dark-gold architectural hairline strip with horizontal portrait + Beaufort
+    gold-diff readouts (34px portraits + 13.5-14px bold numerals) and clean 1px vertical dividers.
   - Mutually exclusive with `ranked_comp_overlay`: ONLY appears during ban phase when
-    top-edge comp health plaques are NOT active, immediately yielding the top edge once
-    comp health plaques trigger (never stacking two rows).
+    top-edge comp health bar is NOT active, immediately yielding the top edge once
+    comp health bar triggers (never stacking two rows).
   - Completely hidden (`None`) when the local ledger has zero qualifying nemeses (`< 3` games)
     in the player's current lane.
 """
@@ -23,16 +23,16 @@ import ranked_ui_style as hx
 
 # Logical dimensions at scale=1.0 (client height = 720px).
 BAN_BAR_HEIGHT = 48
-AVATAR_SIZE = 24
+AVATAR_SIZE = 32
 
-HEX_BAN_BG_TOP = (14, 19, 30)
+HEX_BAN_BG_TOP = (15, 19, 30)
 HEX_BAN_BG_BOT = (6, 10, 18)
-HEX_BAN_BORDER_TOP = (232, 184, 168)
-HEX_BAN_BORDER_MID = (188, 104, 92)
-HEX_BAN_BORDER_BOT = (76, 36, 32)
+HEX_BAN_BORDER_TOP = (206, 152, 134)
+HEX_BAN_BORDER_MID = (164, 96, 86)
+HEX_BAN_BORDER_BOT = (72, 36, 32)
 HEX_BAN_ACCENT = (217, 104, 104, 255)
 HEX_BAN_TITLE = (238, 214, 174, 255)
-HEX_BAN_GOLD_NEG = (228, 140, 134, 255)
+HEX_BAN_GOLD_NEG = (236, 142, 136, 255)
 HEX_IVORY = hx.TEXT_IVORY
 
 
@@ -60,7 +60,7 @@ def should_show_personal_bans(
     ledger_enabled: bool = True,
     comp_enabled: bool = True,
 ) -> bool:
-    """Strict top-edge mutual exclusion: personal bans show ONLY in ban phase AND when comp pills are inactive."""
+    """Strict top-edge mutual exclusion: personal bans show ONLY in ban phase AND when comp bar is inactive."""
     if not ledger_enabled or not is_ban_phase(bp_state):
         return False
     if comp_enabled and isinstance(comp_analysis, dict) and comp_analysis.get('active'):
@@ -98,7 +98,7 @@ def render_personal_ban_bar(
     *,
     scale: float = 1.0,
 ) -> Image.Image | None:
-    """Render minimalist 45-degree chamfered Hextech top-edge plaque: `个人天敌Ban(上)` + 2~3 portraits + `-620g`.
+    """Render flat 90-degree architectural top-edge bar: `个人天敌Ban(上)` | 2-3 large portraits + `-620g`.
 
     Returns `None` when `bans` is empty so nothing is drawn.
     """
@@ -108,52 +108,61 @@ def render_personal_ban_bar(
 
     s = max(0.45, min(float(scale), 2.5))
     bar_h = max(34, round(BAN_BAR_HEIGHT * s))
-    pad_x = max(9, round(12 * s))
-    icon_r = max(4.0, 5.0 * s)
-    icon_gap = max(5, round(6 * s))
-    div_pad = max(7, round(9 * s))
-    div_w = max(1, round(1 * s))
+    pad_x = max(12, round(15 * s))
+    icon_r = max(4.5, 5.8 * s)
+    icon_gap = max(6, round(7.5 * s))
+    div_pad = max(10, round(13 * s))
 
     norm_lane = normalize_lane(lane) if lane else None
     lane_zh = LANE_LABELS_ZH.get(norm_lane or '', '')
     title = f'个人天敌Ban({lane_zh})' if lane_zh else '个人天敌Ban'
 
-    title_sz = max(9, round(11.0 * s))
-    gold_sz = max(8, round(9.6 * s))
-    mono_font = hx.hex_font(max(8, round(9 * s)), bold=True)
+    title_sz = max(11, round(13.5 * s))
+    gold_sz = max(11, round(13.8 * s))
+    mono_font = hx.hex_font(max(9, round(10.5 * s)), bold=True)
 
     title_w = hx.measure_mixed(title, title_sz, bold=True, numeric_ascii=True)
+    ring_w = max(1, round(1.6 * s))
+    avatar_sz = max(20, min(round(AVATAR_SIZE * s), bar_h - ring_w * 2 - max(8, round(10 * s))))
+    gap_ag = max(6, round(7.5 * s))
+    item_gap = max(12, round(16 * s))
 
-    gold_h = max(9, round(11.0 * s))
-    gap_ag = max(2, round(2.2 * s))
-    ring_w = max(1, round(1.5 * s))
-    avatar_sz = max(16, min(round(AVATAR_SIZE * s), bar_h - gold_h - gap_ag - ring_w * 2 - max(4, round(5 * s))))
-    col_w = max(avatar_sz + max(12, round(14 * s)), round(44 * s))
-    col_gap = max(5, round(7 * s))
+    gold_labels = [
+        str(item.get('goldLabel') or f"{int(round(item.get('avgGoldDiff14') or 0)):+d}g")
+        for item in items
+    ]
+    gold_widths = [
+        max(round(38 * s), round(hx.measure_mixed(lbl, gold_sz, bold=True, numeric_ascii=True)))
+        for lbl in gold_labels
+    ]
 
     cursor = pad_x + icon_r * 2 + icon_gap + title_w + div_pad
     div_x = int(round(cursor))
-    cursor = div_x + div_w + div_pad
-    items_start_x = int(round(cursor))
-    total_w = int(round(items_start_x + len(items) * col_w + max(0, len(items) - 1) * col_gap + pad_x))
+    cursor = div_x + 1 + div_pad
 
-    cut = max(5, round(6.5 * s))
-    image = hx.render_chamfer_plaque(
+    item_layouts: list[tuple[int, int]] = []  # (avatar_x, text_x)
+    for i, gw in enumerate(gold_widths):
+        av_x = int(round(cursor))
+        txt_x = av_x + avatar_sz + gap_ag
+        item_layouts.append((av_x, txt_x))
+        cursor = txt_x + gw + (item_gap if i < len(items) - 1 else 0)
+
+    total_w = int(round(cursor + pad_x))
+
+    image = hx.render_arch_panel(
         total_w,
         bar_h,
-        cut,
         fill_top=HEX_BAN_BG_TOP,
         fill_bot=HEX_BAN_BG_BOT,
         fill_alpha=246,
         border_top=HEX_BAN_BORDER_TOP,
         border_mid=HEX_BAN_BORDER_MID,
         border_bot=HEX_BAN_BORDER_BOT,
-        border_alpha=248,
-        border_width=max(1, round(1.15 * s)),
+        border_alpha=242,
+        border_width=1,
         inner_groove=True,
-        top_sheen=True,
-        diamond_top=False,
-        diamond_bottom=False,
+        top_highlight=True,
+        bottom_highlight=False,
     ).copy()
     draw = ImageDraw.Draw(image)
 
@@ -173,33 +182,17 @@ def render_personal_ban_bar(
         stroke_fill=hx.TEXT_SHADOW,
     )
 
-    div_half = max(7, round(12.5 * s))
-    hx.draw_tapered_divider(
-        image,
-        div_x,
-        round(cy - div_half),
-        div_x,
-        round(cy + div_half),
-        color=(188, 120, 102),
-        max_alpha=185,
-        thickness=div_w,
-        diamond=True,
-        diamond_radius=max(1.8, 2.0 * s),
-        diamond_color=(226, 152, 136, 235),
-    )
+    div_top = max(6, round(bar_h * 0.20))
+    div_bot = min(bar_h - 7, round(bar_h * 0.80))
+    hx.draw_arch_vline(image, div_x, div_top, div_bot, color=(188, 120, 102), alpha=110, thickness=1, feather=3)
 
-    block_h = avatar_sz + gap_ag + gold_h
-    top_y = max(ring_w + 2, round((bar_h - block_h) / 2.0))
-
-    for i, item in enumerate(items):
-        cx = items_start_x + i * (col_w + col_gap) + col_w / 2.0
-        ax = round(cx - avatar_sz / 2.0)
-        ay = top_y
+    ay = round(cy - avatar_sz / 2.0)
+    for item, gold_label, (av_x, txt_x) in zip(items, gold_labels, item_layouts):
         cid = int(item['championId'])
         portrait = _circle_portrait(cid, avatar_sz)
         hx.composite_metallic_circle(
             image,
-            ax,
+            av_x,
             ay,
             avatar_sz,
             portrait,
@@ -210,19 +203,15 @@ def render_personal_ban_bar(
             fallback_color=HEX_IVORY,
         )
         draw = ImageDraw.Draw(image)
-
-        gold_label = str(item.get('goldLabel') or f"{int(round(item.get('avgGoldDiff14') or 0)):+d}g")
-        gold_cy = ay + avatar_sz + gap_ag + gold_h * 0.45
         hx.draw_mixed_text(
             draw,
-            cx,
-            gold_cy,
+            txt_x,
+            cy,
             gold_label,
             gold_sz,
             HEX_BAN_GOLD_NEG,
             bold=True,
             numeric_ascii=True,
-            align='center',
             stroke_width=1,
             stroke_fill=hx.TEXT_SHADOW,
         )
@@ -231,6 +220,7 @@ def render_personal_ban_bar(
 
 
 __all__ = [
+    'BAN_BAR_HEIGHT',
     'compute_ban_bar_geometry',
     'is_ban_phase',
     'monitor_work_area',
