@@ -2610,31 +2610,70 @@ def compute_live_teams_item_gold(
 ) -> dict[str, Any]:
     """Extract per-champion and per-team visible equipment gold from `liveclientdata/playerlist`."""
     if not isinstance(live_playerlist, list) or not live_playerlist:
-        return {'byChampionId': {}, 'byTeam': {}, 'orderTotal': 0, 'chaosTotal': 0}
+        return {
+            'byChampionId': {},
+            'byTeamChampion': {},
+            'byTeamPosition': {},
+            'itemCountByChampionId': {},
+            'itemCountByTeamChampion': {},
+            'byTeam': {},
+            'orderTotal': 0,
+            'chaosTotal': 0,
+        }
 
     from game_states import _champion_key
 
     prices = item_prices if item_prices is not None else get_item_prices()
     by_champ: dict[int, int] = {}
     by_team_champ: dict[tuple[str, int], int] = {}
+    by_team_pos_raw: dict[tuple[str, str], list[int]] = {}
+    count_by_champ: dict[int, int] = {}
+    count_by_team_champ: dict[tuple[str, int], int] = {}
     team_totals = {'ORDER': 0, 'CHAOS': 0}
 
     for player in live_playerlist:
         if not isinstance(player, dict):
             continue
-        gold = compute_player_item_gold(player.get('items'), prices)
+        raw_items = player.get('items')
+        gold = compute_player_item_gold(raw_items, prices)
+        item_count = 0
+        if isinstance(raw_items, list):
+            for row in raw_items:
+                if not isinstance(row, dict):
+                    continue
+                iid = _positive_int(row.get('itemID') if 'itemID' in row else row.get('itemId'))
+                if iid is None:
+                    continue
+                raw_cnt = row.get('count', 1)
+                cnt = raw_cnt if (type(raw_cnt) is int and 1 <= raw_cnt <= 99) else (1 if raw_cnt is None else 0)
+                if cnt > 0:
+                    item_count += cnt
         team = str(player.get('team') or '').upper()
         if team in team_totals:
             team_totals[team] += gold
         cid = _positive_int(player.get('championId')) or _champion_key(player)[2]
         if cid:
             by_champ[cid] = gold
+            count_by_champ[cid] = item_count
             if team in team_totals:
                 by_team_champ[(team, cid)] = gold
+                count_by_team_champ[(team, cid)] = item_count
+        pos = normalize_lane(player.get('position'))
+        if team in team_totals and pos:
+            by_team_pos_raw.setdefault((team, pos), []).append(gold)
+
+    by_team_pos = {
+        k: vals[0]
+        for k, vals in by_team_pos_raw.items()
+        if len(vals) == 1
+    }
 
     return {
         'byChampionId': by_champ,
         'byTeamChampion': by_team_champ,
+        'byTeamPosition': by_team_pos,
+        'itemCountByChampionId': count_by_champ,
+        'itemCountByTeamChampion': count_by_team_champ,
         'byTeam': team_totals,
         'orderTotal': team_totals['ORDER'],
         'chaosTotal': team_totals['CHAOS'],

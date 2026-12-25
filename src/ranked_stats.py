@@ -934,9 +934,10 @@ def hidden_player_stats(
     side: str | None = None,
     is_self: bool = False,
     reason: str = 'hidden',
+    position: str | None = None,
 ) -> dict[str, Any]:
     """Graceful degraded stats record when profile is private, 403/404/429, or empty."""
-    return {
+    out: dict[str, Any] = {
         'status': 'hidden',
         'reason': reason,
         'displayStatus': '隐藏/暂无',
@@ -970,6 +971,69 @@ def hidden_player_stats(
         'premadeSize': 0,
         'archetypeTag': None,
     }
+    if position:
+        out['position'] = position
+    return out
+
+
+def attach_live_item_gold(
+    team_one: list[dict[str, Any]],
+    team_two: list[dict[str, Any]],
+    *,
+    live_playerlist: list[dict[str, Any]] | None = None,
+    item_gold: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Attach live 2999 visible equipment gold onto every player record regardless of ranked status.
+
+    Never skips or zeroes out `hidden`, `unavailable`, `error`, `loading`, or `bot` players.
+    Returns shallow copies `(new_team_one, new_team_two, gold_summary)`.
+    """
+    summary = item_gold if isinstance(item_gold, dict) else None
+    if summary is None and isinstance(live_playerlist, list) and live_playerlist:
+        from ranked_insights import compute_live_teams_item_gold
+        summary = compute_live_teams_item_gold(live_playerlist)
+    if not isinstance(summary, dict):
+        return list(team_one or ()), list(team_two or ()), None
+
+    by_tc = summary.get('byTeamChampion') if isinstance(summary.get('byTeamChampion'), dict) else {}
+    by_c = summary.get('byChampionId') if isinstance(summary.get('byChampionId'), dict) else {}
+    by_tp = summary.get('byTeamPosition') if isinstance(summary.get('byTeamPosition'), dict) else {}
+    cnt_tc = summary.get('itemCountByTeamChampion') if isinstance(summary.get('itemCountByTeamChampion'), dict) else {}
+    cnt_c = summary.get('itemCountByChampionId') if isinstance(summary.get('itemCountByChampionId'), dict) else {}
+
+    def _enrich_side(rows: list[dict[str, Any]], team_key: str) -> list[dict[str, Any]]:
+        out_rows: list[dict[str, Any]] = []
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            cid = _positive_int(row.get('championId'))
+            gold: int | None = None
+            item_cnt: int | None = None
+            if cid is not None:
+                if (team_key, cid) in by_tc:
+                    gold = int(by_tc[(team_key, cid)])
+                elif cid in by_c:
+                    gold = int(by_c[cid])
+                if (team_key, cid) in cnt_tc:
+                    item_cnt = int(cnt_tc[(team_key, cid)])
+                elif cid in cnt_c:
+                    item_cnt = int(cnt_c[cid])
+            if gold is None:
+                pos = normalize_lane(row.get('position'))
+                if pos and (team_key, pos) in by_tp:
+                    gold = int(by_tp[(team_key, pos)])
+            if gold is not None or item_cnt is not None:
+                updated = dict(row)
+                if gold is not None:
+                    updated['itemGold'] = gold
+                if item_cnt is not None:
+                    updated['itemCount'] = item_cnt
+                out_rows.append(updated)
+            else:
+                out_rows.append(row)
+        return out_rows
+
+    return _enrich_side(team_one, 'ORDER'), _enrich_side(team_two, 'CHAOS'), summary
 
 
 def extract_champ_select_teammates(
@@ -1320,10 +1384,14 @@ class LocalRankedClient:
             req = urllib.request.Request(url, headers=headers, method='GET')
 
             lo, hi = self.jitter_range
-            if hi > 0:
+            if hi > 0 and not live_api:
                 self._sleep(random.uniform(lo, hi))
 
-            with self._semaphore:
+            # Local 2999 Live Client API is game-engine loopback (never LCU-rate-limited);
+            # avoid waiting behind slow/timing-out LCU stats workers on self._semaphore.
+            if not live_api:
+                self._semaphore.acquire()
+            try:
                 try:
                     with self._opener.open(req, timeout=self.timeout) as resp:
                         status = getattr(resp, 'status', 200) or 200
@@ -1360,6 +1428,9 @@ class LocalRankedClient:
                                     creds = refreshed
                                     continue
                     return 0, None
+            finally:
+                if not live_api:
+                    self._semaphore.release()
         return 0, None
 
     def fetch_live_playerlist(self) -> list[dict[str, Any]] | None:
@@ -1462,7 +1533,7 @@ class LocalRankedClient:
         if status != 'ok':
             return hidden_player_stats(
                 puuid=puuid, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason=status,
+                side=side, is_self=is_self, reason=status, position=position,
             )
         solo = _sanitize_season_rank(
             ranked.get('solo'),
@@ -1494,7 +1565,7 @@ class LocalRankedClient:
         if not has_any_data:
             return hidden_player_stats(
                 puuid=puuid, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason='empty',
+                side=side, is_self=is_self, reason='empty', position=position,
             )
         out = {
             'status': 'ok',
@@ -1561,7 +1632,7 @@ class LocalRankedClient:
         if not resolved_puuid:
             return hidden_player_stats(
                 puuid=None, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason='no_puuid',
+                side=side, is_self=is_self, reason='no_puuid', position=position,
             )
 
         now = self._clock()
@@ -1586,7 +1657,7 @@ class LocalRankedClient:
                     self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason=reason,
+                side=side, is_self=is_self, reason=reason, position=position,
             )
 
         m_status, m_data = self._local_get_json(
@@ -1601,7 +1672,7 @@ class LocalRankedClient:
                     self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason=reason,
+                side=side, is_self=is_self, reason=reason, position=position,
             )
 
         ranked = parse_ranked_stats_response(r_data) if r_status == 200 else {}
@@ -1624,7 +1695,7 @@ class LocalRankedClient:
                     self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
-                side=side, is_self=is_self, reason=reason,
+                side=side, is_self=is_self, reason=reason, position=position,
             )
 
         with self._lock:
@@ -1733,8 +1804,16 @@ class LocalRankedClient:
             [row for row in batch if row.get('side') == 'teamTwo'],
             queue_id=qid,
         )
+        gold_summary: dict[str, Any] | None = None
+        if isinstance(live, list) and live:
+            try:
+                team_one, team_two, gold_summary = attach_live_item_gold(
+                    team_one, team_two, live_playerlist=live,
+                )
+            except Exception:
+                gold_summary = None
         all_rows = team_one + team_two
-        return {
+        snapshot: dict[str, Any] = {
             'phase': 'match',
             'queueId': qid,
             'isRanked': extracted['isRanked'],
@@ -1746,6 +1825,9 @@ class LocalRankedClient:
                 if type(row.get('championId')) is int and row['championId'] > 0
             },
         }
+        if isinstance(gold_summary, dict):
+            snapshot['itemGold'] = gold_summary
+        return snapshot
 
 
 class RankedStatsService:
@@ -1905,6 +1987,8 @@ class RankedStatsService:
                 if data is not None and (bool(data.get('teamOne')) or bool(data.get('teamTwo'))):
                     self._active_key = key
                     self._snapshot = data
+                    if self._live_item_gold is None and isinstance(data.get('itemGold'), dict):
+                        self._live_item_gold = data['itemGold']
 
         self._executor.submit(_work)
         with self._lock:

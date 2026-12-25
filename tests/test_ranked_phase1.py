@@ -1505,7 +1505,7 @@ class AuthoritativeLanesAndBotDuoMatchupTests(unittest.TestCase):
         self.assertIn('19.8k', drawn)
         self.assertIn('+3.1k', drawn)
         # Per-lane center-axis gold diffs + hidden Thresh (3.2k vs 2.5k -> +0.7k) still displayed!
-        self.assertIn('隐藏', drawn)
+        self.assertIn('隐藏/暂无', drawn)
         self.assertIn('3.2k', drawn)
         self.assertIn('+1.2k', drawn)
         self.assertIn('+0.7k', drawn)

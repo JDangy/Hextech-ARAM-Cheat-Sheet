@@ -2260,6 +2260,8 @@ class Shower:
         item_gold = svc.request_live_item_gold(min_interval=1.5)
         if not snapshot or snapshot.get('phase') != 'match':
             return
+        if item_gold is None and isinstance(snapshot.get('itemGold'), dict):
+            item_gold = snapshot.get('itemGold')
         live_pl = svc.current_live_playerlist()
         resolved = self._resolve_match_lanes(state, snapshot, live_pl)
         team_one, team_two = apply_authoritative_lanes_to_teams(
@@ -2275,17 +2277,27 @@ class Shower:
         )
         if not team_one and not team_two:
             return
-        from ranked_stats import resolve_display_winrate
+        from ranked_stats import attach_live_item_gold, resolve_display_winrate
+        if isinstance(item_gold, dict) or (isinstance(live_pl, list) and live_pl):
+            team_one, team_two, item_gold = attach_live_item_gold(
+                team_one, team_two, live_playerlist=live_pl, item_gold=item_gold,
+            )
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
                 resolve_display_winrate(p), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                p.get('itemGold'),
             ) for p in side)
             for side in (team_one, team_two)
         )
         gold_sig = (
-            (item_gold.get('orderTotal'), item_gold.get('chaosTotal'),
-             tuple(sorted((item_gold.get('byChampionId') or {}).items())))
+            (
+                item_gold.get('orderTotal'),
+                item_gold.get('chaosTotal'),
+                tuple(sorted((item_gold.get('byChampionId') or {}).items())),
+                tuple(sorted((item_gold.get('byTeamChampion') or {}).items())),
+                tuple(sorted((item_gold.get('byTeamPosition') or {}).items())),
+            )
             if isinstance(item_gold, dict) else None
         )
         key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, ranked_data_revision())

@@ -654,17 +654,40 @@ def _player_visible_gold(
     team_key: str,
     item_gold: dict[str, Any] | None,
 ) -> int | None:
-    if not isinstance(player, dict) or not isinstance(item_gold, dict):
+    """Resolve one player's visible equipment gold regardless of ranked stats status (`ok`/`hidden`/`unavailable`/etc.)."""
+    if not isinstance(player, dict):
         return None
-    cid = player.get('championId')
-    if type(cid) is not int or cid <= 0:
-        return None
-    by_tc = item_gold.get('byTeamChampion')
-    if isinstance(by_tc, dict) and (team_key, cid) in by_tc:
-        return int(by_tc[(team_key, cid)])
-    by_c = item_gold.get('byChampionId')
-    if isinstance(by_c, dict) and cid in by_c:
-        return int(by_c[cid])
+    raw_cid = player.get('championId')
+    cid: int | None = None
+    if type(raw_cid) is int and raw_cid > 0:
+        cid = raw_cid
+    elif isinstance(raw_cid, str) and raw_cid.strip().isdigit():
+        parsed = int(raw_cid.strip())
+        if parsed > 0:
+            cid = parsed
+
+    if isinstance(item_gold, dict):
+        if cid is not None:
+            by_tc = item_gold.get('byTeamChampion')
+            if isinstance(by_tc, dict):
+                if (team_key, cid) in by_tc and by_tc[(team_key, cid)] is not None:
+                    return max(0, int(round(float(by_tc[(team_key, cid)]))))
+                if (team_key, str(cid)) in by_tc and by_tc[(team_key, str(cid))] is not None:
+                    return max(0, int(round(float(by_tc[(team_key, str(cid))]))))
+            by_c = item_gold.get('byChampionId')
+            if isinstance(by_c, dict):
+                if cid in by_c and by_c[cid] is not None:
+                    return max(0, int(round(float(by_c[cid]))))
+                if str(cid) in by_c and by_c[str(cid)] is not None:
+                    return max(0, int(round(float(by_c[str(cid)]))))
+        by_tp = item_gold.get('byTeamPosition')
+        pos = _normalize_pos(player.get('position'))
+        if isinstance(by_tp, dict) and pos and (team_key, pos) in by_tp and by_tp[(team_key, pos)] is not None:
+            return max(0, int(round(float(by_tp[(team_key, pos)]))))
+
+    direct = player.get('itemGold')
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and direct >= 0:
+        return int(round(float(direct)))
     return None
 
 
@@ -740,11 +763,11 @@ def _gold_value_color(my_gold: int | None, opp_gold: int | None) -> tuple[int, i
 
 
 def _format_tab_tier(player: dict[str, Any] | None) -> str:
-    """Compact low-noise tier label for Tab rows (e.g. `翡I 62`, `钻IV 28`, `大师 145`, `人机`, `隐藏`)."""
+    """Compact low-noise tier label for Tab rows (e.g. `翡I 62`, `钻IV 28`, `大师 145`, `人机`, `隐藏/暂无`)."""
     if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
         return '人机'
     if not isinstance(player, dict) or player.get('status') != 'ok':
-        return '隐藏'
+        return '隐藏/暂无'
     primary = player.get('primaryRank') or {}
     if isinstance(primary, dict):
         tier = str(primary.get('tier') or '').upper()
@@ -1128,9 +1151,21 @@ def render_tab_ranked_board(
     team_one = order_team_players_by_lane(team_one)
     team_two = order_team_players_by_lane(team_two)
 
+    blue_golds = [_player_visible_gold(p, 'ORDER', item_gold) for p in team_one[:5]]
+    red_golds = [_player_visible_gold(p, 'CHAOS', item_gold) for p in team_two[:5]]
     has_gold = bool(
-        isinstance(item_gold, dict)
-        and (item_gold.get('byChampionId') or item_gold.get('orderTotal') or item_gold.get('chaosTotal'))
+        any(g is not None for g in blue_golds)
+        or any(g is not None for g in red_golds)
+        or (
+            isinstance(item_gold, dict)
+            and (
+                item_gold.get('byChampionId')
+                or item_gold.get('byTeamChampion')
+                or item_gold.get('byTeamPosition')
+                or item_gold.get('orderTotal')
+                or item_gold.get('chaosTotal')
+            )
+        )
     )
     s = float(geo['scale'])
     img_w = int(geo['width'])
@@ -1164,8 +1199,12 @@ def render_tab_ranked_board(
     col_hint_sz = max(9, px(10.6))
     hint_col = (154, 160, 166, 178)
 
-    order_g = int(item_gold.get('orderTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
-    chaos_g = int(item_gold.get('chaosTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
+    sum_blue_g = sum(g for g in blue_golds if isinstance(g, int) and g > 0)
+    sum_red_g = sum(g for g in red_golds if isinstance(g, int) and g > 0)
+    raw_order_g = int(item_gold.get('orderTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
+    raw_chaos_g = int(item_gold.get('chaosTotal') or 0) if (has_gold and isinstance(item_gold, dict)) else 0
+    order_g = max(raw_order_g, sum_blue_g) if has_gold else 0
+    chaos_g = max(raw_chaos_g, sum_red_g) if has_gold else 0
 
     if has_gold and (order_g > 0 or chaos_g > 0):
         tot_diff = order_g - chaos_g
@@ -1267,16 +1306,10 @@ def render_tab_ranked_board(
     draw = ImageDraw.Draw(img)
 
     # Pre-collect all 10 visible equipment gold values so personal bars normalize to the richest player
-    all_golds: list[int] = []
-    if has_gold:
-        for p in team_one[:5]:
-            g = _player_visible_gold(p, 'ORDER', item_gold)
-            if isinstance(g, int) and g > 0:
-                all_golds.append(g)
-        for p in team_two[:5]:
-            g = _player_visible_gold(p, 'CHAOS', item_gold)
-            if isinstance(g, int) and g > 0:
-                all_golds.append(g)
+    all_golds: list[int] = [
+        g for g in (*blue_golds, *red_golds)
+        if has_gold and isinstance(g, int) and g > 0
+    ]
     max_player_gold = max(all_golds) if all_golds else 1000
 
     # Typography sizes for the 5 mirrored rows
@@ -1344,7 +1377,7 @@ def render_tab_ranked_board(
 
             tier_x = safe_l + px(34)
             if p_blue.get('status') != 'ok':
-                blue_placeholder = '人机' if (p_blue.get('isBot') or p_blue.get('status') == 'bot') else '隐藏'
+                blue_placeholder = '人机' if (p_blue.get('isBot') or p_blue.get('status') == 'bot') else '隐藏/暂无'
                 hx.draw_mixed_text(
                     draw, tier_x, cy, blue_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
@@ -1452,7 +1485,7 @@ def render_tab_ranked_board(
 
             tier_rx = safe_r - px(34)
             if p_red.get('status') != 'ok':
-                red_placeholder = '人机' if (p_red.get('isBot') or p_red.get('status') == 'bot') else '隐藏'
+                red_placeholder = '人机' if (p_red.get('isBot') or p_red.get('status') == 'bot') else '隐藏/暂无'
                 hx.draw_mixed_text(
                     draw, tier_rx, cy, red_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,

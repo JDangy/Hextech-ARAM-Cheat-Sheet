@@ -1139,7 +1139,7 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
             )
         self.assertIsNotNone(tab_res)
         texts = [t for _, _, t, _, _ in drawn_calls]
-        for expected in ('双排', '绝活', '补位', '首秀', '4连胜', '3连败', '隐藏'):
+        for expected in ('双排', '绝活', '补位', '首秀', '4连胜', '3连败', '隐藏/暂无'):
             self.assertIn(expected, texts)
 
         # Verify Blue Row 0 (Darius: 3.4 · 67%/18 + 4连胜 + 绝活 + 双排 + 5.2k) has strictly non-overlapping X intervals!
@@ -1545,6 +1545,278 @@ class RankedLossesStrippedAndDisplayWinrateTests(unittest.TestCase):
         self.assertIn('(60场)', tab_texts)
         self.assertIn('(近20场)', tab_texts)
         self.assertIn('—', tab_texts)
+
+    def test_tab_hidden_unavailable_error_loading_players_always_render_gold_totals_and_diffs(self):
+        from unittest.mock import patch
+        import numpy as np
+        import ranked_stats_views as rv
+
+        team_one = [
+            {
+                'championId': 122, 'position': 'top', 'status': 'hidden', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 5200,
+            },
+            {
+                'championId': 64, 'position': 'jungle', 'status': 'ok', 'isSelf': False,
+                'tierLabel': '钻石IV 28LP', 'itemGold': 4500,
+                'primaryRank': {
+                    'tier': 'DIAMOND', 'division': 'IV', 'lp': 28,
+                    'wins': 48, 'losses': 0, 'lossesKnown': False, 'games': 0, 'winRate': None,
+                },
+                'recentGames': 20, 'recentWinRate': 0.55, 'kda': 3.4,
+                'champGames': 12, 'champWinRate': 0.58,
+                'premadeGroupId': 1, 'premadeLabel': '双排', 'premadeSize': 2,
+                'streakTag': '3连胜',
+            },
+            {
+                'championId': 103, 'position': 'middle', 'status': 'ok', 'isSelf': False,
+                'tierLabel': '铂金II 41LP', 'itemGold': 4700,
+                'primaryRank': {
+                    'tier': 'PLATINUM', 'division': 'II', 'lp': 41,
+                    'wins': 45, 'losses': 0, 'lossesKnown': False, 'games': 0, 'winRate': None,
+                },
+                'recentGames': 0, 'recentWinRate': None, 'kda': None,
+            },
+            {
+                'championId': 222, 'position': 'bottom', 'status': 'ok', 'isSelf': True,
+                'tierLabel': '铂金I 82LP', 'itemGold': 5400,
+                'primaryRank': {
+                    'tier': 'PLATINUM', 'division': 'I', 'lp': 82,
+                    'wins': 37, 'losses': 31, 'lossesKnown': True, 'games': 68, 'winRate': 0.5441,
+                },
+                'recentGames': 20, 'recentWinRate': 0.60, 'kda': 3.9,
+                'champGames': 15, 'champWinRate': 0.67,
+                'premadeGroupId': 1, 'premadeLabel': '双排', 'premadeSize': 2,
+                'archetypeTag': '绝活', 'streakTag': '4连胜',
+            },
+            {
+                'championId': 412, 'position': 'utility', 'status': 'hidden', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 3200,
+            },
+        ]
+        team_two = [
+            {
+                'championId': 10, 'position': 'top', 'status': 'ok', 'isSelf': False,
+                'tierLabel': '大师 145LP', 'itemGold': 4000,
+                'primaryRank': {
+                    'tier': 'MASTER', 'division': '', 'lp': 145,
+                    'wins': 82, 'losses': 58, 'lossesKnown': True, 'games': 140, 'winRate': 0.5857,
+                },
+                'recentGames': 20, 'recentWinRate': 0.65, 'kda': 3.6,
+                'champGames': 26, 'champWinRate': 0.62,
+                'archetypeTag': '绝活', 'streakTag': '5连胜',
+            },
+            {
+                'championId': 234, 'position': 'jungle', 'status': 'error', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 4900,
+            },
+            {
+                'championId': 126, 'position': 'middle', 'status': 'unavailable', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 5100,
+            },
+            {
+                'championId': 51, 'position': 'bottom', 'status': 'loading', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 3800,
+            },
+            {
+                'championId': 111, 'position': 'utility', 'status': 'hidden', 'isSelf': False,
+                'tierLabel': '隐藏/暂无', 'itemGold': 2500,
+            },
+        ]
+        # Blue total = 5200+4500+4700+5400+3200 = 23000 (23.0k)
+        # Red total  = 4000+4900+5100+3800+2500 = 20300 (20.3k)
+        # Diff       = +2700 (+2.7k)
+        gold_map_no_totals = {
+            'byTeamChampion': {
+                ('ORDER', p['championId']): p['itemGold'] for p in team_one
+            } | {
+                ('CHAOS', p['championId']): p['itemGold'] for p in team_two
+            },
+        }
+        gold_full = {
+            **gold_map_no_totals,
+            'byChampionId': {p['championId']: p['itemGold'] for p in (*team_one, *team_two)},
+            'orderTotal': 23000,
+            'chaosTotal': 20300,
+        }
+
+        for mode_name, passed_gold in (
+            ('full_item_gold', gold_full),
+            ('by_team_champ_only', gold_map_no_totals),
+            ('player_itemGold_only', None),
+        ):
+            with self.subTest(mode=mode_name):
+                drawn: list[str] = []
+                orig_draw = rv.hx.draw_mixed_text
+
+                def _spy(draw, x, cy, text, *args, **kwargs):
+                    drawn.append(text)
+                    return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+                with patch.object(rv.hx, 'draw_mixed_text', side_effect=_spy):
+                    res = rv.render_tab_ranked_board(
+                        team_one, team_two, 1920, 1080, queue_id=420, item_gold=passed_gold,
+                    )
+                self.assertIsNotNone(res)
+                img, _anchor = res
+                # Top team gold totals include ALL hidden/unavailable/error/loading rows
+                self.assertIn('23.0k', drawn)
+                self.assertIn('20.3k', drawn)
+                self.assertIn('+2.7k', drawn)
+                # All 10 personal equipment values are drawn
+                for g_lbl in ('5.2k', '4.0k', '4.5k', '4.9k', '4.7k', '5.1k', '5.4k', '3.8k', '3.2k', '2.5k'):
+                    self.assertIn(g_lbl, drawn)
+                # All 5 center-axis per-lane diffs are drawn
+                for d_lbl in ('+1.2k', '+0.4k', '+1.6k', '+0.7k'):
+                    self.assertIn(d_lbl, drawn)
+                self.assertEqual(drawn.count('+0.4k'), 2)
+                # Outer stats zone shows 隐藏/暂无 for all 6 non-ok rows, 铂II 41 + — for tier-only mid, ZERO fake 100%
+                self.assertEqual(drawn.count('隐藏/暂无'), 6)
+                self.assertIn('铂II 41', drawn)
+                self.assertIn('(近20场)', drawn)
+                self.assertIn('(68场)', drawn)
+                self.assertNotIn('100%', drawn)
+
+                # Real pixel check: every hidden/unavailable/error/loading row has real bright foreground pixels
+                # in both its equipment value box AND the center-axis diff box!
+                rgba = np.asarray(img)
+                geo = rv.tab_ranked_board_geometry(1920, 1080)
+                mid_x = int(geo['width']) // 2
+                axis_half = round(44 * float(geo['scale']))
+                axis_l = mid_x - axis_half
+                axis_r = mid_x + axis_half
+                y0 = int(geo['rowStartY'])
+                row_h = int(geo['rowHeight'])
+
+                for row_idx in range(5):
+                    ry0 = y0 + row_idx * row_h + 3
+                    ry1 = y0 + (row_idx + 1) * row_h - 3
+                    # Blue personal gold pixel box (just left of center axis)
+                    blue_box = rgba[ry0:ry1, axis_l - 64:axis_l - 4, :3]
+                    self.assertGreater(int((blue_box.max(axis=2) > 150).sum()), 30, f'row {row_idx} blue gold blank')
+                    # Red personal gold pixel box (just right of center axis)
+                    red_box = rgba[ry0:ry1, axis_r + 4:axis_r + 64, :3]
+                    self.assertGreater(int((red_box.max(axis=2) > 150).sum()), 30, f'row {row_idx} red gold blank')
+                    # Center-axis diff pixel box
+                    diff_box = rgba[ry0:ry1, axis_l + 6:axis_r - 6, :3]
+                    self.assertGreater(int((diff_box.max(axis=2) > 150).sum()), 25, f'row {row_idx} center diff blank')
+
+    def test_attach_live_item_gold_and_overlay_tab_cache_key_track_hidden_players(self):
+        from unittest.mock import MagicMock, patch
+        import overlay as ov
+        import ranked_stats_views as rv
+
+        # 1. query_match attaches itemGold/itemCount even on 403/hidden/no_puuid players, and preserves position!
+        def handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                if PUUID_A in req.full_url:
+                    raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+                return _FakeJsonResponse({
+                    'queueMap': {'RANKED_SOLO_5x5': {'tier': 'GOLD', 'division': 'I', 'leaguePoints': 20, 'wins': 10, 'losses': 10}}
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse({'games': {'games': []}})
+            raise AssertionError(req.full_url)
+
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(handler),
+            jitter_range=(0.0, 0.0),
+        )
+        direct_hidden = client.query_player(puuid=PUUID_A, champion_id=122, queue_id=420, position='top')
+        self.assertEqual(direct_hidden['status'], 'hidden')
+        self.assertEqual(direct_hidden['position'], 'top')
+
+        gameflow = {
+            'phase': 'InProgress',
+            'gameData': {
+                'queue': {'id': 420, 'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'},
+                'teamOne': [
+                    {'puuid': PUUID_A, 'championId': 122, 'selectedPosition': 'TOP'},
+                    {'puuid': '00000000-0000-0000-0000-000000000000', 'championId': 412, 'selectedPosition': 'UTILITY'},
+                ],
+                'teamTwo': [
+                    {'puuid': PUUID_B, 'championId': 10, 'selectedPosition': 'TOP'},
+                ],
+            },
+        }
+        live_pl = [
+            {'championId': 122, 'team': 'ORDER', 'position': 'TOP', 'items': [{'itemID': 3071, 'count': 1}]},
+            {'championId': 412, 'team': 'ORDER', 'position': 'UTILITY', 'items': [{'itemID': 3158, 'count': 1}]},
+            {'championId': 10, 'team': 'CHAOS', 'position': 'TOP', 'items': [{'itemID': 3115, 'count': 1}]},
+        ]
+        snap = client.query_match(gameflow_session=gameflow, live_playerlist=live_pl, self_puuid=PUUID_B)
+        self.assertEqual(snap['teamOne'][0]['status'], 'hidden')
+        self.assertEqual(snap['teamOne'][1]['status'], 'hidden')
+        self.assertGreater(snap['teamOne'][0].get('itemGold', 0), 0)
+        self.assertGreater(snap['teamOne'][1].get('itemGold', 0), 0)
+        self.assertEqual(snap['teamOne'][0].get('itemCount'), 1)
+        self.assertEqual(snap['teamOne'][1].get('itemCount'), 1)
+        self.assertEqual(
+            snap['itemGold']['orderTotal'],
+            snap['teamOne'][0]['itemGold'] + snap['teamOne'][1]['itemGold'],
+        )
+
+        # 2. Shower.refresh_ranked_tab invalidates cache & redraws immediately when a hidden player buys an item!
+        sh = ov.Shower.__new__(ov.Shower)
+        sh.settings = MagicMock(
+            ranked_stats_enabled=True,
+            ranked_mode_enabled=True,
+            ranked_spell_stopwatch_enabled=False,
+        )
+        fake_panel = MagicMock()
+        fake_panel.visible = True
+        fake_panel.show_decoration.return_value = True
+        sh.ranked_tab_panel = fake_panel
+        sh.ranked_tab_key = None
+        sh.ranked_bp_final_lanes = None
+        sh.ranked_loading_roster_cache = None
+        sh.hide_ranked_tab = MagicMock()
+        sh.hide_ranked_tab_timers = MagicMock()
+
+        gold_state = {
+            'cur': {
+                'orderTotal': 5200, 'chaosTotal': 4000,
+                'byChampionId': {122: 5200, 10: 4000},
+                'byTeamChampion': {('ORDER', 122): 5200, ('CHAOS', 10): 4000},
+                'byTeamPosition': {('ORDER', 'top'): 5200, ('CHAOS', 'top'): 4000},
+            }
+        }
+        fake_svc = MagicMock()
+        fake_svc.request_match.return_value = {
+            'phase': 'match', 'queueId': 420, 'isRanked': True,
+            'teamOne': [{'championId': 122, 'position': 'top', 'status': 'hidden', 'tierLabel': '隐藏/暂无'}],
+            'teamTwo': [{'championId': 10, 'position': 'top', 'status': 'ok', 'tierLabel': '大师 145LP'}],
+        }
+        fake_svc.request_live_item_gold.side_effect = lambda **_kw: gold_state['cur']
+        fake_svc.current_live_playerlist.return_value = None
+        sh._ranked_stats_service = lambda: fake_svc
+
+        owner = MagicMock(target_hwnd=1001, target_rect=(0, 0, 1920, 1080), mon={'left': 0, 'top': 0, 'width': 1920, 'height': 1080})
+        st = {'state': 'in_game', 'queueId': 420, 'heroId': 122, 'gameMode': 'CLASSIC'}
+
+        render_calls = []
+        orig_render = rv.render_tab_ranked_board
+
+        def _spy_render(t1, t2, *args, **kwargs):
+            render_calls.append((t1[0].get('itemGold'), kwargs.get('item_gold', {}).get('orderTotal')))
+            return orig_render(t1, t2, *args, **kwargs)
+
+        with patch('ranked_stats_views.render_tab_ranked_board', side_effect=_spy_render):
+            sh.refresh_ranked_tab(owner, st, True, True, fresh=True)
+            sh.refresh_ranked_tab(owner, st, True, True, fresh=True)  # cache hit
+            self.assertEqual(len(render_calls), 1)
+            self.assertEqual(render_calls[0], (5200, 5200))
+            # Hidden player buys an item -> gold changes from 5200 to 6300 -> must redraw immediately!
+            gold_state['cur'] = {
+                'orderTotal': 6300, 'chaosTotal': 4000,
+                'byChampionId': {122: 6300, 10: 4000},
+                'byTeamChampion': {('ORDER', 122): 6300, ('CHAOS', 10): 4000},
+                'byTeamPosition': {('ORDER', 'top'): 6300, ('CHAOS', 'top'): 4000},
+            }
+            sh.refresh_ranked_tab(owner, st, True, True, fresh=True)
+            self.assertEqual(len(render_calls), 2)
+            self.assertEqual(render_calls[1], (6300, 6300))
 
 
 if __name__ == '__main__':
