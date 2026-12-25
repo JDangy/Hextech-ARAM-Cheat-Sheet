@@ -100,13 +100,14 @@ internal sealed partial class LeagueSkin {
         BindSwitch("RankedSpellStopwatch",(s,v)=>s.rankedSpellStopwatch=v);
         BindSwitch("RankedCustomPractice",(s,v)=>s.rankedCustomPractice=v);
         BindSwitch("RankedStats",(s,v)=>s.rankedStats=v);
+        BindSwitch("RankedSgp",(s,v)=>s.rankedSgp=v);
         BindSwitch("TabStrip",(s,v)=>s.tab=v);
         BindSwitch("ShopPanel",(s,v)=>s.shop=v);
         Button("CounterSrcDual").Click+=delegate{ Change(s=>s.rankedCounterSource="dual"); };
         Button("CounterSrcQq101").Click+=delegate{ Change(s=>s.rankedCounterSource="qq101"); };
         Button("CounterSrcOpgg").Click+=delegate{ Change(s=>s.rankedCounterSource="opgg"); };
         Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
-        Button("ResetRanked").Click+=delegate{ Change(s=>{s.rankedStats=s.rankedBpCounter=s.rankedBpRunes=s.rankedBpComp=s.rankedMatchupCard=s.rankedLedger=s.rankedAutoUpdate=true;s.rankedSpellStopwatch=false;s.rankedCustomPractice=false;s.rankedCounterSource="dual";}); };
+        Button("ResetRanked").Click+=delegate{ Change(s=>{s.rankedStats=s.rankedSgp=s.rankedBpCounter=s.rankedBpRunes=s.rankedBpComp=s.rankedMatchupCard=s.rankedLedger=s.rankedAutoUpdate=true;s.rankedSpellStopwatch=false;s.rankedCustomPractice=false;s.rankedCounterSource="dual";}); };
         Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
         Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
         Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
@@ -194,7 +195,7 @@ internal sealed partial class LeagueSkin {
         Check("LoadingStats").IsChecked=s.loading; Check("TabStrip").IsChecked=s.tab; Check("ShopPanel").IsChecked=s.shop;
         Check("RankedBpCounter").IsChecked=s.rankedBpCounter; Check("RankedBpRunes").IsChecked=s.rankedBpRunes;
         Check("RankedBpComp").IsChecked=s.rankedBpComp; Check("RankedMatchupCard").IsChecked=s.rankedMatchupCard;
-        Check("RankedLedger").IsChecked=s.rankedLedger; Check("RankedAutoUpdate").IsChecked=s.rankedAutoUpdate; Check("RankedSpellStopwatch").IsChecked=s.rankedSpellStopwatch; Check("RankedCustomPractice").IsChecked=s.rankedCustomPractice; Check("RankedStats").IsChecked=s.rankedStats;
+        Check("RankedLedger").IsChecked=s.rankedLedger; Check("RankedAutoUpdate").IsChecked=s.rankedAutoUpdate; Check("RankedSpellStopwatch").IsChecked=s.rankedSpellStopwatch; Check("RankedCustomPractice").IsChecked=s.rankedCustomPractice; Check("RankedStats").IsChecked=s.rankedStats; Check("RankedSgp").IsChecked=s.rankedSgp;
         SelectTag(Button("CounterSrcDual"),s.rankedCounterSource=="dual");
         SelectTag(Button("CounterSrcQq101"),s.rankedCounterSource=="qq101");
         SelectTag(Button("CounterSrcOpgg"),s.rankedCounterSource=="opgg");

@@ -2232,23 +2232,25 @@ def apply_authoritative_lanes_to_teams(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return shallow copies of teamOne/teamTwo with each player's `position` updated to authoritative lanes.
 
-    When a player's lane changes and role-history metadata is present, recomputes `archetypeTag` in memory
-    so BP-guessed lanes never leave stale `补位` tags after authoritative lane confirmation.
+    When a player's lane changes and role-history metadata is present, recomputes `archetypeTag` (`补(X)` / `补位` / ...)
+    and team-level role-calibrated `coreTag` (`核心`, max 2 per team) in memory so BP-guessed lanes never leave stale tags.
     """
     if not isinstance(resolved, dict):
         return list(team_one or ()), list(team_two or ())
     t1_map = resolved.get('teamOneLanesByChamp') or {}
     t2_map = resolved.get('teamTwoLanesByChamp') or {}
-    from ranked_stats import classify_player_archetype
+    from ranked_stats import assign_team_core_tags, classify_player_archetype
 
     def _patch(rows: list[dict[str, Any]], lmap: dict[int, str]) -> list[dict[str, Any]]:
         patched: list[dict[str, Any]] = []
+        any_lane_changed = False
         for row in rows or ():
             if not isinstance(row, dict):
                 continue
             cid = _positive_int(row.get('championId'))
             lane = lmap.get(cid) if cid is not None else None
             if lane and row.get('position') != lane:
+                any_lane_changed = True
                 updated = {**row, 'position': lane}
                 if (
                     updated.get('status') == 'ok'
@@ -2258,6 +2260,11 @@ def apply_authoritative_lanes_to_teams(
                 patched.append(updated)
             else:
                 patched.append(row)
+        if any_lane_changed and any(
+            isinstance(r, dict) and (r.get('teamShareGames') or 0) > 0
+            for r in patched
+        ):
+            patched = assign_team_core_tags(patched)
         return patched
 
     return _patch(team_one, t1_map), _patch(team_two, t2_map)

@@ -22,7 +22,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ranked_counter_data import CANONICAL_LANES, LANE_FULL_LABELS_ZH, LANE_LABELS_ZH
 from ranked_stats import resolve_display_winrate
-from ranked_stats_views import format_loading_tier, format_loading_tier_compact, tier_color, wr_color
+from ranked_stats_views import (
+    format_loading_tier,
+    format_loading_tier_compact,
+    select_player_micro_badges,
+    tier_color,
+    wr_color,
+)
 import panel_design as data
 import ranked_ui_style as hx
 
@@ -357,7 +363,12 @@ def _format_ally_header_segments(
         segs.append((' · ', False, dot_col))
         segs.append((f'{wr * 100:.0f}%', True, wr_color(wr)))
     if not compact:
-        if streak:
+        badges = select_player_micro_badges(stats, max_badges=1)
+        if badges:
+            b_txt, b_col = badges[0]
+            segs.append((' · ', False, dot_col))
+            segs.append((b_txt, True, b_col))
+        elif streak:
             s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
             segs.append((' · ', False, dot_col))
             segs.append((streak, True, s_col))

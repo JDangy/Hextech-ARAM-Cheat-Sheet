@@ -27,6 +27,7 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_counter_data.py',
     'mvp/vision/ranked_counter.py',
     'mvp/vision/ranked_stats.py',
+    'mvp/vision/ranked_sgp.py',
     'mvp/vision/ranked_stats_views.py',
     'mvp/vision/ranked_bp_overlay.py',
     'mvp/vision/ranked_runes.py',

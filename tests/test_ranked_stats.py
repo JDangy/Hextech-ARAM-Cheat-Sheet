@@ -933,15 +933,20 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
             current_lane='top', recent_role_counts={'top': 16},
         ))
 
-        # 补位 branches (also accepts uppercase TOP/MID/SUPPORT keys)
+        # 补位 branches (also accepts uppercase TOP/MID/SUPPORT keys; clear main role -> 补(上))
         self.assertEqual(rs.classify_player_archetype(
             recent_ranked_games=10, current_champion_id=64, current_champ_games=2, current_champ_wr=0.50,
             current_lane='JUNGLE', recent_role_counts={'TOP': 8, 'MID': 2},
-        ), '补位')
-        # Secondary 补位 rule: rg >= 15, lane_games <= 1, cg == 0
+        ), '补(上)')
+        # Secondary 补位 rule: rg >= 15, lane_games <= 1, cg == 0 -> 补(上)
         self.assertEqual(rs.classify_player_archetype(
             recent_ranked_games=16, current_champion_id=412, current_champ_games=0, current_champ_wr=None,
             current_lane='SUPPORT', recent_role_counts={'TOP': 15, 'SUPPORT': 1},
+        ), '补(上)')
+        # Dispersed roles without >=35% main role -> falls back to generic 补位
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=12, current_champion_id=412, current_champ_games=0, current_champ_wr=None,
+            current_lane='utility', recent_role_counts={'top': 3, 'jungle': 3, 'middle': 3, 'bottom': 3},
         ), '补位')
         # Insufficient role-tagged games (< 8) -> does NOT false-positive 补位
         self.assertEqual(rs.classify_player_archetype(
@@ -961,13 +966,13 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
             recent_ranked_games=12, current_champion_id=122, current_champ_games=6, current_champ_wr=0.67,
             current_lane='jungle', recent_role_counts={'top': 12},
         ), '绝活')
-        # Qualifies for both 补位 and 首秀 -> 补位 wins!
+        # Qualifies for both 补位 and 首秀 -> 补(上) wins!
         self.assertEqual(rs.classify_player_archetype(
             recent_ranked_games=12, current_champion_id=64, current_champ_games=0, current_champ_wr=None,
             current_lane='jungle', recent_role_counts={'top': 12},
-        ), '补位')
+        ), '补(上)')
 
-        # Authoritative lane re-confirmation recomputes 补位 -> clears stale BP-guessed autofill!
+        # Authoritative lane re-confirmation recomputes 补(上) -> clears stale BP-guessed autofill!
         player_bp_guessed = {
             'status': 'ok',
             'championId': 122,
@@ -976,9 +981,9 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
             'champGames': 3,
             'champWinRate': 0.67,
             'recentRoleCounts': {'top': 12},
-            'archetypeTag': '补位',
+            'archetypeTag': '补(上)',
         }
-        self.assertEqual(rs.classify_player_archetype(player_bp_guessed), '补位')
+        self.assertEqual(rs.classify_player_archetype(player_bp_guessed), '补(上)')
         t1_new, _ = ri.apply_authoritative_lanes_to_teams(
             [player_bp_guessed],
             [],
@@ -1083,7 +1088,7 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
         self.assertEqual(t1[0]['archetypeTag'], '绝活')
         self.assertIsNone(t1[1]['archetypeTag'])
         self.assertEqual(t1[2]['archetypeTag'], '首秀')
-        self.assertEqual(t1[3]['archetypeTag'], '补位')
+        self.assertEqual(t1[3]['archetypeTag'], '补(上)')
         self.assertIsNone(t1[4]['archetypeTag'])
 
     def test_loading_and_tab_v5_render_with_duo_groups_and_archetypes_no_overflow(self):

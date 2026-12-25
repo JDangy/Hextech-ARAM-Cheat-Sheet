@@ -17,6 +17,7 @@ import errno
 import http.client
 import inspect
 import json
+import math
 import random
 import re
 import ssl
@@ -35,7 +36,7 @@ from ranked_counter import (
     is_champ_select_anonymous,
     queue_metadata,
 )
-from ranked_counter_data import normalize_lane
+from ranked_counter_data import CANONICAL_LANES, normalize_lane
 
 LIVE_PLAYERLIST_URL = 'https://127.0.0.1:2999/liveclientdata/playerlist'
 _LOCAL_HOSTS = frozenset(('127.0.0.1', 'localhost'))
@@ -77,6 +78,21 @@ DEFAULT_BACKOFF_BASE = 2.0
 DEFAULT_BACKOFF_MAX = 60.0
 DEFAULT_MATCH_RETRY_DELAYS: tuple[float, ...] = (8.0, 20.0)
 DEFAULT_BP_RETRY_DELAYS: tuple[float, ...] = (8.0, 20.0)
+
+_ROLE_SHORT_ZH: dict[str, str] = {
+    'top': '上',
+    'jungle': '野',
+    'middle': '中',
+    'bottom': '下',
+    'utility': '辅',
+}
+TILT_RECENCY_MAX_MS = 10_800_000     # 3 hours since most recent game ended
+TILT_INTERGAME_MAX_MS = 1_800_000    # 30 minutes max gap between consecutive tilt losses
+TILT_FUTURE_SKEW_MS = 300_000        # 5 minutes tolerance for minor clock skew
+CORE_MIN_RECENT_GAMES = 10
+CORE_MIN_WIN_RATE = 0.56
+CORE_MIN_TEAM_SHARE_GAMES = 6
+CORE_MAX_PER_TEAM = 2
 
 TIER_LABELS_ZH = {
     'IRON': '黑铁',
@@ -364,6 +380,30 @@ def _positive_int(value: Any) -> int | None:
     return None
 
 
+def _timestamp_ms(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value > 0:
+        return int(round(value))
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _valid_float(value: Any, *, lo: float = 0.0, hi: float | None = None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    if not math.isfinite(f) or f < lo:
+        return None
+    if hi is not None and f > hi:
+        return None
+    return f
+
+
 def _extract_participant_team_id(game: dict[str, Any], part: dict[str, Any]) -> int | None:
     tid = _positive_int(part.get('teamId'))
     if tid is not None:
@@ -427,6 +467,7 @@ def parse_match_history_response(
     summoner_id: int | None = None,
     ranked_queues: frozenset[int] = RANKED_QUEUES,
     max_recent: int = 20,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Filter local match history to recent ranked games and compute WR, champ WR, KDA, streak, and social metadata."""
     games_list: list[dict[str, Any]] = []
@@ -439,8 +480,13 @@ def parse_match_history_response(
     elif isinstance(raw, list):
         games_list = [g for g in raw if isinstance(g, dict)]
 
-    # Sort newest first by gameCreation timestamp if present.
-    games_list.sort(key=lambda g: g.get('gameCreation') or 0, reverse=True)
+    # Sort newest first by explicit gameEndTimestamp (if present) or gameCreation.
+    def _sort_key(g: dict[str, Any]) -> tuple[int, int]:
+        c_ms = _timestamp_ms(g.get('gameCreation')) or 0
+        e_ms = _timestamp_ms(g.get('gameEndTimestamp'))
+        return (e_ms if e_ms is not None else c_ms, c_ms)
+
+    games_list.sort(key=_sort_key, reverse=True)
 
     ranked_records: list[dict[str, Any]] = []
     same_team_games: list[tuple[int, int]] = []
@@ -459,7 +505,10 @@ def parse_match_history_response(
         if not part:
             continue
         stats = part.get('stats') if isinstance(part.get('stats'), dict) else {}
-        early_surrender = stats.get('gameEndedInEarlySurrender') is True
+        early_surrender = (
+            stats.get('gameEndedInEarlySurrender') is True
+            or part.get('gameEndedInEarlySurrender') is True
+        )
         gid = _positive_int(game.get('gameId'))
         tid = _extract_participant_team_id(game, part)
 
@@ -492,6 +541,52 @@ def parse_match_history_response(
         assists = int(stats.get('assists') or 0)
         cid = _positive_int(part.get('championId'))
         lane = _extract_participant_lane(part)
+
+        creation_ms = _timestamp_ms(game.get('gameCreation'))
+        end_ms = _timestamp_ms(game.get('gameEndTimestamp'))
+        dur_f = float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None
+        if end_ms is None and creation_ms is not None and dur_f is not None and dur_f > 0:
+            end_ms = int(round(creation_ms + dur_f * 1000.0))
+
+        gold_earned = max(0, int(stats.get('goldEarned') or 0))
+        vision_score = max(0, int(stats.get('visionScore') or 0))
+        dmg_to_champs = max(0, int(stats.get('totalDamageDealtToChampions') or 0))
+
+        # Compute team share ratios only when multi-participant same-team stats are present.
+        all_parts = game.get('participants') if isinstance(game.get('participants'), list) else []
+        same_team_parts = [
+            tp for tp in all_parts
+            if isinstance(tp, dict) and tid is not None and _extract_participant_team_id(game, tp) == tid
+        ]
+        dmg_share: float | None = None
+        kp: float | None = None
+        gold_share: float | None = None
+        dmg_per_gold: float | None = None
+        vpm: float | None = None
+        if len(same_team_parts) >= 2:
+            team_dmg = sum(
+                max(0, int((tp.get('stats') or {}).get('totalDamageDealtToChampions') or 0))
+                for tp in same_team_parts
+            )
+            team_kills = sum(
+                max(0, int((tp.get('stats') or {}).get('kills') or 0))
+                for tp in same_team_parts
+            )
+            team_gold = sum(
+                max(0, int((tp.get('stats') or {}).get('goldEarned') or 0))
+                for tp in same_team_parts
+            )
+            if team_dmg > 0 and 'totalDamageDealtToChampions' in stats:
+                dmg_share = round(min(1.0, dmg_to_champs / float(team_dmg)), 4)
+            if team_kills > 0:
+                kp = round(min(1.0, (max(0, kills) + max(0, assists)) / float(team_kills)), 4)
+            if team_gold > 0 and gold_earned > 0:
+                gold_share = round(min(1.0, gold_earned / float(team_gold)), 4)
+            if dmg_share is not None and gold_share is not None and gold_share > 1e-6:
+                dmg_per_gold = round(dmg_share / gold_share, 4)
+        if dur_f is not None and dur_f > 0 and 'visionScore' in stats:
+            vpm = round(vision_score / (dur_f / 60.0), 4)
+
         ranked_records.append({
             'win': win,
             'kills': max(0, kills),
@@ -501,15 +596,151 @@ def parse_match_history_response(
             'queueId': qid,
             'gameId': gid,
             'teamId': tid,
-            'gameDuration': duration if isinstance(duration, (int, float)) else None,
+            'gameDuration': dur_f,
+            'gameCreation': creation_ms,
+            'gameEndTimestamp': end_ms,
             'lane': lane,
+            'goldEarned': gold_earned,
+            'visionScore': vision_score,
+            'totalDamageDealtToChampions': dmg_to_champs,
+            'teamDamagePercentage': dmg_share,
+            'killParticipation': kp,
+            'visionScorePerMinute': vpm,
+            'teamGoldPercentage': gold_share,
+            'dmgPerGold': dmg_per_gold,
+            'wasSevereTransgressor': (
+                stats.get('wasSevereTransgressor') is True or part.get('wasSevereTransgressor') is True
+            ),
+            'wasAfk': (stats.get('wasAfk') is True or part.get('wasAfk') is True),
         })
 
     return summarize_ranked_records(
         ranked_records,
         champion_id=champion_id,
         same_team_games=tuple(same_team_games),
+        now_ms=now_ms,
     )
+
+
+def _record_timestamps_ms(rec: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """Return `(start_ms, end_ms, duration_ms)` derived safely from one ranked record."""
+    start_ms = _timestamp_ms(rec.get('gameCreation'))
+    end_ms = _timestamp_ms(rec.get('gameEndTimestamp'))
+    dur = rec.get('gameDuration')
+    dur_ms = (
+        int(round(float(dur) * 1000.0))
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0
+        else None
+    )
+    if end_ms is None and start_ms is not None and dur_ms is not None:
+        end_ms = start_ms + dur_ms
+    if start_ms is None and end_ms is not None and dur_ms is not None:
+        start_ms = max(0, end_ms - dur_ms)
+    return start_ms, end_ms, dur_ms
+
+
+def classify_player_tilt(
+    records: list[dict[str, Any]] | None,
+    *,
+    now_ms: int | None = None,
+    status: str = 'ok',
+    is_bot: bool = False,
+) -> str:
+    """Strictly 3-layer tilt detector (`红温` or ''). Zero dependency on pings!
+
+    Triggers ONLY when ALL 3 layers pass:
+      1. Current consecutive loss streak >= 3 (strictly newest-first).
+      2. Active rage-queueing right now: latest loss ended <= 3h ago AND gaps between the
+         3 consecutive losses are each <= 30m (missing timestamps conservatively return '').
+      3. At least 1 in-game breakdown signal across the 3 losses:
+         - avg deaths >= 8.0 AND (>= 1.35 * overall avg deaths when sample >= 6, else >= 9.0);
+         - OR 3-game KDA < 1.3 AND avg deaths >= 6.0;
+         - OR any of the 3 games flagged `wasSevereTransgressor` or `wasAfk`.
+    """
+    if status in ('hidden', 'bot') or is_bot or not isinstance(records, list) or len(records) < 3:
+        return ''
+
+    valid_rows = [r for r in records if isinstance(r, dict) and isinstance(r.get('win'), bool)]
+    if len(valid_rows) < 3:
+        return ''
+
+    # Sort newest-first when timestamps are present; preserve input order when absent.
+    if any(_timestamp_ms(r.get('gameEndTimestamp')) is not None or _timestamp_ms(r.get('gameCreation')) is not None for r in valid_rows):
+        indexed = list(enumerate(valid_rows))
+        indexed.sort(
+            key=lambda pair: (
+                _timestamp_ms(pair[1].get('gameEndTimestamp')) or _timestamp_ms(pair[1].get('gameCreation')) or 0,
+                _timestamp_ms(pair[1].get('gameCreation')) or 0,
+                -pair[0],
+            ),
+            reverse=True,
+        )
+        ordered = [r for _, r in indexed]
+    else:
+        ordered = valid_rows
+
+    # Layer 1: Current loss streak >= 3.
+    loss_streak = 0
+    for r in ordered:
+        if r['win'] is False:
+            loss_streak += 1
+        else:
+            break
+    if loss_streak < 3:
+        return ''
+
+    recent3 = ordered[:3]
+
+    # Layer 2: Actively tilt-queueing right now (strict timestamp requirements).
+    ref_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    times = [_record_timestamps_ms(r) for r in recent3]
+    end0 = times[0][1]
+    if end0 is None:
+        return ''
+    age_ms = ref_now_ms - end0
+    if age_ms > TILT_RECENCY_MAX_MS or age_ms < -TILT_FUTURE_SKEW_MS:
+        return ''
+
+    for i in range(2):
+        newer_start, _, _ = times[i]
+        older_start, older_end, older_dur = times[i + 1]
+        if newer_start is not None and older_end is not None:
+            gap_ms = newer_start - older_end
+        elif newer_start is not None and older_start is not None and older_dur is not None:
+            gap_ms = (newer_start - older_start) - older_dur
+        else:
+            return ''
+        if gap_ms > TILT_INTERGAME_MAX_MS or gap_ms < -600_000:
+            return ''
+
+    # Layer 3: In-game breakdown (at least 1).
+    sum_k = sum(max(0, int(r.get('kills') or 0)) for r in recent3)
+    sum_d = sum(max(0, int(r.get('deaths') or 0)) for r in recent3)
+    sum_a = sum(max(0, int(r.get('assists') or 0)) for r in recent3)
+    avg_d3 = sum_d / 3.0
+    kda3 = (sum_k + sum_a) / float(max(1, sum_d))
+
+    total_n = len(ordered)
+    all_avg_d = sum(max(0, int(r.get('deaths') or 0)) for r in ordered) / float(total_n)
+
+    death_spike = (
+        avg_d3 >= 8.0
+        and ((avg_d3 >= 1.35 * all_avg_d) if total_n >= 6 else (avg_d3 >= 9.0))
+    )
+    kda_collapse = kda3 < 1.3 and avg_d3 >= 6.0
+    behavioral_flag = any(
+        r.get('wasSevereTransgressor') is True or r.get('wasAfk') is True
+        for r in recent3
+    )
+    if death_spike or kda_collapse or behavioral_flag:
+        return '红温'
+    return ''
+
+
+def _mean_valid(values: list[float], *, ndigits: int = 4) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / float(len(values)), ndigits)
 
 
 def summarize_ranked_records(
@@ -517,8 +748,9 @@ def summarize_ranked_records(
     *,
     champion_id: int | None = None,
     same_team_games: tuple[tuple[int, int], ...] | list[tuple[int, int]] | dict[int, int] | None = None,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Compute recent ranked WR, current-champion WR, avg KDA, streak, and role/champ/same-team metadata."""
+    """Compute recent ranked WR, current-champion WR, avg KDA, streak, team-share analytics, tilt, and metadata."""
     if same_team_games is not None:
         norm_same_team = _normalize_same_team_games(same_team_games)
     else:
@@ -549,6 +781,13 @@ def summarize_ranked_records(
             'streakKind': None,
             'streakCount': 0,
             'streakTag': '',
+            'tiltTag': '',
+            'teamShareGames': 0,
+            'avgTeamDamageShare': None,
+            'avgKillParticipation': None,
+            'avgVisionPerMin': None,
+            'avgTeamGoldShare': None,
+            'avgDmgPerGold': None,
             'recentSameTeamGames': norm_same_team,
             'recentRoleCounts': {},
             'recentChampCounts': {},
@@ -563,6 +802,12 @@ def summarize_ranked_records(
 
     role_counts: dict[str, int] = {}
     champ_counts: dict[int, int] = {}
+    dmg_shares: list[float] = []
+    kps: list[float] = []
+    vpms: list[float] = []
+    gold_shares: list[float] = []
+    dmg_per_golds: list[float] = []
+    team_share_games = 0
     for r in records:
         lane = normalize_lane(r.get('lane'))
         if lane is not None:
@@ -570,6 +815,25 @@ def summarize_ranked_records(
         rcid = r.get('championId')
         if type(rcid) is int and rcid > 0:
             champ_counts[rcid] = champ_counts.get(rcid, 0) + 1
+        ds = _valid_float(r.get('teamDamagePercentage'), lo=0.0, hi=1.0)
+        kp_v = _valid_float(r.get('killParticipation'), lo=0.0, hi=1.0)
+        vpm_v = _valid_float(r.get('visionScorePerMinute'), lo=0.0)
+        gs = _valid_float(r.get('teamGoldPercentage'), lo=0.0, hi=1.0)
+        dpg = _valid_float(r.get('dmgPerGold'), lo=0.0)
+        if dpg is None and ds is not None and gs is not None and gs > 1e-6:
+            dpg = round(ds / gs, 4)
+        if ds is not None:
+            dmg_shares.append(ds)
+        if kp_v is not None:
+            kps.append(kp_v)
+        if vpm_v is not None:
+            vpms.append(vpm_v)
+        if gs is not None:
+            gold_shares.append(gs)
+        if dpg is not None:
+            dmg_per_golds.append(dpg)
+        if ds is not None or kp_v is not None:
+            team_share_games += 1
 
     champ_games = 0
     champ_wins = 0
@@ -590,6 +854,8 @@ def summarize_ranked_records(
     if streak_count >= 3:
         streak_tag = f'{streak_count}连胜' if first_win else f'{streak_count}连败'
 
+    tilt_tag = classify_player_tilt(records, now_ms=now_ms)
+
     return {
         'recentGames': n,
         'recentWins': wins,
@@ -604,6 +870,13 @@ def summarize_ranked_records(
         'streakKind': streak_kind,
         'streakCount': streak_count,
         'streakTag': streak_tag,
+        'tiltTag': tilt_tag,
+        'teamShareGames': team_share_games,
+        'avgTeamDamageShare': _mean_valid(dmg_shares, ndigits=4),
+        'avgKillParticipation': _mean_valid(kps, ndigits=4),
+        'avgVisionPerMin': _mean_valid(vpms, ndigits=3),
+        'avgTeamGoldShare': _mean_valid(gold_shares, ndigits=4),
+        'avgDmgPerGold': _mean_valid(dmg_per_golds, ndigits=4),
         'recentSameTeamGames': norm_same_team,
         'recentRoleCounts': role_counts,
         'recentChampCounts': champ_counts,
@@ -802,7 +1075,7 @@ def classify_player_archetype(
         ):
             return '绝活'
 
-    # Priority 2: `补位` (Autofill / off-role with authoritative lane known and >= 8 role-tagged games)
+    # Priority 2: `补(主玩位)` / `补位` (Autofill / off-role with authoritative lane known and >= 8 role-tagged games)
     lane = normalize_lane(current_lane if current_lane is not None else p.get('position'))
     raw_roles = recent_role_counts
     if raw_roles is None:
@@ -819,6 +1092,25 @@ def classify_player_archetype(
         if role_total >= 8:
             lane_games = norm_roles.get(lane, 0)
             if lane_games == 0 or (rg >= 15 and lane_games <= 1 and cg == 0):
+                other_roles = [
+                    (cnt, r)
+                    for r, cnt in norm_roles.items()
+                    if r != lane and cnt > 0
+                ]
+                if other_roles:
+                    other_roles.sort(
+                        key=lambda item: (
+                            -item[0],
+                            CANONICAL_LANES.index(item[1]) if item[1] in CANONICAL_LANES else 99,
+                        )
+                    )
+                    main_count, main_role = other_roles[0]
+                    if (
+                        main_count >= 4
+                        and (main_count / float(role_total)) >= 0.35
+                        and main_role in _ROLE_SHORT_ZH
+                    ):
+                        return f'补({_ROLE_SHORT_ZH[main_role]})'
                 return '补位'
 
     # Priority 3: `首秀` (On-role or unknown-role player picking a champion with 0 recent ranked games)
@@ -828,12 +1120,133 @@ def classify_player_archetype(
     return None
 
 
+def _player_effective_core_lane(player: dict[str, Any]) -> str | None:
+    lane = normalize_lane(player.get('position'))
+    if lane is not None:
+        return lane
+    raw_roles = player.get('recentRoleCounts')
+    if not isinstance(raw_roles, dict):
+        raw_roles = player.get('recent_role_counts')
+    if isinstance(raw_roles, dict) and raw_roles:
+        norm_roles: dict[str, int] = {}
+        for k, v in raw_roles.items():
+            lk = normalize_lane(k)
+            if lk is not None and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                norm_roles[lk] = norm_roles.get(lk, 0) + v
+        if norm_roles:
+            best = sorted(
+                norm_roles.items(),
+                key=lambda kv: (-kv[1], CANONICAL_LANES.index(kv[0]) if kv[0] in CANONICAL_LANES else 99),
+            )[0][0]
+            return best
+    return None
+
+
+def score_player_core(player: dict[str, Any] | None) -> float | None:
+    """Role-calibrated carry/core evaluator (`核心`). Returns composite score if qualified, else None.
+
+    Hard preconditions:
+      - status == 'ok', not bot, and mutually exclusive with `tiltTag` (`红温`);
+      - recentGames >= 10, recentWinRate >= 0.56, teamShareGames >= 6.
+    Role-calibrated thresholds:
+      - top / middle / bottom: kda >= 3.0 and (avg_dmg_share >= 0.26 or (avg_dmg_per_gold >= 1.15 and avg_kp >= 0.52))
+      - jungle: kda >= 3.2 and avg_kp >= 0.62 and avg_dmg_share >= 0.20
+      - utility: kda >= 3.5 and avg_kp >= 0.65 and avg_vision_per_min >= 1.8
+    """
+    if not isinstance(player, dict):
+        return None
+    if player.get('status') in ('hidden', 'bot') or player.get('status') != 'ok' or player.get('isBot'):
+        return None
+    if str(player.get('tiltTag') or '').strip():
+        return None
+
+    rg = player.get('recentGames')
+    rwr = player.get('recentWinRate')
+    tsg = player.get('teamShareGames')
+    kda = player.get('kda')
+    if not (isinstance(rg, int) and not isinstance(rg, bool) and rg >= CORE_MIN_RECENT_GAMES):
+        return None
+    if not (isinstance(rwr, (int, float)) and not isinstance(rwr, bool) and float(rwr) >= CORE_MIN_WIN_RATE):
+        return None
+    if not (isinstance(tsg, int) and not isinstance(tsg, bool) and tsg >= CORE_MIN_TEAM_SHARE_GAMES):
+        return None
+    if not (isinstance(kda, (int, float)) and not isinstance(kda, bool)):
+        return None
+
+    lane = _player_effective_core_lane(player)
+    if lane is None:
+        return None
+
+    kda_f = float(kda)
+    rwr_f = float(rwr)
+    avg_dmg = _valid_float(player.get('avgTeamDamageShare'), lo=0.0, hi=1.0)
+    avg_kp = _valid_float(player.get('avgKillParticipation'), lo=0.0, hi=1.0)
+    avg_vpm = _valid_float(player.get('avgVisionPerMin'), lo=0.0)
+    avg_dpg = _valid_float(player.get('avgDmgPerGold'), lo=0.0)
+
+    qualified = False
+    impact = 0.0
+    if lane in ('top', 'middle', 'bottom'):
+        high_dmg = avg_dmg is not None and avg_dmg >= 0.26
+        efficient_carry = (
+            avg_dpg is not None and avg_dpg >= 1.15
+            and avg_kp is not None and avg_kp >= 0.52
+        )
+        if kda_f >= 3.0 and (high_dmg or efficient_carry):
+            qualified = True
+            impact = (avg_dmg or 0.0) * 4.0 + max(0.0, (avg_dpg or 1.0) - 1.0) * 1.5 + (avg_kp or 0.0)
+    elif lane == 'jungle':
+        if (
+            kda_f >= 3.2
+            and avg_kp is not None and avg_kp >= 0.62
+            and avg_dmg is not None and avg_dmg >= 0.20
+        ):
+            qualified = True
+            impact = avg_kp * 2.5 + avg_dmg * 3.0
+    elif lane == 'utility':
+        if (
+            kda_f >= 3.5
+            and avg_kp is not None and avg_kp >= 0.65
+            and avg_vpm is not None and avg_vpm >= 1.8
+        ):
+            qualified = True
+            impact = avg_kp * 2.5 + min(avg_vpm, 4.0) * 0.45
+
+    if not qualified:
+        return None
+    return round((rwr_f - 0.50) * 10.0 + min(kda_f, 8.0) * 0.35 + impact, 4)
+
+
+def assign_team_core_tags(team_players: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Assign `coreTag='核心'` to at most `CORE_MAX_PER_TEAM` (2) top-scoring players on a team."""
+    if not team_players:
+        return []
+    scored: list[tuple[float, int]] = []
+    for idx, player in enumerate(team_players):
+        if not isinstance(player, dict):
+            continue
+        sc = score_player_core(player)
+        if sc is not None:
+            scored.append((sc, idx))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    winners = {idx for _, idx in scored[:CORE_MAX_PER_TEAM]}
+    out: list[dict[str, Any]] = []
+    for idx, player in enumerate(team_players):
+        if not isinstance(player, dict):
+            continue
+        out.append({
+            **player,
+            'coreTag': '核心' if idx in winners else '',
+        })
+    return out
+
+
 def annotate_team_social_and_archetype(
     team_players: list[dict[str, Any]],
     *,
     queue_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Return shallow copies of team players annotated with premade group & 2-char archetype tag."""
+    """Return shallow copies of team players annotated with premade group, archetype, tilt, and team-capped core tags."""
     if not team_players:
         return []
     premades = detect_team_premades(team_players, queue_id=queue_id)
@@ -842,15 +1255,18 @@ def annotate_team_social_and_archetype(
         if not isinstance(player, dict):
             continue
         pm = premades.get(idx)
-        arch = classify_player_archetype(player) if player.get('status') == 'ok' else None
+        is_ok = player.get('status') == 'ok' and not player.get('isBot')
+        arch = classify_player_archetype(player) if is_ok else None
+        tilt = str(player.get('tiltTag') or '').strip() if is_ok else ''
         out.append({
             **player,
             'premadeGroupId': pm['groupId'] if pm else None,
             'premadeLabel': pm['label'] if pm else '',
             'premadeSize': pm['size'] if pm else 0,
             'archetypeTag': arch,
+            'tiltTag': tilt,
         })
-    return out
+    return assign_team_core_tags(out)
 
 
 def is_bot_player(
@@ -925,6 +1341,14 @@ def bot_player_stats(
         'premadeLabel': '',
         'premadeSize': 0,
         'archetypeTag': None,
+        'tiltTag': '',
+        'coreTag': '',
+        'dataSource': 'none',
+        'teamShareGames': 0,
+        'avgTeamDamageShare': None,
+        'avgKillParticipation': None,
+        'avgVisionPerMin': None,
+        'avgDmgPerGold': None,
         'historyPending': False,
         'historyStatus': None,
     }
@@ -944,6 +1368,7 @@ def hidden_player_stats(
     position: str | None = None,
     history_pending: bool = False,
     history_status: int | None = None,
+    data_source: str = 'none',
 ) -> dict[str, Any]:
     """Graceful degraded stats record when profile is private, 403/404/429, or empty."""
     out: dict[str, Any] = {
@@ -979,6 +1404,14 @@ def hidden_player_stats(
         'premadeLabel': '',
         'premadeSize': 0,
         'archetypeTag': None,
+        'tiltTag': '',
+        'coreTag': '',
+        'dataSource': data_source,
+        'teamShareGames': 0,
+        'avgTeamDamageShare': None,
+        'avgKillParticipation': None,
+        'avgVisionPerMin': None,
+        'avgDmgPerGold': None,
         'historyPending': bool(history_pending),
         'historyStatus': history_status,
     }
@@ -1276,6 +1709,9 @@ class LocalRankedClient:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         log_fn: Callable[[str], None] | None = None,
+        sgp_client: Any | None = None,
+        sgp_enabled: bool | Callable[[], bool] | None = None,
+        wall_clock_ms: Callable[[], int] | None = None,
     ):
         self._port_token_fn = port_token_fn
         self._opener = opener or _LOCAL_OPENER
@@ -1292,16 +1728,24 @@ class LocalRankedClient:
         self._clock = clock
         self._sleep = sleep
         self.log_fn = log_fn
+        self._wall_clock_ms = wall_clock_ms
+        self._sgp_client = sgp_client
+        if sgp_client is not None:
+            self._sgp_enabled: bool | Callable[[], bool] = True if sgp_enabled is None else sgp_enabled
+        elif sgp_enabled is not None:
+            self._sgp_enabled = sgp_enabled
+        else:
+            self._sgp_enabled = False
 
         self._lock = threading.Lock()
         self._cred_lock = threading.RLock()
         self._last_rediscover: float = float('-inf')
         self.rediscover_interval: float = 5.0
         self._semaphore = threading.Semaphore(self.max_workers)
-        # puuid -> (expires_at, status, ranked_dict, match_records_list, same_team_games_tuple, history_status)
+        # puuid -> (expires_at, status, ranked_dict, match_records_list, same_team_games_tuple, history_status, data_source)
         self._puuid_cache: dict[
             str,
-            tuple[float, str, dict[str, Any], list[dict[str, Any]], tuple[tuple[int, int], ...], int | None],
+            tuple[Any, ...],
         ] = {}
         # Transient rank-only store for players whose match-history failed transiently (never poisons _puuid_cache).
         # puuid -> (ranked_dict, summoner_id)
@@ -1311,6 +1755,36 @@ class LocalRankedClient:
         self._backoff_until: float = 0.0
         self._consecutive_429: int = 0
         self._consecutive_timeouts: int = 0
+
+    def _is_sgp_enabled(self) -> bool:
+        flag = self._sgp_enabled
+        if callable(flag):
+            try:
+                return bool(flag())
+            except Exception:
+                return False
+        return bool(flag)
+
+    def _get_sgp_client(self) -> Any | None:
+        if not self._is_sgp_enabled():
+            return None
+        with self._lock:
+            if self._sgp_client is not None:
+                return self._sgp_client
+            from ranked_sgp import SgpClient
+            self._sgp_client = SgpClient(
+                port_token_fn=self._credentials,
+                lcu_opener=self._opener,
+                clock=self._clock,
+                sleep=self._sleep,
+                log_fn=self.log_fn,
+            )
+            return self._sgp_client
+
+    def _now_ms(self) -> int:
+        if self._wall_clock_ms is not None:
+            return int(self._wall_clock_ms())
+        return int(time.time() * 1000)
 
     def _credentials(self, *, force: bool = False) -> tuple[str, str] | None:
         # I4: Serialize credential discovery so worker threads never spawn concurrent PowerShell probes.
@@ -1562,12 +2036,14 @@ class LocalRankedClient:
         position: str | None = None,
         history_pending: bool = False,
         history_status: int | None = None,
+        data_source: str = 'none',
     ) -> dict[str, Any]:
         if status != 'ok':
             return hidden_player_stats(
                 puuid=puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=status, position=position,
                 history_pending=history_pending, history_status=history_status,
+                data_source=data_source,
             )
         solo = _sanitize_season_rank(
             ranked.get('solo'),
@@ -1590,6 +2066,7 @@ class LocalRankedClient:
             records,
             champion_id=champion_id,
             same_team_games=same_team_games if same_team_games else None,
+            now_ms=self._now_ms(),
         )
         tier_label = format_tier_short(primary) if primary else '未定级'
         has_any_data = bool(
@@ -1601,6 +2078,7 @@ class LocalRankedClient:
                 puuid=puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason='empty', position=position,
                 history_pending=history_pending, history_status=history_status,
+                data_source=data_source,
             )
         out = {
             'status': 'ok',
@@ -1628,6 +2106,14 @@ class LocalRankedClient:
             'streakKind': summary['streakKind'],
             'streakCount': summary['streakCount'],
             'streakTag': summary['streakTag'],
+            'tiltTag': summary['tiltTag'],
+            'coreTag': '',
+            'dataSource': data_source,
+            'teamShareGames': summary['teamShareGames'],
+            'avgTeamDamageShare': summary['avgTeamDamageShare'],
+            'avgKillParticipation': summary['avgKillParticipation'],
+            'avgVisionPerMin': summary['avgVisionPerMin'],
+            'avgDmgPerGold': summary['avgDmgPerGold'],
             'recentSameTeamGames': summary['recentSameTeamGames'],
             'recentRoleCounts': summary['recentRoleCounts'],
             'recentChampCounts': summary['recentChampCounts'],
@@ -1640,6 +2126,8 @@ class LocalRankedClient:
         if position:
             out['position'] = position
         out['archetypeTag'] = classify_player_archetype(out)
+        if score_player_core(out) is not None:
+            out['coreTag'] = '核心'
         return out
 
     def _remember_partial_ranked(
@@ -1691,10 +2179,13 @@ class LocalRankedClient:
             if ms > max_ms:
                 max_ms = ms
         pending = sum(1 for p in players if isinstance(p, dict) and p.get('historyPending') is True)
+        sgp_cnt = sum(1 for p in players if isinstance(p, dict) and p.get('dataSource') == 'sgp')
+        lcu_cnt = sum(1 for p in players if isinstance(p, dict) and p.get('dataSource') == 'lcu')
         err_text = '{' + ', '.join(f'{k}:{v}' for k, v in sorted(errs.items())) + '}' if errs else '{}'
         line = (
             f'排位战绩汇总：{phase_label} {total}人 | '
             f'ranked200={ranked200}/{total} history200={history200}/{total} '
+            f'sgp={sgp_cnt} lcu={lcu_cnt} '
             f'timeout={timeouts} h403={h403} err={err_text} max_ms={max_ms} pending={pending}'
         )
         try:
@@ -1744,11 +2235,15 @@ class LocalRankedClient:
         with self._lock:
             cached = self._puuid_cache.get(resolved_puuid)
             if cached and cached[0] > now:
-                if len(cached) >= 6:
+                if len(cached) >= 7:
+                    _, status, ranked, records, same_team_games, cached_h_status, cached_source = cached[:7]
+                elif len(cached) >= 6:
                     _, status, ranked, records, same_team_games, cached_h_status = cached[:6]
+                    cached_source = 'lcu' if cached_h_status == 200 else 'none'
                 else:
                     _, status, ranked, records, same_team_games = cached[:5]
                     cached_h_status = 200 if status == 'ok' else None
+                    cached_source = 'lcu' if status == 'ok' else 'none'
                 if _diag is not None:
                     r_cached_st: int | None = 200 if status == 'ok' else None
                     if status.startswith('http_') and status[5:].isdigit():
@@ -1757,6 +2252,7 @@ class LocalRankedClient:
                         cached=True,
                         ranked_status=r_cached_st,
                         history_status=cached_h_status,
+                        data_source=cached_source,
                         max_ms=0,
                     )
                 return self._assemble_player_stats(
@@ -1765,6 +2261,7 @@ class LocalRankedClient:
                     champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
                     is_self=is_self, position=position,
                     history_pending=False, history_status=cached_h_status,
+                    data_source=cached_source,
                 )
 
         quoted = urllib.parse.quote(resolved_puuid, safe='-')
@@ -1781,24 +2278,82 @@ class LocalRankedClient:
                 ttl = self._negative_cache_ttl(r_status)
                 if ttl > 0:
                     with self._lock:
-                        self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), None)
+                        self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), None, 'none')
                 if _diag is not None:
-                    _diag.update(cached=False, ranked_status=r_status, history_status=None, max_ms=max_ms)
+                    _diag.update(cached=False, ranked_status=r_status, history_status=None, data_source='none', max_ms=max_ms)
                 return hidden_player_stats(
                     puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                     side=side, is_self=is_self, reason=reason, position=position,
-                    history_pending=False, history_status=None,
+                    history_pending=False, history_status=None, data_source='none',
                 )
             ranked = parse_ranked_stats_response(r_data) if r_status == 200 else {}
 
-        t1 = time.monotonic()
-        m_status, m_data = self._local_get_json(
-            f'/lol-match-history/v1/products/lol/{quoted}/matches?begIndex=0&endIndex=19',
-            timeout=self.match_history_timeout,
-        )
-        max_ms = max(max_ms, int(round((time.monotonic() - t1) * 1000.0)))
+        # Match-history channel: try CN SGP pure-ranked SUMMARY first when enabled, else/on-error fallback to local LCU.
+        data_source = 'none'
+        summary: dict[str, Any] = {'records': [], 'recentSameTeamGames': ()}
+        m_status = 0
+        used_sgp = False
+        sgp_empty_flex = False
+        now_ms = self._now_ms()
+
+        sgp_cli = self._get_sgp_client()
+        if sgp_cli is not None:
+            t_sgp = time.monotonic()
+            try:
+                sgp_status, sgp_data = sgp_cli.fetch_ranked_summary(
+                    resolved_puuid, queue_id=queue_id, count=25,
+                )
+            except Exception:
+                sgp_status, sgp_data = 0, None
+            max_ms = max(max_ms, int(round((time.monotonic() - t_sgp) * 1000.0)))
+            if sgp_status == 200 and isinstance(sgp_data, dict):
+                from ranked_sgp import parse_sgp_summary_response
+                sgp_summary = parse_sgp_summary_response(
+                    sgp_data,
+                    resolved_puuid,
+                    champion_id=champion_id,
+                    summoner_id=summoner_id,
+                    max_recent=25,
+                    now_ms=now_ms,
+                )
+                if queue_id == RANKED_FLEX_QUEUE and not sgp_summary.get('records'):
+                    sgp_empty_flex = True
+                else:
+                    m_status = 200
+                    summary = sgp_summary
+                    data_source = 'sgp'
+                    used_sgp = True
+
+        if not used_sgp:
+            t1 = time.monotonic()
+            m_status, m_data = self._local_get_json(
+                f'/lol-match-history/v1/products/lol/{quoted}/matches?begIndex=0&endIndex=19',
+                timeout=self.match_history_timeout,
+            )
+            max_ms = max(max_ms, int(round((time.monotonic() - t1) * 1000.0)))
+            if m_status == 200:
+                summary = parse_match_history_response(
+                    m_data,
+                    resolved_puuid,
+                    champion_id=champion_id,
+                    summoner_id=summoner_id,
+                    now_ms=now_ms,
+                )
+                data_source = 'lcu'
+            elif sgp_empty_flex:
+                # SGP 440 legitimately succeeded with 0 flex games and LCU fallback was unavailable.
+                m_status = 200
+                summary = {'records': [], 'recentSameTeamGames': ()}
+                data_source = 'sgp'
+
         if _diag is not None:
-            _diag.update(cached=False, ranked_status=r_status, history_status=m_status, max_ms=max_ms)
+            _diag.update(
+                cached=False,
+                ranked_status=r_status,
+                history_status=m_status,
+                data_source=data_source,
+                max_ms=max_ms,
+            )
 
         if r_status != 200 and m_status != 200:
             eff_code = m_status if m_status in (403, 404, 429) else r_status
@@ -1806,23 +2361,14 @@ class LocalRankedClient:
             ttl = self._negative_cache_ttl(eff_code)
             if ttl > 0:
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status)
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status, 'none')
             transient_both = eff_code not in (403, 404)
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason, position=position,
-                history_pending=transient_both, history_status=m_status,
+                history_pending=transient_both, history_status=m_status, data_source='none',
             )
 
-        summary = (
-            parse_match_history_response(
-                m_data,
-                resolved_puuid,
-                champion_id=champion_id,
-                summoner_id=summoner_id,
-            )
-            if m_status == 200 else {'records': [], 'recentSameTeamGames': ()}
-        )
         records = summary.get('records') or []
         same_team_games = summary.get('recentSameTeamGames') or ()
 
@@ -1831,18 +2377,18 @@ class LocalRankedClient:
             ttl = self._negative_cache_ttl(m_status)
             if ttl > 0:
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status)
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status, 'none')
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason, position=position,
-                history_pending=(m_status == 429), history_status=m_status,
+                history_pending=(m_status == 429), history_status=m_status, data_source='none',
             )
 
         # Case 1: Full success (r_status == 200 and m_status == 200) -> 600s positive cache.
         if r_status == 200 and m_status == 200:
             with self._lock:
                 self._puuid_cache[resolved_puuid] = (
-                    self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games, 200,
+                    self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games, 200, data_source,
                 )
                 self._partial_ranked.pop(resolved_puuid, None)
             return self._assemble_player_stats(
@@ -1850,7 +2396,7 @@ class LocalRankedClient:
                 same_team_games=same_team_games,
                 champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
                 is_self=is_self, position=position,
-                history_pending=False, history_status=200,
+                history_pending=False, history_status=200, data_source=data_source,
             )
 
         # Case 2: Confirmed denied/hidden match-history (403/404) with valid ranked stats -> shorter TTL, no retry loop.
@@ -1859,7 +2405,7 @@ class LocalRankedClient:
             if denied_ttl > 0:
                 with self._lock:
                     self._puuid_cache[resolved_puuid] = (
-                        self._clock() + denied_ttl, 'ok', ranked, [], (), m_status,
+                        self._clock() + denied_ttl, 'ok', ranked, [], (), m_status, 'none',
                     )
                     self._partial_ranked.pop(resolved_puuid, None)
             return self._assemble_player_stats(
@@ -1867,7 +2413,7 @@ class LocalRankedClient:
                 same_team_games=(),
                 champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
                 is_self=is_self, position=position,
-                history_pending=False, history_status=m_status,
+                history_pending=False, history_status=m_status, data_source='none',
             )
 
         # Case 3: Transient match-history failure (timeout=0 / 429 / 5xx) while ranked-stats succeeded ->
@@ -1879,7 +2425,7 @@ class LocalRankedClient:
                 same_team_games=(),
                 champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
                 is_self=is_self, position=position,
-                history_pending=True, history_status=m_status,
+                history_pending=True, history_status=m_status, data_source='none',
             )
 
         # Case 4: Ranked transiently failed while match-history succeeded -> do not 600s-cache empty ranked.
@@ -1888,7 +2434,7 @@ class LocalRankedClient:
             same_team_games=same_team_games,
             champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
             is_self=is_self, position=position,
-            history_pending=False, history_status=m_status,
+            history_pending=False, history_status=m_status, data_source=data_source,
         )
 
     def query_players_batch(
@@ -2170,8 +2716,12 @@ class RankedStatsService:
         bp_retry_delays: tuple[float, ...] = DEFAULT_BP_RETRY_DELAYS,
         clock: Callable[[], float] = time.monotonic,
         log_fn: Callable[[str], None] | None = None,
+        sgp_enabled: bool | Callable[[], bool] | None = None,
     ):
-        self.client = client or LocalRankedClient(log_fn=log_fn)
+        self.client = client or LocalRankedClient(
+            log_fn=log_fn,
+            sgp_enabled=(True if sgp_enabled is None else sgp_enabled),
+        )
         if log_fn is not None and getattr(self.client, 'log_fn', None) is None:
             try:
                 self.client.log_fn = log_fn

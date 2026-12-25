@@ -1,0 +1,721 @@
+"""Strictly read-only CN SGP (Service Gateway Proxy) pure-ranked match-history channel.
+
+Design & safety redlines:
+  1. HTTP GET only to built-in CN SGP `SUMMARY` endpoint (`.../player/{puuid}/SUMMARY`).
+     Strictly forbids `DETAILS`, `replay`, `leagues-ledge`, or any write/mutation endpoint.
+  2. Read-only local LCU discovery for region (`platformId`) and entitlements token (`accessToken`).
+     Tokens and PUUIDs are kept strictly in memory (short ~120s TTL), NEVER written to disk,
+     and NEVER emitted into logs or error messages.
+  3. Direct connection (`ProxyHandler({})`) bypassing system proxy/Clash, with standard public CA
+     TLS verification (`ssl.create_default_context()`, `tlsInsecure=False`), no redirects.
+  4. Ultra-restrained rate limiting: max_workers=2, >=120ms spacing between requests, 6.0s timeout,
+     401 single retry after token refresh, and 429 exponential backoff with seamless LCU fallback.
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import inspect
+import json
+import math
+import random
+import re
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from ranked_counter import RANKED_FLEX_QUEUE, RANKED_QUEUES, RANKED_SOLO_QUEUE
+from ranked_counter_data import normalize_lane
+
+# Built-in CN region SGP endpoints (standard HTTPS public CA verified).
+SGP_ENDPOINTS: dict[str, str] = {
+    'HN1': 'https://hn1-k8s-sgp.lol.qq.com:21019',
+    'HN10': 'https://hn10-k8s-sgp.lol.qq.com:21019',
+    'NJ100': 'https://nj100-sgp.lol.qq.com:21019',
+    'GZ100': 'https://gz100-sgp.lol.qq.com:21019',
+    'CQ100': 'https://cq100-sgp.lol.qq.com:21019',
+    'TJ100': 'https://tj100-sgp.lol.qq.com:21019',
+    'TJ101': 'https://tj101-sgp.lol.qq.com:21019',
+    'BGP2': 'https://bgp2-k8s-sgp.lol.qq.com:21019',
+    'PBE': 'https://pbe-sgp.lol.qq.com:21019',
+    'PREPBE': 'https://prepbe-sgp.lol.qq.com:21019',
+}
+
+_ALLOWED_SGP_NETLOCS: frozenset[str] = frozenset(
+    urllib.parse.urlsplit(url).netloc.lower() for url in SGP_ENDPOINTS.values()
+)
+_ALLOWED_SGP_SUMMARY_RE = re.compile(
+    r'^/match-history-query/v1/products/lol/player/[0-9A-Za-z._~%-]+/SUMMARY$'
+)
+_LOCAL_HOSTS = frozenset(('127.0.0.1', 'localhost'))
+_ALLOWED_LCU_SGP_PATHS = frozenset((
+    '/lol-chat/v1/me',
+    '/lol-rso-auth/v1/authorization',
+    '/lol-login/v1/session',
+    '/entitlements/v1/token',
+))
+
+DEFAULT_SGP_MAX_WORKERS = 2
+DEFAULT_SGP_MIN_INTERVAL = 0.12     # 120ms spacing between consecutive SGP requests
+DEFAULT_SGP_TIMEOUT = 6.0
+DEFAULT_SGP_TOKEN_TTL = 120.0
+DEFAULT_SGP_LCU_TIMEOUT = 1.5
+DEFAULT_SGP_BACKOFF_BASE = 2.0
+DEFAULT_SGP_BACKOFF_MAX = 60.0
+DEFAULT_SGP_COUNT = 25
+
+REMAKE_MIN_DURATION_SEC = 240
+PREMADE_REMAKE_MIN_DURATION_SEC = 300
+_NON_STANDARD_TEAM_QUEUES = frozenset((1090, 1100, 1130, 1160, 1700, 1710))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_sgp_opener() -> urllib.request.OpenerDirector:
+    """Direct HTTPS opener bypassing system proxy with strict standard public CA TLS validation."""
+    ctx = ssl.create_default_context()
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirect(),
+    )
+
+
+def _build_local_lcu_opener() -> urllib.request.OpenerDirector:
+    """Loopback-only opener for local LCU self-signed certificate."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirect(),
+    )
+
+
+_DEFAULT_SGP_OPENER = _build_sgp_opener()
+_DEFAULT_LCU_OPENER = _build_local_lcu_opener()
+
+
+def normalize_sgp_platform(platform_id: Any) -> str | None:
+    """Normalize raw LCU platformId (e.g. 'TENCENT_HN1', 'hn1', 'BGP2') to canonical SGP key."""
+    if not isinstance(platform_id, str):
+        return None
+    cleaned = platform_id.strip().upper()
+    if not cleaned:
+        return None
+    if cleaned.startswith('TENCENT_'):
+        cleaned = cleaned[len('TENCENT_'):].strip()
+    return cleaned if cleaned in SGP_ENDPOINTS else None
+
+
+def sgp_host_for_platform(platform_id: Any) -> str | None:
+    """Return built-in SGP base URL for a normalized CN region, or None if unsupported."""
+    norm = normalize_sgp_platform(platform_id)
+    return SGP_ENDPOINTS.get(norm) if norm else None
+
+
+def sgp_tag_for_queue(queue_id: int | None) -> str:
+    """Map queueId to pure-ranked SGP query tag (`q_440` for Flex, `q_420` for Solo/Practice/Test)."""
+    if queue_id == RANKED_FLEX_QUEUE:
+        return 'q_440'
+    return 'q_420'
+
+
+def validate_sgp_lcu_url(url: str, method: str = 'GET') -> str:
+    """Enforce loopback-only, HTTPS-only, GET-only, and strict 4-path allowlist for LCU metadata/token."""
+    if str(method).upper() != 'GET':
+        raise ValueError(f'Refusing non-GET LCU request: {method}')
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != 'https':
+        raise ValueError(f'Refusing non-https LCU url: {parts.scheme}')
+    if parts.username or parts.password:
+        raise ValueError('Refusing LCU url with userinfo')
+    if (parts.hostname or '').lower() not in _LOCAL_HOSTS:
+        raise ValueError(f'Refusing non-local LCU host: {parts.hostname}')
+    path = parts.path or ''
+    unquoted = urllib.parse.unquote(path)
+    if '..' in path or '..' in unquoted or unquoted not in _ALLOWED_LCU_SGP_PATHS:
+        raise ValueError(f'Refusing non-allowlisted SGP LCU path: {path}')
+    return url
+
+
+def validate_sgp_remote_url(url: str, method: str = 'GET') -> str:
+    """Enforce strict GET-only CN SGP `SUMMARY` endpoint allowlist (forbids DETAILS/replay/leagues-ledge)."""
+    if str(method).upper() != 'GET':
+        raise ValueError(f'Refusing non-GET SGP request: {method}')
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != 'https':
+        raise ValueError(f'Refusing non-https SGP url: {parts.scheme}')
+    if parts.username or parts.password:
+        raise ValueError('Refusing SGP url with userinfo')
+    if parts.netloc.lower() not in _ALLOWED_SGP_NETLOCS:
+        raise ValueError(f'Refusing non-allowlisted SGP host: {parts.netloc}')
+    path = parts.path or ''
+    unquoted = urllib.parse.unquote(path)
+    double_unquoted = urllib.parse.unquote(unquoted)
+    if (
+        '..' in path or '..' in unquoted or '..' in double_unquoted
+        or '\\' in unquoted or '\\' in double_unquoted
+        or '%2f' in path.lower() or '%5c' in path.lower()
+    ):
+        raise ValueError('Refusing unsafe SGP path')
+    lower_path = unquoted.lower()
+    for forbidden in ('/details', '/replay', 'leagues-ledge'):
+        if forbidden in lower_path:
+            raise ValueError('Refusing forbidden SGP endpoint')
+    if not _ALLOWED_SGP_SUMMARY_RE.fullmatch(path):
+        raise ValueError('Refusing non-SUMMARY SGP endpoint')
+    return url
+
+
+def _positive_int(value: Any) -> int | None:
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value) and value >= 0:
+        return int(round(value))
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
+def _valid_float(value: Any, *, lo: float = 0.0, hi: float | None = None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    if not math.isfinite(f) or f < lo:
+        return None
+    if hi is not None and f > hi:
+        return None
+    return f
+
+
+def _timestamp_ms(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value > 0:
+        return int(round(value))
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _norm_puuid(value: Any) -> str:
+    return value.strip().casefold() if isinstance(value, str) else ''
+
+
+def _extract_match_id_int(body: dict[str, Any], meta: dict[str, Any]) -> int | None:
+    gid = _positive_int(body.get('gameId'))
+    if gid is not None:
+        return gid
+    match_id = meta.get('match_id') or meta.get('matchId')
+    if isinstance(match_id, str) and '_' in match_id:
+        tail = match_id.rsplit('_', 1)[-1].strip()
+        if tail.isdigit():
+            parsed = int(tail)
+            if parsed > 0:
+                return parsed
+    return None
+
+
+def _extract_sgp_participant(
+    participants: list[Any],
+    meta_participants: list[Any] | None,
+    puuid: str,
+    *,
+    summoner_id: int | None = None,
+) -> dict[str, Any] | None:
+    target_puuid = _norm_puuid(puuid)
+    target_sid = _positive_int(summoner_id)
+
+    if target_puuid:
+        for p in participants:
+            if isinstance(p, dict) and _norm_puuid(p.get('puuid')) == target_puuid:
+                return p
+        if isinstance(meta_participants, list) and len(meta_participants) == len(participants):
+            for idx, mp in enumerate(meta_participants):
+                if _norm_puuid(mp) == target_puuid and isinstance(participants[idx], dict):
+                    return participants[idx]
+    if target_sid is not None:
+        for p in participants:
+            if isinstance(p, dict) and _positive_int(p.get('summonerId')) == target_sid:
+                return p
+    if len(participants) == 1 and isinstance(participants[0], dict):
+        return participants[0]
+    return None
+
+
+def _extract_sgp_lane(part: dict[str, Any]) -> str | None:
+    for field in ('teamPosition', 'individualPosition', 'position', 'lane'):
+        norm = normalize_lane(part.get(field))
+        if norm is not None:
+            return norm
+    role_u = str(part.get('role') or '').strip().upper()
+    if role_u in ('DUO_SUPPORT', 'SUPPORT', 'UTILITY'):
+        return 'utility'
+    if role_u in ('DUO_CARRY', 'CARRY'):
+        return 'bottom'
+    return None
+
+
+def parse_sgp_summary_response(
+    raw: Any,
+    puuid: str,
+    *,
+    champion_id: int | None = None,
+    summoner_id: int | None = None,
+    ranked_queues: frozenset[int] = RANKED_QUEUES,
+    max_recent: int = DEFAULT_SGP_COUNT,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Parse real CN SGP `SUMMARY` response (`{"games": [{"metadata": ..., "json": ...}]}`).
+
+    Extracts pure-ranked records with damage share, kill participation, vision/min, relative
+    damage-to-gold efficiency, timestamps, and behavioral flags (explicitly ignoring all pings).
+    """
+    from ranked_stats import summarize_ranked_records
+
+    games_raw: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        g = raw.get('games')
+        if isinstance(g, list):
+            games_raw = [item for item in g if isinstance(item, dict)]
+    elif isinstance(raw, list):
+        games_raw = [item for item in raw if isinstance(item, dict)]
+
+    # Normalize & sort strictly newest-first by gameEndTimestamp / gameCreation.
+    prepared: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+    for entry in games_raw:
+        meta = entry.get('metadata') if isinstance(entry.get('metadata'), dict) else {}
+        body = entry.get('json') if isinstance(entry.get('json'), dict) else entry
+        if not isinstance(body, dict):
+            continue
+        creation_ms = _timestamp_ms(body.get('gameCreation'))
+        end_ms = _timestamp_ms(body.get('gameEndTimestamp'))
+        sort_primary = end_ms if end_ms is not None else (creation_ms or 0)
+        sort_secondary = creation_ms or 0
+        prepared.append((sort_primary, sort_secondary, meta, body))
+
+    prepared.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    ranked_records: list[dict[str, Any]] = []
+    same_team_games: list[tuple[int, int]] = []
+    seen_same_team_gids: set[int] = set()
+
+    for _, _, meta, body in prepared:
+        qid_raw = body.get('queueId')
+        if type(qid_raw) is int:
+            qid: Any = qid_raw
+        elif isinstance(qid_raw, str) and qid_raw.strip().isdigit():
+            qid = int(qid_raw.strip())
+        else:
+            qid = qid_raw
+
+        participants = body.get('participants')
+        if not isinstance(participants, list) or not participants:
+            continue
+        meta_participants = meta.get('participants') if isinstance(meta.get('participants'), list) else None
+        part = _extract_sgp_participant(participants, meta_participants, puuid, summoner_id=summoner_id)
+        if not isinstance(part, dict):
+            continue
+
+        duration = body.get('gameDuration')
+        duration_f = float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None
+        early_surrender = part.get('gameEndedInEarlySurrender') is True
+        gid = _extract_match_id_int(body, meta)
+        tid = _positive_int(part.get('teamId'))
+
+        # Collect non-remake (gameId, teamId) pairs for in-memory premade detection.
+        if (
+            len(same_team_games) < max_recent
+            and qid not in _NON_STANDARD_TEAM_QUEUES
+            and not early_surrender
+            and not (duration_f is not None and duration_f < PREMADE_REMAKE_MIN_DURATION_SEC)
+            and gid is not None
+            and tid is not None
+            and gid not in seen_same_team_gids
+        ):
+            seen_same_team_gids.add(gid)
+            same_team_games.append((gid, tid))
+
+        if len(ranked_records) >= max_recent:
+            continue
+        if qid not in ranked_queues:
+            continue
+        if duration_f is not None and duration_f < REMAKE_MIN_DURATION_SEC:
+            continue
+        if early_surrender:
+            continue
+        win = part.get('win')
+        if not isinstance(win, bool):
+            continue
+
+        kills = _nonneg_int(part.get('kills'))
+        deaths = _nonneg_int(part.get('deaths'))
+        assists = _nonneg_int(part.get('assists'))
+        cid = _positive_int(part.get('championId'))
+        lane = _extract_sgp_lane(part)
+        gold_earned = _nonneg_int(part.get('goldEarned'))
+        vision_score = _nonneg_int(part.get('visionScore'))
+        dmg_to_champs = _nonneg_int(part.get('totalDamageDealtToChampions'))
+
+        creation_ms = _timestamp_ms(body.get('gameCreation'))
+        end_ms = _timestamp_ms(body.get('gameEndTimestamp'))
+        if end_ms is None and creation_ms is not None and duration_f is not None and duration_f > 0:
+            end_ms = int(round(creation_ms + duration_f * 1000.0))
+
+        # Compute same-team totals for fallback share calculations and teammate PUUID list.
+        same_team_parts = [
+            tp for tp in participants
+            if isinstance(tp, dict) and tid is not None and _positive_int(tp.get('teamId')) == tid
+        ]
+        team_dmg = sum(_nonneg_int(tp.get('totalDamageDealtToChampions')) for tp in same_team_parts)
+        team_kills = sum(_nonneg_int(tp.get('kills')) for tp in same_team_parts)
+        team_gold = sum(_nonneg_int(tp.get('goldEarned')) for tp in same_team_parts)
+        same_team_puuids = tuple(
+            tp['puuid'].strip()
+            for tp in same_team_parts
+            if isinstance(tp.get('puuid'), str) and tp['puuid'].strip()
+        )
+
+        challenges = part.get('challenges') if isinstance(part.get('challenges'), dict) else {}
+
+        dmg_share = _valid_float(challenges.get('teamDamagePercentage'), lo=0.0, hi=1.0)
+        if dmg_share is None and team_dmg > 0 and 'totalDamageDealtToChampions' in part:
+            dmg_share = min(1.0, dmg_to_champs / float(team_dmg))
+
+        kp = _valid_float(challenges.get('killParticipation'), lo=0.0, hi=1.0)
+        if kp is None and team_kills > 0:
+            kp = min(1.0, (kills + assists) / float(team_kills))
+
+        vpm = _valid_float(challenges.get('visionScorePerMinute'), lo=0.0)
+        if vpm is None and duration_f is not None and duration_f > 0 and part.get('visionScore') is not None:
+            vpm = vision_score / (duration_f / 60.0)
+
+        gold_share: float | None = None
+        if team_gold > 0 and gold_earned > 0:
+            gold_share = min(1.0, gold_earned / float(team_gold))
+
+        dmg_per_gold: float | None = None
+        if dmg_share is not None and gold_share is not None and gold_share > 1e-6:
+            dmg_per_gold = round(dmg_share / gold_share, 4)
+
+        ranked_records.append({
+            'win': win,
+            'kills': kills,
+            'deaths': deaths,
+            'assists': assists,
+            'championId': cid,
+            'queueId': qid,
+            'gameId': gid,
+            'teamId': tid,
+            'gameDuration': duration_f,
+            'gameCreation': creation_ms,
+            'gameEndTimestamp': end_ms,
+            'lane': lane,
+            'goldEarned': gold_earned,
+            'visionScore': vision_score,
+            'totalDamageDealtToChampions': dmg_to_champs,
+            'teamDamagePercentage': round(dmg_share, 4) if dmg_share is not None else None,
+            'killParticipation': round(kp, 4) if kp is not None else None,
+            'visionScorePerMinute': round(vpm, 4) if vpm is not None else None,
+            'teamGoldPercentage': round(gold_share, 4) if gold_share is not None else None,
+            'dmgPerGold': dmg_per_gold,
+            'wasSevereTransgressor': part.get('wasSevereTransgressor') is True,
+            'wasAfk': part.get('wasAfk') is True,
+            'sameTeamPuuids': same_team_puuids,
+        })
+
+    return summarize_ranked_records(
+        ranked_records,
+        champion_id=champion_id,
+        same_team_games=tuple(same_team_games),
+        now_ms=now_ms,
+    )
+
+
+class SgpClient:
+    """Restrained read-only CN SGP `SUMMARY` client with in-memory token/platform caching."""
+
+    def __init__(
+        self,
+        *,
+        port_token_fn: Callable[[], tuple[str, str] | None] | None = None,
+        lcu_opener: Any | None = None,
+        sgp_opener: Any | None = None,
+        max_workers: int = DEFAULT_SGP_MAX_WORKERS,
+        min_interval: float = DEFAULT_SGP_MIN_INTERVAL,
+        timeout: float = DEFAULT_SGP_TIMEOUT,
+        lcu_timeout: float = DEFAULT_SGP_LCU_TIMEOUT,
+        token_ttl: float = DEFAULT_SGP_TOKEN_TTL,
+        backoff_base: float = DEFAULT_SGP_BACKOFF_BASE,
+        backoff_max: float = DEFAULT_SGP_BACKOFF_MAX,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        log_fn: Callable[[str], None] | None = None,
+    ):
+        self._port_token_fn = port_token_fn
+        self._lcu_opener = lcu_opener or _DEFAULT_LCU_OPENER
+        self._sgp_opener = sgp_opener or _DEFAULT_SGP_OPENER
+        # Concurrency strictly capped at [1, 2].
+        self.max_workers = max(1, min(2, int(max_workers)))
+        self.min_interval = max(0.0, float(min_interval))
+        self.timeout = max(0.5, float(timeout))
+        self.lcu_timeout = max(0.2, float(lcu_timeout))
+        self.token_ttl = max(5.0, float(token_ttl))
+        self.backoff_base = float(backoff_base)
+        self.backoff_max = float(backoff_max)
+        self._clock = clock
+        self._sleep = sleep
+        self.log_fn = log_fn
+
+        self._lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._semaphore = threading.Semaphore(self.max_workers)
+        self._last_request_at: float = float('-inf')
+        self._backoff_until: float = 0.0
+        self._consecutive_429: int = 0
+
+        # Strictly in-memory caches tied to LCU credentials (invalidated on client restart).
+        self._cached_creds: tuple[str, str] | None = None
+        self._cached_platform: str | None = None
+        self._platform_checked: bool = False
+        self._cached_token: str | None = None
+        self._token_expires_at: float = 0.0
+
+    def _get_lcu_credentials(self) -> tuple[str, str] | None:
+        if self._port_token_fn is not None:
+            try:
+                sig = inspect.signature(self._port_token_fn)
+                if 'force' in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return self._port_token_fn(force=False)
+            except (TypeError, ValueError):
+                pass
+            return self._port_token_fn()
+        import game_states
+        if game_states.is_lcu_blocked_elevated():
+            return None
+        return game_states.lcu_port_token(force=False)
+
+    def _sync_credentials_locked(self, creds: tuple[str, str] | None) -> None:
+        if creds != self._cached_creds:
+            self._cached_creds = creds
+            self._cached_platform = None
+            self._platform_checked = False
+            self._cached_token = None
+            self._token_expires_at = 0.0
+
+    def invalidate_token(self) -> None:
+        with self._lock:
+            self._cached_token = None
+            self._token_expires_at = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cached_creds = None
+            self._cached_platform = None
+            self._platform_checked = False
+            self._cached_token = None
+            self._token_expires_at = 0.0
+            self._backoff_until = 0.0
+            self._consecutive_429 = 0
+
+    def in_backoff(self) -> bool:
+        with self._lock:
+            return self._clock() < self._backoff_until
+
+    def _note_429(self) -> None:
+        with self._lock:
+            self._consecutive_429 += 1
+            delay = min(self.backoff_max, self.backoff_base * (2 ** (self._consecutive_429 - 1)))
+            jitter = random.uniform(0.0, 0.25 * delay) if self.min_interval > 0 else 0.0
+            self._backoff_until = max(self._backoff_until, self._clock() + delay + jitter)
+
+    def _note_success(self) -> None:
+        with self._lock:
+            self._consecutive_429 = 0
+
+    def _lcu_get_json(self, path: str, creds: tuple[str, str]) -> tuple[int, Any]:
+        port, token = creds
+        url = f'https://127.0.0.1:{port}{path}'
+        validate_sgp_lcu_url(url, method='GET')
+        auth = base64.b64encode(f'riot:{token}'.encode('utf-8')).decode('ascii')
+        req = urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth}, method='GET')
+        try:
+            with self._lcu_opener.open(req, timeout=self.lcu_timeout) as resp:
+                status = int(getattr(resp, 'status', 200) or 200)
+                raw_bytes = resp.read()
+                data = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else None
+            return status, data
+        except urllib.error.HTTPError as err:
+            return int(getattr(err, 'code', 0) or 0), None
+        except (OSError, http.client.HTTPException, ValueError, TypeError):
+            return 0, None
+
+    def discover_platform(self, creds: tuple[str, str] | None = None) -> str | None:
+        """Read-only LCU region lookup (`/lol-chat/v1/me` -> `/lol-rso-auth/v1/authorization` -> `/lol-login/v1/session`)."""
+        c = creds if creds is not None else self._get_lcu_credentials()
+        if not c:
+            return None
+        with self._lock:
+            self._sync_credentials_locked(c)
+            if self._platform_checked:
+                return self._cached_platform
+
+        discovered: str | None = None
+        for path, field in (
+            ('/lol-chat/v1/me', 'platformId'),
+            ('/lol-rso-auth/v1/authorization', 'currentPlatformId'),
+            ('/lol-login/v1/session', 'rsoPlatformId'),
+        ):
+            status, payload = self._lcu_get_json(path, c)
+            if status == 200 and isinstance(payload, dict):
+                norm = normalize_sgp_platform(payload.get(field))
+                if norm is not None:
+                    discovered = norm
+                    break
+
+        with self._lock:
+            if self._cached_creds == c:
+                self._cached_platform = discovered
+                self._platform_checked = True
+        return discovered
+
+    def get_access_token(
+        self,
+        creds: tuple[str, str] | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> str | None:
+        """Read-only in-memory entitlements accessToken lookup (~120s TTL; never logged or persisted)."""
+        c = creds if creds is not None else self._get_lcu_credentials()
+        if not c:
+            return None
+        now = self._clock()
+        with self._lock:
+            self._sync_credentials_locked(c)
+            if not force_refresh and self._cached_token and self._token_expires_at > now:
+                return self._cached_token
+
+        status, payload = self._lcu_get_json('/entitlements/v1/token', c)
+        tok = payload.get('accessToken') if status == 200 and isinstance(payload, dict) else None
+        tok_str = tok.strip() if isinstance(tok, str) and tok.strip() else None
+
+        with self._lock:
+            if self._cached_creds == c:
+                if tok_str:
+                    self._cached_token = tok_str
+                    self._token_expires_at = self._clock() + self.token_ttl
+                else:
+                    self._cached_token = None
+                    self._token_expires_at = 0.0
+        return tok_str
+
+    def _pace_request(self) -> None:
+        """Enforce >= min_interval (120ms) spacing between consecutive SGP HTTP requests."""
+        if self.min_interval <= 0:
+            return
+        with self._rate_lock:
+            now = self._clock()
+            wait = (self._last_request_at + self.min_interval) - now
+            if wait > 0:
+                self._sleep(wait)
+                now = self._clock()
+            self._last_request_at = now
+
+    def fetch_ranked_summary(
+        self,
+        puuid: str,
+        *,
+        queue_id: int | None = None,
+        count: int = DEFAULT_SGP_COUNT,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Query CN SGP pure-ranked `SUMMARY` (up to 25 games).
+
+        Returns `(http_status, parsed_json_or_none)`:
+          - `200`: success with decoded JSON dict
+          - `429`: rate limited (or currently in backoff window)
+          - `0`: unsupported platform, missing token, timeout, or transport/parse error
+          - other HTTP status (`401`/`403`/`404`/`5xx`): non-200 response for immediate LCU fallback
+        """
+        if not isinstance(puuid, str) or not puuid.strip():
+            return 0, None
+        if self.in_backoff():
+            return 429, None
+
+        creds = self._get_lcu_credentials()
+        if not creds:
+            return 0, None
+        platform = self.discover_platform(creds)
+        sgp_host = sgp_host_for_platform(platform) if platform else None
+        if not sgp_host:
+            return 0, None
+
+        tag = sgp_tag_for_queue(queue_id)
+        cnt = max(1, min(DEFAULT_SGP_COUNT, int(count)))
+        quoted_puuid = urllib.parse.quote(puuid.strip(), safe='-')
+        url = f'{sgp_host}/match-history-query/v1/products/lol/player/{quoted_puuid}/SUMMARY?startIndex=0&count={cnt}&tag={tag}'
+        validate_sgp_remote_url(url, method='GET')
+
+        # Attempt 0: cached token; on HTTP 401 refresh token once and retry once (attempt 1).
+        for attempt in range(2):
+            if self.in_backoff():
+                return 429, None
+            access_token = self.get_access_token(creds, force_refresh=(attempt == 1))
+            if not access_token:
+                return 0, None
+
+            req = urllib.request.Request(
+                url,
+                headers={
+                    'Authorization': 'Bearer ' + access_token,
+                    'Accept': 'application/json',
+                },
+                method='GET',
+            )
+            with self._semaphore:
+                self._pace_request()
+                try:
+                    with self._sgp_opener.open(req, timeout=self.timeout) as resp:
+                        status = int(getattr(resp, 'status', 200) or 200)
+                        raw_bytes = resp.read()
+                        data = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else None
+                    if status == 200 and isinstance(data, dict):
+                        self._note_success()
+                        return 200, data
+                    return status, None
+                except urllib.error.HTTPError as err:
+                    code = int(getattr(err, 'code', 0) or 0)
+                    if code == 401 and attempt == 0:
+                        self.invalidate_token()
+                        continue
+                    if code == 429:
+                        self._note_429()
+                        return 429, None
+                    return code, None
+                except (OSError, http.client.HTTPException, ValueError, TypeError):
+                    return 0, None
+        return 401, None

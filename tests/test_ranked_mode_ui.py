@@ -76,7 +76,7 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertIsNotNone(ranked_settings_node)
         ranked_settings_names = _named_descendants(ranked_settings_node)
         expected_ranked_controls = {
-            'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
+            'RankedStats', 'RankedSgp', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
             'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard', 'RankedSpellStopwatch',
             'RankedLedger', 'RankedAutoUpdate', 'RankedCustomPractice', 'ResetRanked',
         }
@@ -171,6 +171,7 @@ $checks = @{
     'RankedPreviewView' = 'System.Windows.Controls.StackPanel'
     'ResetRanked' = 'System.Windows.Controls.Button'
     'RankedStats' = 'System.Windows.Controls.CheckBox'
+    'RankedSgp' = 'System.Windows.Controls.CheckBox'
     'RankedBpCounter' = 'System.Windows.Controls.CheckBox'
     'CounterSrcDual' = 'System.Windows.Controls.Button'
     'CounterSrcQq101' = 'System.Windows.Controls.Button'
@@ -227,9 +228,9 @@ Write-Output 'XAML_LOAD_OK'
         self.assertNotIn('ranked', reset_draft_line.lower())
         for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
             self.assertIn(aram_field, reset_draft_line)
-        # ResetRanked must reset all 10 ranked fields (including rankedSpellStopwatch=false & rankedCustomPractice=false)
+        # ResetRanked must reset all 11 ranked fields (including rankedSgp=true, rankedSpellStopwatch=false & rankedCustomPractice=false)
         for ranked_field in (
-            'rankedStats', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
+            'rankedStats', 'rankedSgp', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
             'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedSpellStopwatch',
             'rankedCustomPractice', 'rankedCounterSource',
         ):
@@ -239,10 +240,10 @@ Write-Output 'XAML_LOAD_OK'
         for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
             self.assertNotIn(aram_field, reset_ranked_line)
 
-        # Verify all 10 JSON keys remain 100% intact in RuneDesktop.cs
+        # Verify all 11 JSON keys remain 100% intact in RuneDesktop.cs
         desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
         for key in (
-            'ranked_stats_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
+            'ranked_stats_enabled', 'ranked_sgp_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
             'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
             'ranked_auto_update_enabled', 'ranked_spell_stopwatch_enabled',
             'ranked_custom_practice_enabled', 'ranked_counter_source',
@@ -454,25 +455,32 @@ $loadMethod = $settingsType.GetMethod('Load', $flags)
 $saveMethod = $settingsType.GetMethod('Save', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $swField = $settingsType.GetField('rankedSpellStopwatch', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $cpField = $settingsType.GetField('rankedCustomPractice', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$sgpField = $settingsType.GetField('rankedSgp', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $tmpSettings = [string](Join-Path ([System.IO.Path]::GetDirectoryName($env:HEXTECH_TEST_EXE)) 'settings-roundtrip.json')
 $defObj = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($defObj) -ne $false) { throw 'ShortcutSettings.rankedSpellStopwatch must default to false' }
 if ($cpField.GetValue($defObj) -ne $false) { throw 'ShortcutSettings.rankedCustomPractice must default to false' }
+if ($sgpField.GetValue($defObj) -ne $true) { throw 'ShortcutSettings.rankedSgp must default to true' }
 $swField.SetValue($defObj, $true)
 $cpField.SetValue($defObj, $true)
+$sgpField.SetValue($defObj, $false)
 $saveMethod.Invoke($defObj, [object[]]@($tmpSettings))
 $rawJson = [System.IO.File]::ReadAllText($tmpSettings, [System.Text.Encoding]::UTF8)
 if ($rawJson -notlike '*"ranked_spell_stopwatch_enabled":true*') { throw "Missing true key in saved JSON: $rawJson" }
 if ($rawJson -notlike '*"ranked_custom_practice_enabled":true*') { throw "Missing ranked_custom_practice_enabled true key in saved JSON: $rawJson" }
+if ($rawJson -notlike '*"ranked_sgp_enabled":false*') { throw "Missing ranked_sgp_enabled false key in saved JSON: $rawJson" }
 $reloaded = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($reloaded) -ne $true) { throw 'Reloaded rankedSpellStopwatch should be true' }
 if ($cpField.GetValue($reloaded) -ne $true) { throw 'Reloaded rankedCustomPractice should be true' }
+if ($sgpField.GetValue($reloaded) -ne $false) { throw 'Reloaded rankedSgp should be false' }
 $swField.SetValue($reloaded, $false)
 $cpField.SetValue($reloaded, $false)
+$sgpField.SetValue($reloaded, $true)
 $saveMethod.Invoke($reloaded, [object[]]@($tmpSettings))
 $reloadedOff = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($reloadedOff) -ne $false) { throw 'Reloaded rankedSpellStopwatch should be false after reset' }
 if ($cpField.GetValue($reloadedOff) -ne $false) { throw 'Reloaded rankedCustomPractice should be false after reset' }
+if ($sgpField.GetValue($reloadedOff) -ne $true) { throw 'Reloaded rankedSgp should be true after reset' }
 Write-Output 'CONN_LABELS_OK'
 """
             vproc = subprocess.run(

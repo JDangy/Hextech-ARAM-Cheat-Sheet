@@ -104,10 +104,27 @@ PREMADE_GROUP_STYLES: tuple[
     # Group 3+: Soft Wisteria #B99BE0
     ((185, 155, 224, 255), (185, 155, 224, 196), (32, 24, 44, 174)),
 )
+# Restrained obsidian-gold micro-badge palette
+TILT_TAG_COLOR: tuple[int, int, int, int] = (232, 118, 114, 255)      # Restrained crimson (红温)
+CORE_TAG_COLOR: tuple[int, int, int, int] = (242, 206, 122, 255)      # Hextech bright gold (核心)
+AUTOFILL_TAG_COLOR: tuple[int, int, int, int] = (226, 168, 92, 255)   # Warm amber (补位 / 补(X))
+OTP_TAG_COLOR: tuple[int, int, int, int] = (108, 212, 198, 255)       # Hextech cyan-gold (绝活)
+DEBUT_TAG_COLOR: tuple[int, int, int, int] = (226, 152, 156, 255)     # Soft rose pink (首秀)
+
 ARCHETYPE_TAG_COLORS: dict[str, tuple[int, int, int, int]] = {
-    '绝活': (234, 201, 120, 255),  # Warm gilded gold
-    '补位': (224, 164, 90, 255),   # Muted amber
-    '首秀': (226, 146, 142, 255),  # Soft coral-rose
+    '绝活': OTP_TAG_COLOR,
+    '补位': AUTOFILL_TAG_COLOR,
+    '补(上)': AUTOFILL_TAG_COLOR,
+    '补(野)': AUTOFILL_TAG_COLOR,
+    '补(中)': AUTOFILL_TAG_COLOR,
+    '补(下)': AUTOFILL_TAG_COLOR,
+    '补(辅)': AUTOFILL_TAG_COLOR,
+    '首秀': DEBUT_TAG_COLOR,
+}
+MICRO_BADGE_COLORS: dict[str, tuple[int, int, int, int]] = {
+    '红温': TILT_TAG_COLOR,
+    '核心': CORE_TAG_COLOR,
+    **ARCHETYPE_TAG_COLORS,
 }
 
 
@@ -118,8 +135,54 @@ def premade_group_style(
     return PREMADE_GROUP_STYLES[idx % len(PREMADE_GROUP_STYLES)]
 
 
+def is_autofill_tag(tag: str | None) -> bool:
+    t = str(tag or '').strip()
+    return t == '补位' or (t.startswith('补(') and t.endswith(')') and len(t) >= 4)
+
+
 def archetype_tag_color(tag: str | None) -> tuple[int, int, int, int]:
-    return ARCHETYPE_TAG_COLORS.get(str(tag or '').strip(), HEX_IVORY)
+    t = str(tag or '').strip()
+    if t in MICRO_BADGE_COLORS:
+        return MICRO_BADGE_COLORS[t]
+    if is_autofill_tag(t):
+        return AUTOFILL_TAG_COLOR
+    return HEX_IVORY
+
+
+def select_player_micro_badges(
+    player: dict[str, Any] | None,
+    *,
+    max_badges: int = 2,
+) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Select up to `max_badges` restrained non-premade micro-badges in strict priority order.
+
+    Priority: `红温` > `补(X)`/`补位` > `绝活` > `核心` > `首秀`.
+    Enforces mutual exclusions: `红温` excludes `核心`; `绝活` excludes `首秀`.
+    """
+    if not isinstance(player, dict) or player.get('status') != 'ok' or player.get('isBot'):
+        return []
+    limit = max(0, int(max_badges))
+    if limit == 0:
+        return []
+
+    tilt = str(player.get('tiltTag') or '').strip()
+    arch = str(player.get('archetypeTag') or '').strip()
+    core = str(player.get('coreTag') or '').strip()
+
+    badges: list[tuple[str, tuple[int, int, int, int]]] = []
+    has_tilt = tilt == '红温'
+    if has_tilt:
+        badges.append(('红温', TILT_TAG_COLOR))
+    if is_autofill_tag(arch):
+        badges.append((arch, AUTOFILL_TAG_COLOR))
+    has_otp = arch == '绝活'
+    if has_otp:
+        badges.append(('绝活', OTP_TAG_COLOR))
+    if core == '核心' and not has_tilt:
+        badges.append(('核心', CORE_TAG_COLOR))
+    if arch == '首秀' and not has_otp:
+        badges.append(('首秀', DEBUT_TAG_COLOR))
+    return badges[:limit]
 
 
 # Loading card geometry — 100% aligned with loading_card_readings.py (4K 3840x2160 reference).
@@ -217,22 +280,20 @@ def format_loading_tier_compact(player: dict[str, Any] | None) -> str:
 def format_loading_subline_parts(player: dict[str, Any] | None) -> list[tuple[str, tuple[int, int, int, int]]]:
     """Return colored (text, rgba) segments for loading card secondary line.
 
-    Prioritizes the 2-char player archetype tag (`绝活` / `补位` / `首秀`) beside winrate;
-    falls back to streak or KDA when no archetype tag applies.
+    Prioritizes top smart micro-badge (`红温` > `补(X)` > `绝活` > `核心` > `首秀`) beside winrate;
+    falls back to streak or KDA when no badge applies.
     """
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return []
     wr, games_n, is_recent = resolve_display_winrate(player)
-    archetype = str(player.get('archetypeTag') or '').strip()
-    if archetype not in ARCHETYPE_TAG_COLORS:
-        archetype = ''
+    badges = select_player_micro_badges(player, max_badges=2)
     streak = str(player.get('streakTag') or '').strip()
     kda = player.get('kda')
 
     wr_part = (f'{wr * 100:.0f}%', _loading_wr_color(wr)) if wr is not None else None
     tail_part: tuple[str, tuple[int, int, int, int]] | None = None
-    if archetype:
-        tail_part = (archetype, archetype_tag_color(archetype))
+    if badges:
+        tail_part = badges[0]
     elif streak:
         tail_col = _LOAD_STREAK_WIN if '连胜' in streak else (_LOAD_STREAK_LOSS if '连败' in streak else _LOAD_KDA_INK)
         tail_part = (streak, tail_col)
@@ -608,17 +669,21 @@ def render_loading_ranked_row(
             else:
                 t_col = tier_color(player)
 
-            # Optional spacious 3-segment line 2 (`59% 绝活 4连胜`) ONLY when room allows without cramping.
+            # Optional spacious 3-segment line 2 (`59% 绝活 核心` or `59% 绝活 4连胜`) ONLY when room allows.
             extra_sub: list[list[tuple[str, tuple[int, int, int, int]]]] | None = None
-            arch_tag = str(player.get('archetypeTag') or '').strip()
+            badges = select_player_micro_badges(player, max_badges=2)
             streak_tag = str(player.get('streakTag') or '').strip()
-            if arch_tag in ARCHETYPE_TAG_COLORS and streak_tag and len(sub_parts) == 3:
+            if len(badges) >= 2 and len(sub_parts) == 3:
+                extra_sub = [
+                    [sub_parts[0], (' ', _LOAD_DOT_INK), badges[0], (' ', _LOAD_DOT_INK), badges[1]],
+                ]
+            elif len(badges) == 1 and streak_tag and len(sub_parts) == 3 and not (badges[0][0] == '红温' and '连败' in streak_tag):
                 s_col = (
                     _LOAD_STREAK_WIN if '连胜' in streak_tag
                     else (_LOAD_STREAK_LOSS if '连败' in streak_tag else _LOAD_KDA_INK)
                 )
                 extra_sub = [
-                    [sub_parts[0], (' ', _LOAD_DOT_INK), sub_parts[2], (' ', _LOAD_DOT_INK), (streak_tag, s_col)],
+                    [sub_parts[0], (' ', _LOAD_DOT_INK), badges[0], (' ', _LOAD_DOT_INK), (streak_tag, s_col)],
                 ]
 
             if sub_parts:
@@ -921,6 +986,10 @@ def _draw_tab_premade_pill(
     group_id: int | None,
     font_size: int,
     scale: float,
+    *,
+    pad_x: float | None = None,
+    dot_r: float | None = None,
+    dot_gap: float | None = None,
 ) -> None:
     """Draw a restrained group-colored premade micro-capsule with a crisp matching dot."""
     text_col, border_col, fill_col = premade_group_style(group_id)
@@ -942,14 +1011,14 @@ def _draw_tab_premade_pill(
     img.alpha_composite(overlay, (rx0, ry0))
 
     draw = ImageDraw.Draw(img)
-    pad_x = max(4.0, 5.2 * scale)
-    dot_r = max(1.8, 2.3 * scale)
-    dot_gap = max(3.0, 3.6 * scale)
-    dot_cx = x0 + pad_x + dot_r
-    draw.ellipse((dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r), fill=text_col)
+    px_val = max(3.0, 5.2 * scale) if pad_x is None else pad_x
+    dr_val = max(1.6, 2.3 * scale) if dot_r is None else dot_r
+    dg_val = max(2.2, 3.6 * scale) if dot_gap is None else dot_gap
+    dot_cx = x0 + px_val + dr_val
+    draw.ellipse((dot_cx - dr_val, cy - dr_val, dot_cx + dr_val, cy + dr_val), fill=text_col)
     hx.draw_mixed_text(
         draw,
-        dot_cx + dot_r + dot_gap,
+        dot_cx + dr_val + dg_val,
         cy,
         label,
         font_size,
@@ -970,65 +1039,105 @@ def _draw_tab_tag_channel(
     align_right: bool,
     premade_label: str,
     premade_gid: int | None,
-    archetype_tag: str,
-    streak_tag: str,
+    archetype_tag: str = '',
+    streak_tag: str = '',
+    micro_badges: list[tuple[str, tuple[int, int, int, int]]] | None = None,
     scale: float,
 ) -> None:
-    """Render premade pill + 2-char archetype micro-tag + streak tag inside the Tab tag channel.
+    """Render premade pill + up to 2 prioritized micro-badges (`红温`/`补(X)`/`绝活`/`核心`/`首秀`) + optional streak.
 
-    Uses exact mixed-font pixel-width budgeting so badges never collide with `KDA · 英雄` or
-    the center-axis equipment bars. Premade pills share a fixed vertical rail for instant group pairing.
+    Uses exact mixed-font pixel-width budgeting with smooth size/padding fallback so wide combos
+    like `双排 + 补(辅)` or `核心 + 绝活` never collide with `KDA · 英雄` or gold bars across
+    1280x720, 1600x900, 1920x1080, 2560x1440, and 125% DPI.
     """
     if avail_width < max(16.0, 20.0 * scale):
         return
 
     pm_lbl = premade_label.strip()
-    arch_lbl = archetype_tag.strip() if archetype_tag.strip() in ARCHETYPE_TAG_COLORS else ''
+    if micro_badges is not None:
+        badges = [(lbl.strip(), col) for lbl, col in micro_badges if lbl and lbl.strip()][:2]
+    else:
+        arch_s = archetype_tag.strip()
+        badges = [(arch_s, archetype_tag_color(arch_s))] if (arch_s in MICRO_BADGE_COLORS or is_autofill_tag(arch_s)) else []
+    has_tilt = any(lbl == '红温' for lbl, _ in badges)
     st_lbl = streak_tag.strip()
-    if not (pm_lbl or arch_lbl or st_lbl):
+    # Never duplicate redundant loss streak alongside `红温`, and keep at most 2 non-premade items.
+    if has_tilt or len(badges) >= 2:
+        st_lbl = ''
+    if not (pm_lbl or badges or st_lbl):
         return
 
-    pm_sz = max(9, round(10.8 * scale))
-    arch_sz = max(9, round(11.6 * scale))
-    st_sz = max(9, round(11.6 * scale))
+    base_pm_sz = max(9, round(10.8 * scale))
+    base_tag_sz = max(9, round(11.6 * scale))
     pm_h = max(14.0, 17.5 * scale)
-    pad_x = max(4.0, 5.2 * scale)
-    dot_r = max(1.8, 2.3 * scale)
-    dot_gap = max(3.0, 3.6 * scale)
 
-    items: list[tuple[str, float, dict[str, Any]]] = []
-    if pm_lbl:
-        pm_tw = hx.measure_mixed(pm_lbl, pm_sz, bold=True, numeric_ascii=True)
-        pm_w = pad_x + 2.0 * dot_r + dot_gap + pm_tw + pad_x
-        items.append(('premade', pm_w, {'label': pm_lbl, 'gid': premade_gid, 'sz': pm_sz, 'h': pm_h}))
-    if arch_lbl:
-        arch_w = hx.measure_mixed(arch_lbl, arch_sz, bold=True, numeric_ascii=True)
-        items.append(('archetype', arch_w, {'label': arch_lbl, 'sz': arch_sz, 'col': archetype_tag_color(arch_lbl)}))
-    if st_lbl:
-        st_w = hx.measure_mixed(st_lbl, st_sz, bold=True, numeric_ascii=True)
-        st_col = hx.SEM_TEAL if '连胜' in st_lbl else hx.SEM_NEG
-        items.append(('streak', st_w, {'label': st_lbl, 'sz': st_sz, 'col': st_col}))
+    def _build_items(
+        use_badges: list[tuple[str, tuple[int, int, int, int]]],
+        use_streak: str,
+        pm_sz: int,
+        tag_sz: int,
+        tight: bool,
+    ) -> list[tuple[str, float, dict[str, Any]]]:
+        pad_x = max(2.8, (3.4 if tight else 5.2) * scale)
+        dot_r = max(1.6, (1.9 if tight else 2.3) * scale)
+        dot_gap = max(2.0, (2.4 if tight else 3.6) * scale)
+        out: list[tuple[str, float, dict[str, Any]]] = []
+        if pm_lbl:
+            pm_tw = hx.measure_mixed(pm_lbl, pm_sz, bold=True, numeric_ascii=True)
+            pm_w = pad_x + 2.0 * dot_r + dot_gap + pm_tw + pad_x
+            out.append(('premade', pm_w, {
+                'label': pm_lbl, 'gid': premade_gid, 'sz': pm_sz, 'h': pm_h,
+                'pad_x': pad_x, 'dot_r': dot_r, 'dot_gap': dot_gap,
+            }))
+        for b_idx, (b_lbl, b_col) in enumerate(use_badges):
+            bw = hx.measure_mixed(b_lbl, tag_sz, bold=True, numeric_ascii=True)
+            out.append((f'badge{b_idx}', bw, {'label': b_lbl, 'sz': tag_sz, 'col': b_col}))
+        if use_streak:
+            st_w = hx.measure_mixed(use_streak, tag_sz, bold=True, numeric_ascii=True)
+            st_col = hx.SEM_TEAL if '连胜' in use_streak else hx.SEM_NEG
+            out.append(('streak', st_w, {'label': use_streak, 'sz': tag_sz, 'col': st_col}))
+        return out
 
-    def _fit_items(cand: list[tuple[str, float, dict[str, Any]]]) -> float | None:
-        if not cand:
-            return None
-        w_sum = sum(w for _, w, _ in cand)
-        for gap_try in (max(4.5, 6.5 * scale), max(3.0, 4.0 * scale)):
-            if w_sum + gap_try * (len(cand) - 1) <= avail_width:
-                return gap_try
+    def _try_fit(
+        use_badges: list[tuple[str, tuple[int, int, int, int]]],
+        use_streak: str,
+    ) -> tuple[list[tuple[str, float, dict[str, Any]]], float] | None:
+        size_steps = [
+            (base_pm_sz, base_tag_sz, False),
+            (base_pm_sz, base_tag_sz, True),
+        ]
+        if base_tag_sz > 9 or base_pm_sz > 9:
+            size_steps.append((max(9, base_pm_sz - 1), max(9, base_tag_sz - 1), True))
+        if base_tag_sz > 10:
+            size_steps.append((max(9, base_pm_sz - 2), max(9, base_tag_sz - 2), True))
+        gap_steps = (max(4.5, 6.5 * scale), max(3.0, 4.0 * scale), max(2.2, 2.8 * scale))
+        for pm_sz, tag_sz, tight in size_steps:
+            cand = _build_items(use_badges, use_streak, pm_sz, tag_sz, tight)
+            if not cand:
+                return None
+            w_sum = sum(w for _, w, _ in cand)
+            for gap_try in gap_steps:
+                if w_sum + gap_try * (len(cand) - 1) <= avail_width:
+                    return cand, gap_try
         return None
 
-    # Priority: preserve premade + archetype first; drop streak only if extreme narrow width forces it.
-    chosen = items
-    gap = _fit_items(chosen)
-    if gap is None and any(k == 'streak' for k, _, _ in chosen):
-        chosen = [it for it in chosen if it[0] != 'streak']
-        gap = _fit_items(chosen)
-    if gap is None and len(chosen) > 1:
-        chosen = chosen[:1]
-        gap = _fit_items(chosen)
-    if gap is None or not chosen:
+    # Graceful shedding order: full -> drop streak -> keep primary badge only -> keep premade/first badge only.
+    candidates: list[tuple[list[tuple[str, tuple[int, int, int, int]]], str]] = [(badges, st_lbl)]
+    if st_lbl:
+        candidates.append((badges, ''))
+    if len(badges) > 1:
+        candidates.append((badges[:1], ''))
+    if pm_lbl and badges:
+        candidates.append(([], ''))
+
+    chosen_pair = None
+    for cand_badges, cand_streak in candidates:
+        chosen_pair = _try_fit(cand_badges, cand_streak)
+        if chosen_pair is not None:
+            break
+    if chosen_pair is None:
         return
+    chosen, gap = chosen_pair
 
     cur_x = float(anchor_x)
     for kind, item_w, meta in chosen:
@@ -1037,6 +1146,7 @@ def _draw_tab_tag_channel(
             _draw_tab_premade_pill(
                 img, item_x0, cy, item_w, meta['h'],
                 meta['label'], meta['gid'], meta['sz'], scale,
+                pad_x=meta['pad_x'], dot_r=meta['dot_r'], dot_gap=meta['dot_gap'],
             )
         else:
             draw = ImageDraw.Draw(img)
@@ -1426,8 +1536,8 @@ def render_tab_ranked_board(
                     )
                     meta_end_x = meta_x + meta_w
 
-                # 4. Tag Channel: Premade Pill + 2-char Archetype Micro-tag + Streak (collision-guarded)
-                tag_anchor_x = (axis_l - px(110)) if has_gold else (mid_x - px(14))
+                # 4. Tag Channel: Premade Pill + prioritized micro-badges + optional streak (collision-guarded)
+                tag_anchor_x = (axis_l - px(108)) if has_gold else (mid_x - px(14))
                 avail_tag_w = max(0.0, tag_anchor_x - (meta_end_x + px(7)))
                 _draw_tab_tag_channel(
                     img,
@@ -1437,7 +1547,7 @@ def render_tab_ranked_board(
                     align_right=True,
                     premade_label=str(p_blue.get('premadeLabel') or ''),
                     premade_gid=p_blue.get('premadeGroupId'),
-                    archetype_tag=str(p_blue.get('archetypeTag') or ''),
+                    micro_badges=select_player_micro_badges(p_blue, max_badges=2),
                     streak_tag=str(p_blue.get('streakTag') or ''),
                     scale=s,
                 )
@@ -1534,8 +1644,8 @@ def render_tab_ranked_board(
                     )
                     meta_left_x = meta_rx - meta_w
 
-                # 4. Tag Channel: Premade Pill + 2-char Archetype Micro-tag + Streak (mirrored, collision-guarded)
-                tag_anchor_x = (axis_r + px(110)) if has_gold else (mid_x + px(14))
+                # 4. Tag Channel: Premade Pill + prioritized micro-badges + optional streak (mirrored, collision-guarded)
+                tag_anchor_x = (axis_r + px(108)) if has_gold else (mid_x + px(14))
                 avail_tag_w = max(0.0, (meta_left_x - px(7)) - tag_anchor_x)
                 _draw_tab_tag_channel(
                     img,
@@ -1545,7 +1655,7 @@ def render_tab_ranked_board(
                     align_right=False,
                     premade_label=str(p_red.get('premadeLabel') or ''),
                     premade_gid=p_red.get('premadeGroupId'),
-                    archetype_tag=str(p_red.get('archetypeTag') or ''),
+                    micro_badges=select_player_micro_badges(p_red, max_badges=2),
                     streak_tag=str(p_red.get('streakTag') or ''),
                     scale=s,
                 )

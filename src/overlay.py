@@ -801,7 +801,10 @@ class Shower:
         svc = getattr(self, 'ranked_stats', None)
         if svc is None:
             from ranked_stats import LocalRankedClient, RankedStatsService
-            client = LocalRankedClient(log_fn=log)
+            client = LocalRankedClient(
+                log_fn=log,
+                sgp_enabled=lambda: bool(getattr(self.settings, 'ranked_sgp_enabled', True)),
+            )
             svc = self.ranked_stats = RankedStatsService(client=client)
         return svc
 
@@ -1886,7 +1889,8 @@ class Shower:
             (
                 s.get('status'), s.get('tierLabel'), resolve_display_winrate(s),
                 s.get('kda'), s.get('streakTag'), s.get('premadeGroupId'), s.get('premadeLabel'),
-                s.get('archetypeTag'), bool(s.get('historyPending')),
+                s.get('archetypeTag'), s.get('tiltTag'), s.get('coreTag'), s.get('dataSource'),
+                bool(s.get('historyPending')),
             )
             for s in (allies_stats or ())
         )
@@ -2059,6 +2063,7 @@ class Shower:
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
                 resolve_display_winrate(p), p.get('kda'), p.get('streakTag'),
                 p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
                 bool(p.get('historyPending')),
             ) for p in side)
             for side in teams
@@ -2296,6 +2301,7 @@ class Shower:
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
                 resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
                 p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
                 bool(p.get('historyPending')), p.get('itemGold'),
             ) for p in side)
             for side in (team_one, team_two)
