@@ -96,6 +96,10 @@ def build_event(ev):
         out['queueId'] = ev.get('queueId')
     if ev.get('gameMode') is not None:
         out['gameMode'] = ev.get('gameMode')
+    if isinstance(ev.get('isCustomGame'), bool):
+        out['isCustomGame'] = ev.get('isCustomGame')
+    if type(ev.get('mapId')) is int and ev['mapId'] > 0:
+        out['mapId'] = ev.get('mapId')
     if loading:
         out['loadingRoster'] = ev.get('loadingRoster')
     return out

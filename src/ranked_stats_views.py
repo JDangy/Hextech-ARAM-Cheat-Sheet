@@ -161,7 +161,9 @@ def _loading_wr_color(wr: float | None) -> tuple[int, int, int, int]:
 
 
 def format_loading_tier(player: dict[str, Any] | None) -> str:
-    """Format compact primary line for loading card readout (e.g. '翡翠I 64', '大师 124', '隐藏/暂无')."""
+    """Format compact primary line for loading card readout (e.g. '翡翠I 64', '大师 124', '人机', '隐藏/暂无')."""
+    if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
+        return '人机'
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return '隐藏/暂无'
     primary = player.get('primaryRank') or {}
@@ -184,7 +186,9 @@ def format_loading_tier(player: dict[str, Any] | None) -> str:
 
 
 def format_loading_tier_compact(player: dict[str, Any] | None) -> str:
-    """Format compact primary tier for loading readout (e.g. '翡I 62', '钻IV 28', '大师 145', '隐藏/暂无')."""
+    """Format compact primary tier for loading readout (e.g. '翡I 62', '钻IV 28', '大师 145', '人机', '隐藏/暂无')."""
+    if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
+        return '人机'
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return '隐藏/暂无'
     primary = player.get('primaryRank') or {}
@@ -308,6 +312,8 @@ def wr_color(wr: float | None) -> tuple[int, int, int, int]:
 
 def format_compact_summary(player: dict[str, Any] | None) -> tuple[str, str]:
     """Return two concise lines (headline, subline) for a player's ranked stats."""
+    if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
+        return '人机', ''
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return '隐藏/暂无', ''
     tier = player.get('tierLabel') or '未定级'
@@ -582,7 +588,8 @@ def render_loading_ranked_row(
         cx = cell_w / 2.0
 
         if player.get('status') != 'ok':
-            h_sz, h_text = _fit_mixed_size('隐藏/暂无', max_w1, hidden_sz, max(9, round(16 * scale)),
+            placeholder = '人机' if (player.get('isBot') or player.get('status') == 'bot') else '隐藏/暂无'
+            h_sz, h_text = _fit_mixed_size(placeholder, max_w1, hidden_sz, max(9, round(16 * scale)),
                                            bold=False, stroke=stroke)
             hx.draw_mixed_text(
                 cdraw, cx, cell_h * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
@@ -730,7 +737,9 @@ def _gold_value_color(my_gold: int | None, opp_gold: int | None) -> tuple[int, i
 
 
 def _format_tab_tier(player: dict[str, Any] | None) -> str:
-    """Compact low-noise tier label for Tab rows (e.g. `翡I 62`, `钻IV 28`, `大师 145`, `隐藏`)."""
+    """Compact low-noise tier label for Tab rows (e.g. `翡I 62`, `钻IV 28`, `大师 145`, `人机`, `隐藏`)."""
+    if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
+        return '人机'
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return '隐藏'
     primary = player.get('primaryRank') or {}
@@ -1332,8 +1341,9 @@ def render_tab_ranked_board(
 
             tier_x = safe_l + px(34)
             if p_blue.get('status') != 'ok':
+                blue_placeholder = '人机' if (p_blue.get('isBot') or p_blue.get('status') == 'bot') else '隐藏'
                 hx.draw_mixed_text(
-                    draw, tier_x, cy, '隐藏', tier_sz, (148, 152, 158, 210),
+                    draw, tier_x, cy, blue_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
             else:
@@ -1440,8 +1450,9 @@ def render_tab_ranked_board(
 
             tier_rx = safe_r - px(34)
             if p_red.get('status') != 'ok':
+                red_placeholder = '人机' if (p_red.get('isBot') or p_red.get('status') == 'bot') else '隐藏'
                 hx.draw_mixed_text(
-                    draw, tier_rx, cy, '隐藏', tier_sz, (148, 152, 158, 210),
+                    draw, tier_rx, cy, red_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
             else:
@@ -1639,7 +1650,7 @@ def render_tab_stopwatch_strip(
     from ranked_spell_stopwatch import SLOTS, load_spell_icon
 
     geo = tab_ranked_board_geometry(width, height)
-    if geo is None or not enemy_rows:
+    if geo is None or not enemy_rows or not any(isinstance(r, dict) and r.get('championId') for r in enemy_rows):
         return None
 
     s = float(geo['scale'])
@@ -1699,7 +1710,9 @@ def render_tab_stopwatch_strip(
             draw = ImageDraw.Draw(img)
 
         row = enemy_rows[idx] if idx < len(enemy_rows) else None
-        slots_map = (row.get('slots') or {}) if isinstance(row, dict) else {}
+        if not isinstance(row, dict) or not row.get('championId'):
+            continue
+        slots_map = row.get('slots') or {}
         by = ry + (row_h - btn_sz) // 2
 
         for s_idx, slot_name in enumerate(SLOTS):

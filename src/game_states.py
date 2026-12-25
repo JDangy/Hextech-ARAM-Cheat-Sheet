@@ -695,11 +695,24 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
             # Keep a truthful pending state instead of the background hero.
     if not raw.get('allowSubsetChampionPicks') and not raw.get('benchEnabled'):
         qinfo = lcu_queue_info(min_gap=1.5, timeout=timeout)
-        if qinfo.get('queueId'):
+        if qinfo.get('queueId') is not None:
             parsed['queueId'] = qinfo['queueId']
-        if qinfo.get('isRanked'):
+        if qinfo.get('gameMode'):
+            parsed['gameMode'] = qinfo['gameMode']
+        if isinstance(qinfo.get('isCustomGame'), bool):
+            parsed['isCustomGame'] = qinfo['isCustomGame']
+        if type(qinfo.get('mapId')) is int and qinfo['mapId'] > 0:
+            parsed['mapId'] = qinfo['mapId']
+        if qinfo.get('isRanked') or qinfo.get('isRankedTest'):
             from ranked_counter import parse_bp_session
-            bp = parse_bp_session(raw, queue_id=qinfo['queueId'])
+            bp = parse_bp_session(
+                raw,
+                queue_id=qinfo.get('queueId'),
+                is_ranked_test=bool(qinfo.get('isRankedTest')),
+                game_mode=qinfo.get('gameMode'),
+                is_custom_game=qinfo.get('isCustomGame'),
+                map_id=qinfo.get('mapId'),
+            )
             if bp is not None:
                 parsed['bp'] = bp
     _draft['data'], _draft['at'], _draft['phase'] = parsed, now, ph
@@ -1141,9 +1154,14 @@ def sample_of(raw):
     respawn = me.get('respawnTimer')
     if respawn is None:
         respawn = active.get('respawnTimer')
+    raw_map = game.get('mapNumber')
+    if type(raw_map) is not int or raw_map <= 0:
+        raw_map = game.get('mapId')
+    map_id = raw_map if type(raw_map) is int and raw_map > 0 else None
     sample = {
         't': game.get('gameTime'),
         'gameMode': game.get('gameMode'),
+        'mapId': map_id,
         'hero': champ_zh,                 # 中文名；解析不到为 None（unknown）
         'heroId': champ_id,
         'heroEn': champ_en,
@@ -1206,6 +1224,8 @@ class StateMachine:
                 and self.state in (OFFLINE,CHAMP_SELECT,LOADING,WAITING)):
             payload={'state':WAITING,'t':clock,'hero':s.get('hero'),'heroId':s.get('heroId'),
                      'level':s.get('level'),'gameMode':s.get('gameMode')}
+            if type(s.get('mapId')) is int and s['mapId'] > 0:
+                payload['mapId'] = s['mapId']
             if self.draft:payload['draft']=self.draft
             roster = s.get('loadingRoster')
             previous = self.loading_roster or {}
@@ -1247,6 +1267,8 @@ class StateMachine:
         want = DEATH if self._dead_hits >= CONFIRM else IN_GAME
         payload = {'state': want, 't': s.get('t'), 'hero': s.get('hero'), 'heroId': s.get('heroId'),
                    'level': s.get('level'), 'gameMode': s.get('gameMode')}
+        if type(s.get('mapId')) is int and s['mapId'] > 0:
+            payload['mapId'] = s['mapId']
         if self.draft:
             payload['draft'] = self.draft
         if 'inventoryIds' in s:
@@ -1290,11 +1312,24 @@ def champ_select_payload(now=None):
                     raw_sess = _client_log.last_session
                     if not raw_sess.get('allowSubsetChampionPicks') and not raw_sess.get('benchEnabled'):
                         qinfo = lcu_queue_info(min_gap=1.5, timeout=0.6)
-                        if qinfo.get('queueId'):
+                        if qinfo.get('queueId') is not None:
                             d['queueId'] = qinfo['queueId']
-                        if qinfo.get('isRanked'):
+                        if qinfo.get('gameMode'):
+                            d['gameMode'] = qinfo['gameMode']
+                        if isinstance(qinfo.get('isCustomGame'), bool):
+                            d['isCustomGame'] = qinfo['isCustomGame']
+                        if type(qinfo.get('mapId')) is int and qinfo['mapId'] > 0:
+                            d['mapId'] = qinfo['mapId']
+                        if qinfo.get('isRanked') or qinfo.get('isRankedTest'):
                             from ranked_counter import parse_bp_session
-                            bp = parse_bp_session(raw_sess, queue_id=qinfo['queueId'])
+                            bp = parse_bp_session(
+                                raw_sess,
+                                queue_id=qinfo.get('queueId'),
+                                is_ranked_test=bool(qinfo.get('isRankedTest')),
+                                game_mode=qinfo.get('gameMode'),
+                                is_custom_game=qinfo.get('isCustomGame'),
+                                map_id=qinfo.get('mapId'),
+                            )
                             if bp is not None:
                                 d['bp'] = bp
     elif phase is None:
@@ -1323,8 +1358,14 @@ def champ_select_payload(now=None):
           'source': source}
     if d is not None:
         ps['draft'] = d
-        if d.get('queueId'):
+        if d.get('queueId') is not None:
             ps['queueId'] = d['queueId']
+        if d.get('gameMode'):
+            ps['gameMode'] = d['gameMode']
+        if isinstance(d.get('isCustomGame'), bool):
+            ps['isCustomGame'] = d['isCustomGame']
+        if type(d.get('mapId')) is int and d['mapId'] > 0:
+            ps['mapId'] = d['mapId']
         bp = d.get('bp')
         if isinstance(bp, dict) and 'anonymous' in bp:
             ps['draftAnonymous'] = bool(bp['anonymous'])
@@ -1357,6 +1398,8 @@ class ChampSelectTracker:
         if isinstance(bp, dict):
             bp_key = (
                 bp.get('queueId'),
+                bp.get('isRanked'),
+                bp.get('isRankedTest'),
                 bp.get('anonymous'),
                 bp.get('hasPendingBans'),
                 tuple(bp.get('bans') or ()),
@@ -1370,6 +1413,9 @@ class ChampSelectTracker:
                tuple(d.get('bench') or ()),
                tuple((t.get('cellId'), t.get('championId'), t.get('isSelf')) for t in (d.get('team') or ())),
                d.get('queueId'),
+               d.get('gameMode'),
+               d.get('isCustomGame'),
+               d.get('mapId'),
                bp_key,
                self.source)
         if key == self.key:
@@ -1404,6 +1450,80 @@ def resolve_queue_id_for_state(sm_state, lcu_phase_value, last_ranked_queue_id, 
     return active_qid, last_ranked_queue_id
 
 
+def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fetch_queue_info):
+    """Resolve active session metadata (`queueId`, `gameMode`, `isCustomGame`, `mapId`)
+    with zero extra in-game polling and continuity across 2999 live & EndOfGame phases.
+
+    Returns (active_meta_dict, updated_last_meta_dict_or_none).
+    """
+    prev = dict(last_meta) if isinstance(last_meta, dict) else {}
+    in_match_state = sm_state in (LOADING, WAITING, IN_GAME, DEATH)
+    should_query = in_match_state or lcu_phase_value in _QUEUE_TRACKED_PHASES
+    active = {'queueId': None, 'gameMode': None, 'isCustomGame': None, 'mapId': None}
+
+    if should_query:
+        qinfo = fetch_queue_info() or {}
+        if isinstance(qinfo, dict):
+            qid = qinfo.get('queueId')
+            if type(qid) is int and qid >= -1:
+                active['queueId'] = qid
+            gmode = qinfo.get('gameMode')
+            if isinstance(gmode, str) and gmode.strip():
+                active['gameMode'] = gmode.strip()
+            if isinstance(qinfo.get('isCustomGame'), bool):
+                active['isCustomGame'] = qinfo['isCustomGame']
+            mid = qinfo.get('mapId')
+            if type(mid) is int and mid > 0:
+                active['mapId'] = mid
+
+    has_live_signal = any(v is not None for v in active.values())
+    if in_match_state or lcu_phase_value in ('ChampSelect', 'GameStart', 'InProgress'):
+        if has_live_signal:
+            # Fill any temporarily missing fields from sticky match metadata while keeping live values authoritative.
+            merged = dict(prev)
+            for k, v in active.items():
+                if v is not None:
+                    merged[k] = v
+            active = {k: merged.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
+            next_last = dict(active)
+        elif prev:
+            active = {k: prev.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
+            next_last = dict(prev)
+        else:
+            next_last = None
+    elif lcu_phase_value in _ENDGAME_PHASES:
+        # Client often clears gameflow queue/custom metadata right at EndOfGame; preserve sticky match metadata.
+        merged = dict(prev)
+        for k, v in active.items():
+            if v is not None:
+                merged[k] = v
+        active = {k: merged.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
+        next_last = dict(active) if any(v is not None for v in active.values()) else None
+    elif lcu_phase_value in _PREGAME:
+        next_last = dict(active) if has_live_signal else None
+    else:
+        # Phase is None / 'None' / TerminatedInError -> clear sticky session metadata.
+        next_last = None
+
+    return active, next_last
+
+
+def _apply_session_metadata(payload, meta):
+    """Attach LCU session metadata onto an event payload without clobbering richer 2999 values."""
+    if not isinstance(meta, dict):
+        return payload
+    out = dict(payload)
+    if meta.get('queueId') is not None and 'queueId' not in out:
+        out['queueId'] = meta['queueId']
+    if isinstance(meta.get('isCustomGame'), bool) and 'isCustomGame' not in out:
+        out['isCustomGame'] = meta['isCustomGame']
+    if type(meta.get('mapId')) is int and meta['mapId'] > 0 and out.get('mapId') is None:
+        out['mapId'] = meta['mapId']
+    if meta.get('gameMode') and not out.get('gameMode'):
+        out['gameMode'] = meta['gameMode']
+    return out
+
+
 def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     metrics=Metrics('state')
     out_path = out_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -1419,12 +1539,15 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     last_inventory = None
     last_lcu_phase = None
     last_queue_id = None
-    last_ranked_queue_id = None
+    last_custom = None
+    last_map_id = None
+    last_session_meta = None
     next_roster_poll = 0.0
     print(f'状态识别已启动 -> {out_path}', flush=True)
 
     def emit(payload, confirmed_lobby=False):
-        nonlocal last_write, last_state, last_mode, last_roster, last_inventory, last_lcu_phase, last_queue_id
+        nonlocal last_write, last_state, last_mode, last_roster, last_inventory
+        nonlocal last_lcu_phase, last_queue_id, last_custom, last_map_id
         if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
             payload = dict(payload, draftUnavailable=True)
         if confirmed_lobby:
@@ -1440,6 +1563,8 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         last_inventory = payload.get('inventoryIds')
         last_lcu_phase = payload.get('lcuPhase')
         last_queue_id = payload.get('queueId')
+        last_custom = payload.get('isCustomGame')
+        last_map_id = payload.get('mapId')
 
     while True:
         metrics.flush()
@@ -1454,8 +1579,14 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         if cs:
             # Publish the completion time, including slow endpoint discovery.
             cs['wall'] = round(time.time(), 3)
-            if cs.get('queueId') in (420, 440):
-                last_ranked_queue_id = cs['queueId']
+            cs_meta = {
+                'queueId': cs.get('queueId'),
+                'gameMode': cs.get('gameMode'),
+                'isCustomGame': cs.get('isCustomGame') if isinstance(cs.get('isCustomGame'), bool) else None,
+                'mapId': cs.get('mapId'),
+            }
+            if any(v is not None for v in cs_meta.values()):
+                last_session_meta = cs_meta
             emit(cs)
             sm.state = cs['state']
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
@@ -1471,8 +1602,14 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                       'level': None, 'source': cst.source}
                 if cst.draft:
                     hb['draft'] = cst.draft
-                    if cst.draft.get('queueId'):
+                    if cst.draft.get('queueId') is not None:
                         hb['queueId'] = cst.draft['queueId']
+                    if cst.draft.get('gameMode'):
+                        hb['gameMode'] = cst.draft['gameMode']
+                    if isinstance(cst.draft.get('isCustomGame'), bool):
+                        hb['isCustomGame'] = cst.draft['isCustomGame']
+                    if type(cst.draft.get('mapId')) is int and cst.draft['mapId'] > 0:
+                        hb['mapId'] = cst.draft['mapId']
                     bp_hb = cst.draft.get('bp')
                     if isinstance(bp_hb, dict) and 'anonymous' in bp_hb:
                         hb['draftAnonymous'] = bool(bp_hb['anonymous'])
@@ -1511,20 +1648,23 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                 sm.loading_roster, next_roster_poll = None, 0.0
         evs = sm.feed(s)
         wrote = False
-        active_queue_id, last_ranked_queue_id = resolve_queue_id_for_state(
-            sm.state, ph, last_ranked_queue_id,
+        active_meta, last_session_meta = resolve_session_metadata_for_state(
+            sm.state, ph, last_session_meta,
             lambda: lcu_queue_info(min_gap=5.0, timeout=0.6),
         )
-        phase_or_queue_changed = (ph != last_lcu_phase) or (active_queue_id != last_queue_id)
+        phase_or_queue_changed = (
+            (ph != last_lcu_phase)
+            or (active_meta.get('queueId') != last_queue_id)
+            or (active_meta.get('isCustomGame') != last_custom)
+            or (active_meta.get('mapId') != last_map_id)
+        )
         for kind, payload in evs:
             fresh = (now - last_write) >= heartbeat
             if (kind == 'state' or fresh or phase_or_queue_changed or payload.get('state') != last_state
                     or payload.get('gameMode') != last_mode
                     or payload.get('inventoryIds') != last_inventory
                     or payload.get('loadingRoster') != last_roster):
-                payload = dict(payload, wall=round(now, 3), source='lcu2999')
-                if active_queue_id and 'queueId' not in payload:
-                    payload['queueId'] = active_queue_id
+                payload = _apply_session_metadata(dict(payload, wall=round(now, 3), source='lcu2999'), active_meta)
                 emit(payload, confirmed_lobby)
                 wrote = True
                 if kind == 'state':
@@ -1532,10 +1672,11 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                                                           if payload.get('respawn') else ''), flush=True)
         # 没有事件时也按心跳或 LCU 阶段/队列切换写一行，让下游能实时看到排位大厅/结算状态
         if not wrote and ((now - last_write) >= heartbeat or phase_or_queue_changed):
-            payload = {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': 'lcu2999'}
-            if active_queue_id:
-                payload['queueId'] = active_queue_id
-            if last_mode and sm.state != OFFLINE:
+            payload = _apply_session_metadata(
+                {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': 'lcu2999'},
+                active_meta,
+            )
+            if last_mode and sm.state != OFFLINE and not payload.get('gameMode'):
                 payload['gameMode'] = last_mode
             emit(payload, confirmed_lobby)
         time.sleep(interval)

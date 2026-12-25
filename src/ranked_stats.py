@@ -526,7 +526,7 @@ def detect_team_premades(
     game_sets: dict[int, set[tuple[int, int]]] = {}
     apex_flags: dict[int, bool] = {}
     for idx, player in enumerate(team_players):
-        if not isinstance(player, dict) or player.get('status') == 'hidden':
+        if not isinstance(player, dict) or player.get('status') in ('hidden', 'bot') or player.get('isBot'):
             continue
         raw_games = player.get('recentSameTeamGames')
         if raw_games is None:
@@ -632,7 +632,7 @@ def classify_player_archetype(
     Strict priority: `绝活` > `补位` > `首秀`. Privacy-hidden or low-sample (< 8 games) accounts return None.
     """
     p = player if isinstance(player, dict) else {}
-    if p.get('status') == 'hidden':
+    if p.get('status') in ('hidden', 'bot') or p.get('isBot'):
         return None
 
     rg_raw = recent_ranked_games
@@ -722,6 +722,84 @@ def annotate_team_social_and_archetype(
     return out
 
 
+def is_bot_player(
+    member: dict[str, Any] | None,
+    *,
+    live_match: dict[str, Any] | None = None,
+    allow_zero_id_heuristic: bool = False,
+) -> bool:
+    """Detect AI bot slots from LCU session / Live Client 2999 fields so zero LCU requests are ever sent for bots."""
+    if isinstance(live_match, dict) and live_match.get('isBot') is True:
+        return True
+    if not isinstance(member, dict):
+        return False
+    if member.get('isBot') is True:
+        return True
+    if str(member.get('playerType') or '').strip().upper() == 'BOT':
+        return True
+    bot_diff = str(member.get('botDifficulty') or '').strip().upper()
+    if bot_diff and bot_diff != 'NONE':
+        return True
+    has_valid_puuid = is_valid_puuid(member.get('puuid'))
+    if member.get('botSkillLevel') is not None and not has_valid_puuid:
+        return True
+    if allow_zero_id_heuristic and not has_valid_puuid:
+        raw_puuid = member.get('puuid')
+        raw_sid = member.get('summonerId')
+        has_pos_sid = type(raw_sid) is int and raw_sid > 0
+        if not has_pos_sid and (raw_puuid in (None, '', _ZERO_PUUID) or raw_sid == 0):
+            return True
+    return False
+
+
+def bot_player_stats(
+    *,
+    champion_id: int | None = None,
+    slot: int | None = None,
+    side: str | None = None,
+    position: str | None = None,
+) -> dict[str, Any]:
+    """Clean placeholder record for AI bot players (zero LCU requests, zero social/archetype tags)."""
+    out: dict[str, Any] = {
+        'status': 'bot',
+        'reason': 'bot',
+        'isBot': True,
+        'displayStatus': '人机',
+        'puuid': None,
+        'championId': champion_id,
+        'slot': slot,
+        'side': side,
+        'isSelf': False,
+        'primaryRank': None,
+        'tierLabel': '人机',
+        'solo': None,
+        'flex': None,
+        'recentGames': 0,
+        'recentWins': 0,
+        'recentWinRate': None,
+        'kda': None,
+        'avgKills': None,
+        'avgDeaths': None,
+        'avgAssists': None,
+        'champGames': 0,
+        'champWins': 0,
+        'champWinRate': None,
+        'streakKind': None,
+        'streakCount': 0,
+        'streakTag': '',
+        'recentSameTeamGames': (),
+        'recentRoleCounts': {},
+        'recentChampCounts': {},
+        'premadeGroupId': None,
+        'premadeLabel': '',
+        'premadeSize': 0,
+        'archetypeTag': None,
+    }
+    if position:
+        out['position'] = position
+    return out
+
+
 def hidden_player_stats(
     *,
     puuid: str | None = None,
@@ -793,9 +871,10 @@ def extract_champ_select_teammates(
         cell_id = member.get('cellId') if type(member.get('cellId')) is int else None
         is_self = type(local_cell) is int and cell_id == local_cell
         is_hidden = not is_self and str(member.get('nameVisibilityType') or '').upper() == 'HIDDEN'
-        puuid = None if is_hidden else (member.get('puuid') if is_valid_puuid(member.get('puuid')) else None)
+        is_bot = (not is_self) and is_bot_player(member, allow_zero_id_heuristic=not is_hidden and queue_id not in RANKED_QUEUES)
+        puuid = None if (is_hidden or is_bot) else (member.get('puuid') if is_valid_puuid(member.get('puuid')) else None)
         sid = member.get('summonerId')
-        summoner_id = None if is_hidden else (sid if type(sid) is int and sid > 0 else None)
+        summoner_id = None if (is_hidden or is_bot) else (sid if type(sid) is int and sid > 0 else None)
         cid = member.get('championId')
         champ_id = cid if type(cid) is int and cid > 0 else None
         players.append({
@@ -806,6 +885,7 @@ def extract_champ_select_teammates(
             'summonerId': summoner_id,
             'championId': champ_id,
             'isSelf': is_self,
+            'isBot': is_bot,
         })
     return {'anonymous': False, 'queueId': queue_id, 'players': players}
 
@@ -863,12 +943,10 @@ def extract_gameflow_players(
         if not isinstance(raw_team, list):
             return rows
         expected_live_team = 'ORDER' if side_name == 'teamOne' else 'CHAOS'
+        allow_bot_heuristic = not meta['isRanked']
         for idx, member in enumerate(raw_team[:5]):
             if not isinstance(member, dict):
                 continue
-            puuid = member.get('puuid') if is_valid_puuid(member.get('puuid')) else None
-            sid = member.get('summonerId')
-            summoner_id = sid if type(sid) is int and sid > 0 else None
             cid = member.get('championId')
             champ_id = cid if type(cid) is int and cid > 0 else None
             riot_candidates = []
@@ -884,7 +962,21 @@ def extract_gameflow_players(
                 live_match = live_by_team_champ.get((expected_live_team, champ_id))
             if live_match is None and champ_id is not None and live_champ_counts.get(champ_id) == 1:
                 live_match = live_by_champ.get(champ_id)
-            is_self = bool(
+            if champ_id is None and isinstance(live_match, dict):
+                lcid = live_match.get('championId')
+                if type(lcid) is int and lcid > 0:
+                    champ_id = lcid
+                elif _champion_key is not None:
+                    champ_id = _champion_key(live_match)[2]
+            is_bot = is_bot_player(
+                member,
+                live_match=live_match,
+                allow_zero_id_heuristic=allow_bot_heuristic,
+            )
+            puuid = None if is_bot else (member.get('puuid') if is_valid_puuid(member.get('puuid')) else None)
+            sid = member.get('summonerId')
+            summoner_id = None if is_bot else (sid if type(sid) is int and sid > 0 else None)
+            is_self = (not is_bot) and bool(
                 (self_puuid and puuid == self_puuid)
                 or (self_champion_id and champ_id == self_champion_id and not self_puuid)
             )
@@ -900,15 +992,49 @@ def extract_gameflow_players(
                 'position': position,
                 'positionSource': 'live_2999' if live_pos else ('gameflow' if gf_pos else None),
                 'isSelf': is_self,
+                'isBot': is_bot,
                 'liveMatched': live_match is not None,
             })
         return rows
 
     team_one = _parse_side(game_data.get('teamOne'), 'teamOne')
     team_two = _parse_side(game_data.get('teamTwo'), 'teamTwo')
+
+    # In Practice Tool / Custom games, supplement any live 2999 players (e.g. bots) omitted by gameflow.
+    if (meta.get('isPracticeTool') or meta.get('isCustomGame')) and isinstance(live_playerlist, list):
+        for side_name, live_team, target_rows in (('teamOne', 'ORDER', team_one), ('teamTwo', 'CHAOS', team_two)):
+            existing_cids = {r.get('championId') for r in target_rows if r.get('championId')}
+            for lp in live_playerlist:
+                if len(target_rows) >= 5 or not isinstance(lp, dict):
+                    break
+                if str(lp.get('team') or '').upper() != live_team:
+                    continue
+                lcid = lp.get('championId') if type(lp.get('championId')) is int and lp['championId'] > 0 else None
+                if lcid is None and _champion_key is not None:
+                    lcid = _champion_key(lp)[2]
+                if not lcid or lcid in existing_cids:
+                    continue
+                existing_cids.add(lcid)
+                l_is_bot = bool(lp.get('isBot') is True)
+                l_pos = normalize_lane(lp.get('position'))
+                target_rows.append({
+                    'slot': len(target_rows),
+                    'side': side_name,
+                    'puuid': None,
+                    'summonerId': None,
+                    'championId': lcid,
+                    'position': l_pos,
+                    'positionSource': 'live_2999' if l_pos else None,
+                    'isSelf': (not l_is_bot) and bool(self_champion_id and lcid == self_champion_id),
+                    'isBot': l_is_bot,
+                    'liveMatched': True,
+                })
+
     return {
         'queueId': meta['queueId'],
         'isRanked': meta['isRanked'],
+        'isCustomGame': meta['isCustomGame'],
+        'mapId': meta['mapId'],
         'gameMode': meta['gameMode'],
         'teamOne': team_one,
         'teamTwo': team_two,
@@ -1263,9 +1389,17 @@ class LocalRankedClient:
         slot: int | None = None,
         side: str | None = None,
         is_self: bool = False,
+        is_bot: bool = False,
         position: str | None = None,
     ) -> dict[str, Any]:
-        """Query one player's ranked stats with TTL caching and silent degradation."""
+        """Query one player's ranked stats with TTL caching and silent degradation.
+
+        AI bots short-circuit immediately with zero LCU requests, zero retries, and zero cache pollution.
+        """
+        if is_bot:
+            return bot_player_stats(
+                champion_id=champion_id, slot=slot, side=side, position=position,
+            )
         resolved_puuid = puuid if is_valid_puuid(puuid) else None
         if not resolved_puuid and summoner_id:
             resolved_puuid = self.resolve_summoner_puuid(summoner_id)
@@ -1365,6 +1499,7 @@ class LocalRankedClient:
                     slot=p.get('slot'),
                     side=p.get('side'),
                     is_self=bool(p.get('isSelf')),
+                    is_bot=bool(p.get('isBot')),
                     position=p.get('position'),
                 ): idx
                 for idx, p in enumerate(players)

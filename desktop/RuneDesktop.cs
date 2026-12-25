@@ -293,6 +293,8 @@ internal static class Program {
     [DataMember] public string hero;
     [DataMember] public int? queueId;
     [DataMember] public string gameMode;
+    [DataMember] public bool? isCustomGame;
+    [DataMember] public int? mapId;
     [DataMember] public string lcuPhase;
     [DataMember] public bool? draftAnonymous;
     [DataMember] public string source;
@@ -433,6 +435,9 @@ internal sealed class AssistantWindow : Form {
     readonly SkinText title, description;
     bool matchConfirmed, dataUpdateBlocked;
     int? confirmedQueueId;
+    string confirmedGameMode;
+    bool? confirmedIsCustomGame;
+    int? confirmedMapId;
     readonly SkinButton primary, settings;
     readonly LeagueSkin skin;
     readonly LeagueTrayMenu trayMenu;
@@ -444,6 +449,7 @@ internal sealed class AssistantWindow : Form {
     bool loadingChoiceSettings;
     bool rankedStatusBusy;
     bool rankedLedgerEnabled = true;
+    bool rankedCustomPracticeEnabled;
     bool rankedSyncActive;
     bool rankedSyncManualBusy;
     string rankedSyncLastState;
@@ -634,7 +640,9 @@ internal sealed class AssistantWindow : Form {
         };
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
-        rankedLedgerEnabled = ReadShortcutSettings().rankedLedger;
+        var initSettings = ReadShortcutSettings();
+        rankedLedgerEnabled = initSettings.rankedLedger;
+        rankedCustomPracticeEnabled = initSettings.rankedCustomPractice;
         rankedSnapshotPatch = QuickRankedSnapshotPatch();
     }
     internal void BeginBackgroundLaunch() {
@@ -893,6 +901,9 @@ internal sealed class AssistantWindow : Form {
         if (value!="ready") {
             matchConfirmed=false;
             confirmedQueueId=null;
+            confirmedGameMode=null;
+            confirmedIsCustomGame=null;
+            confirmedMapId=null;
             skin.SetHero(null);
             skin.SetRankedRuntimeDetail(null);
         }
@@ -1121,6 +1132,23 @@ internal sealed class AssistantWindow : Form {
         if (queueId == 440) return "灵活排位";
         return null;
     }
+    internal static string RankedTestPrefix(int? queueId, string gameMode, bool? isCustomGame, int? mapId) {
+        string mode = (gameMode ?? "").Trim().ToUpperInvariant();
+        if (mode == "KIWI" || mode == "ARAM" || mode == "CHERRY" || mode == "ARENA"
+            || mode == "TFT" || mode == "ONEFORALL" || mode == "URF"
+            || mode == "ULTBOOK" || mode == "BRAWL" || mode == "STRAWBERRY")
+            return null;
+        if (mapId.HasValue && mapId.Value != 11) return null;
+        if (queueId == 420 || queueId == 440 || queueId == 450 || queueId == 1700 || queueId == 1710) return null;
+        if (mode == "PRACTICETOOL" || queueId == 3140) return "训练模式（排位测试）";
+        if ((mode == "CLASSIC" || mode == "") && (!mapId.HasValue || mapId.Value == 11)) {
+            if (isCustomGame == true && (!queueId.HasValue || queueId.Value <= 0))
+                return "自定义峡谷（排位测试）";
+            if (isCustomGame != false && (queueId == 0 || queueId == -1) && (mode == "CLASSIC" || mapId == 11))
+                return "自定义峡谷（排位测试）";
+        }
+        return null;
+    }
     internal static string RankedPreviewLabel(string scene) {
         switch (scene) {
             case "bp": return "选人界面";
@@ -1130,12 +1158,15 @@ internal sealed class AssistantWindow : Form {
         }
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase) {
-        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, false, true);
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, false, true, false, null, null, null);
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous) {
-        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, draftAnonymous, true);
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, draftAnonymous, true, false, null, null, null);
     }
     internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous, bool rankedLedgerEnabled) {
+        return ConnectionLabel(state, fresh, client, game, queueId, lcuPhase, draftAnonymous, rankedLedgerEnabled, false, null, null, null);
+    }
+    internal static string ConnectionLabel(string state, bool fresh, bool client, bool game, int? queueId, string lcuPhase, bool draftAnonymous, bool rankedLedgerEnabled, bool customPracticeEnabled, string gameMode, bool? isCustomGame, int? mapId) {
         string ranked = RankedQueuePrefix(queueId);
         if (ranked != null && (fresh || game)) {
             if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
@@ -1150,6 +1181,21 @@ internal sealed class AssistantWindow : Form {
                 return ranked + " · 匹配队列中";
             if (client && lcuPhase == "Lobby")
                 return ranked + " · 排位房间中";
+        }
+        if (customPracticeEnabled && (fresh || game)) {
+            string testMode = RankedTestPrefix(queueId, gameMode, isCustomGame, mapId);
+            if (testMode != null) {
+                if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
+                    return testMode + "· 结算中";
+                if (game && fresh && (state == "in_game" || state == "death"))
+                    return testMode + "· 对局中";
+                if (game || (fresh && (state == "loading" || state == "waiting")))
+                    return testMode + "· 加载中";
+                if (fresh && state == "champ_select")
+                    return testMode + "· 选人中";
+                if (client && lcuPhase == "Lobby")
+                    return testMode + "· 房间中";
+            }
         }
         return ConnectionLabel(state, fresh, client, game);
     }
@@ -1304,15 +1350,28 @@ internal sealed class AssistantWindow : Form {
         bool live=raw=="in_game" || raw=="death";
         bool loading=raw=="loading" || raw=="waiting";
         // A brief loss of data is not a second loading screen in the same match.
-        if (!gamePresent || lobby || raw=="loading") { matchConfirmed=false; confirmedQueueId=null; }
-        else if (live) { matchConfirmed=true; if (fresh && state.queueId.HasValue) confirmedQueueId=state.queueId; }
+        if (!gamePresent || lobby || raw=="loading") {
+            matchConfirmed=false; confirmedQueueId=null;
+            confirmedGameMode=null; confirmedIsCustomGame=null; confirmedMapId=null;
+        } else if (live) {
+            matchConfirmed=true;
+            if (fresh && state.queueId.HasValue) confirmedQueueId=state.queueId;
+            if (fresh && !String.IsNullOrWhiteSpace(state.gameMode)) confirmedGameMode=state.gameMode;
+            if (fresh && state.isCustomGame.HasValue) confirmedIsCustomGame=state.isCustomGame;
+            if (fresh && state.mapId.HasValue) confirmedMapId=state.mapId;
+        }
         int? qid = fresh && state.queueId.HasValue ? state.queueId : (matchConfirmed ? confirmedQueueId : null);
+        string effGameMode = fresh && !String.IsNullOrWhiteSpace(state.gameMode) ? state.gameMode : (matchConfirmed ? confirmedGameMode : null);
+        bool? effIsCustom = fresh && state.isCustomGame.HasValue ? state.isCustomGame : (matchConfirmed ? confirmedIsCustomGame : null);
+        int? effMapId = fresh && state.mapId.HasValue ? state.mapId : (matchConfirmed ? confirmedMapId : null);
         string lcuPhase = fresh ? state.lcuPhase : null;
         string effState = matchConfirmed ? "in_game" : raw;
         bool effFresh = fresh || matchConfirmed;
         bool effGame = gamePresent && !lobby;
         bool draftAnonymous = fresh && state.draftAnonymous == true;
-        string headline = ConnectionLabel(effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous, rankedLedgerEnabled);
+        string headline = ConnectionLabel(
+            effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous, rankedLedgerEnabled,
+            rankedCustomPracticeEnabled, effGameMode, effIsCustom, effMapId);
         title.Text = headline;
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
@@ -1498,6 +1557,7 @@ internal sealed class AssistantWindow : Form {
         loadingChoiceSettings=true;
         try {
             rankedLedgerEnabled = settings != null ? settings.rankedLedger : true;
+            rankedCustomPracticeEnabled = settings != null && settings.rankedCustomPractice;
             skin.ChoiceLightStatus(settings,error);
         }
         finally { loadingChoiceSettings=false; }
@@ -1946,7 +2006,7 @@ internal sealed class ShortcutSettings {
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
     internal bool rankedStats=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
-    internal bool rankedSpellStopwatch;
+    internal bool rankedSpellStopwatch, rankedCustomPractice;
     internal string rankedCounterSource="dual";
     internal string effect="full";
     internal int volume=100;
@@ -1983,6 +2043,7 @@ internal sealed class ShortcutSettings {
         settings.rankedLedger=DefaultOn(root["ranked_ledger_enabled"]);
         settings.rankedAutoUpdate=DefaultOn(root["ranked_auto_update_enabled"]);
         settings.rankedSpellStopwatch=ExplicitlyEnabled(root["ranked_spell_stopwatch_enabled"]);
+        settings.rankedCustomPractice=ExplicitlyEnabled(root["ranked_custom_practice_enabled"]);
         var src=root["ranked_counter_source"];
         if(src!=null && src.GetAttribute("type")=="string" && (src.InnerText=="dual" || src.InnerText=="qq101" || src.InnerText=="opgg")) settings.rankedCounterSource=src.InnerText;
         var effect=root["choice_effect_mode"];
@@ -2029,6 +2090,7 @@ internal sealed class ShortcutSettings {
         SetValue("ranked_ledger_enabled","boolean",rankedLedger?"true":"false");
         SetValue("ranked_auto_update_enabled","boolean",rankedAutoUpdate?"true":"false");
         SetValue("ranked_spell_stopwatch_enabled","boolean",rankedSpellStopwatch?"true":"false");
+        SetValue("ranked_custom_practice_enabled","boolean",rankedCustomPractice?"true":"false");
         SetValue("ranked_counter_source","string",rankedCounterSource);
         SetValue("choice_effect_mode","string",effect);
         SetValue("recommendation_volume","number",volume.ToString(System.Globalization.CultureInfo.InvariantCulture));

@@ -1868,8 +1868,9 @@ def resolve_authoritative_match_lanes(
                 team = ''
             pos = normalize_lane(row.get('position'))
             idents = _row_identities(row)
-            live_rows.append({'cid': cid, 'team': team, 'pos': pos, 'idents': idents})
-            if live_my_team is None and team:
+            is_bot_row = row.get('isBot') is True
+            live_rows.append({'cid': cid, 'team': team, 'pos': pos, 'idents': idents, 'isBot': is_bot_row})
+            if live_my_team is None and team and not is_bot_row:
                 if (norm_self_puuid and norm_self_puuid in idents) or (my_id is not None and cid == my_id):
                     live_my_team = team
 
@@ -2183,6 +2184,19 @@ def resolve_authoritative_match_lanes(
 
     enemy_id = enemies_by_lane.get(my_lane) if my_lane else None
 
+    # Practice Tool / 1v1 Custom fallback: when there is exactly 1 enemy without an official lane,
+    # automatically pair that sole enemy as the local player's 1v1 lane opponent.
+    if enemy_id is None and len(enemy_champs) == 1 and my_lane in CANONICAL_LANES:
+        sole_enemy = enemy_champs[0]
+        if sole_enemy not in official_enemy:
+            enemy_id = sole_enemy
+            enemies_by_lane[my_lane] = sole_enemy
+            enemy_by_champ[sole_enemy] = my_lane
+            if enemy_team_key == 'teamOne':
+                team_one_by_champ.setdefault(sole_enemy, my_lane)
+            elif enemy_team_key == 'teamTwo':
+                team_two_by_champ.setdefault(sole_enemy, my_lane)
+
     if used_live:
         source = 'live_2999'
     elif used_gameflow:
@@ -2451,7 +2465,12 @@ def build_ranked_matchup_card(
     allies_by_lane = resolved.get('alliesByLane') or {}
     enemies_by_lane = resolved.get('enemiesByLane') or {}
 
-    if my_lane in ('bottom', 'utility'):
+    is_1v1_practice = (
+        len(resolved.get('allyChampions') or ()) <= 1
+        and len(resolved.get('enemyChampions') or ()) <= 1
+        and not resolved.get('authoritative')
+    )
+    if my_lane in ('bottom', 'utility') and not is_1v1_practice:
         ally_adc = _positive_int(allies_by_lane.get('bottom')) or (my_id if my_lane == 'bottom' else None)
         ally_sup = _positive_int(allies_by_lane.get('utility')) or (my_id if my_lane == 'utility' else None)
         enemy_adc = _positive_int(enemies_by_lane.get('bottom'))

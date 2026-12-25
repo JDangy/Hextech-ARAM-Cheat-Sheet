@@ -713,6 +713,9 @@ class RankedLedgerStore:
                     row = conn.execute("SELECT value FROM ledger_meta WHERE key = 'cleared_at_ms'").fetchone()
                     cleared_at_ms = int(row[0]) if (row is not None and str(row[0]).isdigit()) else 0
                     for rec in records:
+                        rec_qid = _positive_int(rec.get('queue_id'))
+                        if rec_qid not in RANKED_QUEUES:
+                            continue
                         gc = int(rec.get('game_creation') or 0)
                         if cleared_at_ms > 0 and gc <= cleared_at_ms:
                             continue
@@ -1482,11 +1485,20 @@ class RankedLedgerService:
                     if inserted > 0 or self._endgame_attempts >= self.endgame_max_attempts:
                         self._endgame_synced = True
 
-    def on_phase_update(self, phase: str | None, *, enabled: bool = True, wait: bool = False) -> str:
+    def on_phase_update(
+        self,
+        phase: str | None,
+        *,
+        enabled: bool = True,
+        wait: bool = False,
+        queue_id: int | None = None,
+        game_mode: str | None = None,
+        is_custom_game: bool | None = None,
+    ) -> str:
         """React to LCU gameflow phase transitions with strict zero-in-game-I/O guarantees.
 
-        Returns action taken: `'skipped_disabled'`, `'rejected_in_game'`, `'busy'`,
-        `'throttled'`, `'endgame_sync'`, `'backfill_sync'`, or `'noop'`.
+        Returns action taken: `'skipped_disabled'`, `'skipped_non_ranked'`, `'rejected_in_game'`,
+        `'busy'`, `'throttled'`, `'endgame_sync'`, `'backfill_sync'`, or `'noop'`.
         """
         with self._lock:
             self._current_phase = phase
@@ -1499,6 +1511,14 @@ class RankedLedgerService:
                 return 'skipped_disabled'
             if not is_write_phase_allowed(phase):
                 return 'rejected_in_game'
+            mode_u = str(game_mode or '').strip().upper()
+            is_non_ranked_session = (
+                is_custom_game is True
+                or mode_u == 'PRACTICETOOL'
+                or (queue_id is not None and queue_id not in RANKED_QUEUES)
+            )
+            if is_endgame_phase(phase) and is_non_ranked_session:
+                return 'skipped_non_ranked'
             if self._in_flight:
                 return 'busy'
 

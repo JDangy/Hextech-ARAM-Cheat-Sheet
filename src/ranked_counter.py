@@ -21,6 +21,12 @@ from ranked_counter_data import (
 RANKED_SOLO_QUEUE = 420
 RANKED_FLEX_QUEUE = 440
 RANKED_QUEUES = frozenset((RANKED_SOLO_QUEUE, RANKED_FLEX_QUEUE))
+PRACTICE_TOOL_QUEUE = 3140
+SUMMONERS_RIFT_MAP_ID = 11
+HOWLING_ABYSS_MAP_ID = 12
+_DISALLOWED_TEST_MODES = frozenset((
+    'KIWI', 'ARAM', 'CHERRY', 'ARENA', 'TFT', 'ONEFORALL', 'URF', 'ULTBOOK', 'BRAWL', 'STRAWBERRY',
+))
 
 FLEX_SECOND_LANE_MIN_RATE = 0.15
 LATE_PICK_MIN_TOTAL_LOCKED = 6
@@ -94,6 +100,91 @@ def is_champ_select_anonymous(
     return True
 
 
+def _int_or_none(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    return None
+
+
+def is_ranked_test_metadata(
+    *,
+    queue_id: int | None = None,
+    game_mode: str | None = None,
+    is_custom_game: bool | None = None,
+    map_id: int | None = None,
+) -> bool:
+    """True strictly for Practice Tool or Summoner's Rift Custom Games (opt-in test gate).
+
+    Strictly rejects Howling Abyss / Hextech ARAM (`KIWI`, `ARAM`, `CHERRY`, `mapId == 12`,
+    or any non-SR `mapId != 11`) and real Ranked queues (`420`, `440`).
+    """
+    mode = str(game_mode or '').strip().upper()
+    if mode in _DISALLOWED_TEST_MODES:
+        return False
+    if type(map_id) is int and map_id != SUMMONERS_RIFT_MAP_ID:
+        return False
+    if queue_id in RANKED_QUEUES or queue_id in (450, 1700, 1710):
+        return False
+    # 1. Practice Tool (Summoner's Rift)
+    if mode == 'PRACTICETOOL' or queue_id == PRACTICE_TOOL_QUEUE:
+        return True
+    # 2. Summoner's Rift Custom Game (5v5 draft/blind/1v1 with or without bots)
+    if mode in ('CLASSIC', '') and (map_id is None or map_id == SUMMONERS_RIFT_MAP_ID):
+        if is_custom_game is True:
+            return queue_id in (None, 0, -1) or (type(queue_id) is int and queue_id <= 0)
+        if is_custom_game is not False and queue_id in (0, -1) and (mode == 'CLASSIC' or map_id == SUMMONERS_RIFT_MAP_ID):
+            return True
+    return False
+
+
+def is_ranked_test_event(ev: Any) -> bool:
+    """Evaluate a state/draft event dict against the Summoner's Rift Custom / Practice Tool rule."""
+    if not isinstance(ev, dict):
+        return False
+    draft = ev.get('draft') if isinstance(ev.get('draft'), dict) else {}
+    bp = draft.get('bp') if isinstance(draft.get('bp'), dict) else {}
+
+    # Strict early veto: if ANY nested layer declares a disallowed mode or non-SR map, reject immediately.
+    for container in (ev, draft, bp):
+        mode = str(container.get('gameMode') or '').strip().upper()
+        if mode in _DISALLOWED_TEST_MODES:
+            return False
+        mid = container.get('mapId')
+        if type(mid) is int and mid != SUMMONERS_RIFT_MAP_ID:
+            return False
+        qid = container.get('queueId')
+        if qid in RANKED_QUEUES or qid in (450, 1700, 1710):
+            return False
+
+    queue_id = ev.get('queueId')
+    if type(queue_id) is not int:
+        queue_id = draft.get('queueId') if type(draft.get('queueId')) is int else bp.get('queueId')
+    if type(queue_id) is not int:
+        queue_id = None
+
+    game_mode = ev.get('gameMode') or draft.get('gameMode') or bp.get('gameMode')
+    map_id = ev.get('mapId')
+    if type(map_id) is not int:
+        map_id = draft.get('mapId') if type(draft.get('mapId')) is int else bp.get('mapId')
+    if type(map_id) is not int:
+        map_id = None
+
+    is_custom = ev.get('isCustomGame')
+    if not isinstance(is_custom, bool):
+        is_custom = draft.get('isCustomGame') if isinstance(draft.get('isCustomGame'), bool) else bp.get('isCustomGame')
+    if not isinstance(is_custom, bool):
+        is_custom = None
+
+    if bp.get('isRankedTest') is True:
+        return True
+    return is_ranked_test_metadata(
+        queue_id=queue_id,
+        game_mode=game_mode,
+        is_custom_game=is_custom,
+        map_id=map_id,
+    )
+
+
 def queue_metadata(
     gameflow_session: dict[str, Any] | None,
     *,
@@ -105,23 +196,50 @@ def queue_metadata(
             'queueId': None,
             'queueType': None,
             'gameMode': None,
+            'mapId': None,
+            'isCustomGame': False,
             'isRanked': False,
             'isRankedSolo': False,
             'isRankedFlex': False,
+            'isPracticeTool': False,
+            'isRankedTest': False,
             'anonymousChampSelect': False,
         }
-    game_data = gameflow_session.get('gameData') or {}
+    game_data = gameflow_session.get('gameData') if isinstance(gameflow_session.get('gameData'), dict) else {}
     queue = game_data.get('queue') if isinstance(game_data.get('queue'), dict) else {}
-    qid = _positive_int(queue.get('id'))
+    map_obj = gameflow_session.get('map') if isinstance(gameflow_session.get('map'), dict) else {}
+
+    raw_qid = _int_or_none(queue.get('id'))
+    qid = raw_qid if (raw_qid is not None and raw_qid >= -1) else None
     qtype = queue.get('type') if isinstance(queue.get('type'), str) else None
-    gmode = queue.get('gameMode') if isinstance(queue.get('gameMode'), str) else None
+    gmode = None
+    for cand in (queue.get('gameMode'), map_obj.get('gameMode'), game_data.get('gameMode')):
+        if isinstance(cand, str) and cand.strip():
+            gmode = cand.strip()
+            break
+    map_id = (
+        _positive_int(map_obj.get('id'))
+        or _positive_int(queue.get('mapId'))
+        or _positive_int(game_data.get('mapId'))
+    )
+    is_custom = bool(game_data.get('isCustomGame') is True)
     is_solo = qid == RANKED_SOLO_QUEUE or qtype == 'RANKED_SOLO_5x5'
     is_flex = qid == RANKED_FLEX_QUEUE or qtype == 'RANKED_FLEX_SR'
-    if qid is None:
+    if qid is None or qid <= 0:
         if is_solo:
             qid = RANKED_SOLO_QUEUE
         elif is_flex:
             qid = RANKED_FLEX_QUEUE
+    is_practice = (
+        (str(gmode or '').upper() == 'PRACTICETOOL' or qid == PRACTICE_TOOL_QUEUE)
+        and (map_id is None or map_id == SUMMONERS_RIFT_MAP_ID)
+    )
+    is_test = is_ranked_test_metadata(
+        queue_id=qid,
+        game_mode=gmode,
+        is_custom_game=is_custom,
+        map_id=map_id,
+    )
     anon = (
         is_champ_select_anonymous(champ_select_session, queue_id=qid)
         if champ_select_session is not None else False
@@ -130,9 +248,13 @@ def queue_metadata(
         'queueId': qid,
         'queueType': qtype,
         'gameMode': gmode,
+        'mapId': map_id,
+        'isCustomGame': is_custom,
         'isRanked': is_solo or is_flex,
         'isRankedSolo': is_solo,
         'isRankedFlex': is_flex,
+        'isPracticeTool': is_practice,
+        'isRankedTest': is_test,
         'anonymousChampSelect': anon,
     }
 
@@ -141,6 +263,10 @@ def parse_bp_session(
     session: dict[str, Any] | None,
     *,
     queue_id: int | None = None,
+    is_ranked_test: bool = False,
+    game_mode: str | None = None,
+    is_custom_game: bool | None = None,
+    map_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Parse `/lol-champ-select/v1/session` into a non-PII BP state for counter analysis.
 
@@ -241,10 +367,12 @@ def parse_bp_session(
         if slot['locked'] and slot['championId']
     })
     is_ranked = queue_id in RANKED_QUEUES
+    effective_test = bool(is_ranked_test) and not is_ranked
 
-    return {
+    out = {
         'queueId': queue_id,
         'isRanked': is_ranked,
+        'isRankedTest': effective_test,
         'anonymous': is_champ_select_anonymous(session, queue_id=queue_id),
         'timerPhase': timer_phase,
         'hasPendingBans': bool(has_pending_bans) if (saw_ban_action or timer_phase == 'PLANNING') else (
@@ -255,6 +383,13 @@ def parse_bp_session(
         'bans': sorted(bans_set),
         'pickedIds': picked_ids,
     }
+    if game_mode:
+        out['gameMode'] = game_mode
+    if isinstance(is_custom_game, bool):
+        out['isCustomGame'] = is_custom_game
+    if type(map_id) is int and map_id > 0:
+        out['mapId'] = map_id
+    return out
 
 
 def champion_lane_rates(champion_id: int, snapshot: dict[str, Any]) -> dict[str, float]:
@@ -827,6 +962,7 @@ def compute_bp_late_pick_recommendations(
     manual_lanes: dict[Any, Any] | None = None,
     precomputed_counters: dict[str, Any] | None = None,
     limit: int = 3,
+    allow_test: bool = False,
 ) -> dict[str, Any]:
     """Compute conservative late-pick Top 3 champion recommendations for the local player (<1ms).
 
@@ -845,7 +981,11 @@ def compute_bp_late_pick_recommendations(
     """
     if not isinstance(bp_state, dict):
         return _inactive_late_pick(reason='no_session')
-    if not (bp_state.get('isRanked') or bp_state.get('queueId') in RANKED_QUEUES):
+    if not (
+        bp_state.get('isRanked')
+        or bp_state.get('queueId') in RANKED_QUEUES
+        or (allow_test and bp_state.get('isRankedTest'))
+    ):
         return _inactive_late_pick(reason='not_ranked')
     if str(bp_state.get('timerPhase') or '').upper() in ('FINALIZATION', 'GAME_STARTING'):
         return _inactive_late_pick(reason='finalization')

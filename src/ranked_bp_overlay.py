@@ -339,6 +339,8 @@ def _format_ally_header_segments(
     compact: bool = False,
 ) -> list[tuple[str, bool, tuple[int, int, int, int]]]:
     """Build crisp high-signal ally header segments (e.g. `翡翠I 62 · 59% · 4连胜` or `隐藏`)."""
+    if isinstance(stats, dict) and (stats.get('isBot') or stats.get('status') == 'bot'):
+        return [('人机', False, (148, 152, 158, 210))]
     if not isinstance(stats, dict) or stats.get('status') != 'ok':
         return [('隐藏', False, (148, 152, 158, 210))]
 

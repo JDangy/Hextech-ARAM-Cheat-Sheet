@@ -80,6 +80,24 @@ def root_role(handle):
     return '桌面（自动）' if '--league-auto-start' in args else '桌面（手动）'
 
 
+def _is_ranked_like_state(state_row):
+    if not isinstance(state_row, dict):
+        return False
+    if state_row.get('queueId') in (420, 440):
+        return True
+    try:
+        from ranked_counter import is_ranked_test_event
+        if not is_ranked_test_event(state_row):
+            return False
+        settings_path = LOGS.parent / 'settings.json'
+        if settings_path.is_file():
+            cfg = json.loads(settings_path.read_text('utf-8-sig'))
+            return isinstance(cfg, dict) and cfg.get('ranked_custom_practice_enabled') is True
+    except Exception:
+        pass
+    return False
+
+
 def stamp():
     return dt.datetime.now().astimezone().isoformat(timespec='seconds')
 
@@ -303,7 +321,9 @@ class Collector:
         owned_health = bool(workers.keys() & nodes.keys())
         state_row = last_line(LOGS/'states.jsonl', 12) if owned_health else {}
         state = state_row.get('state') if isinstance(state_row, dict) else None
-        is_ranked = isinstance(state_row, dict) and state_row.get('queueId') in (420, 440)
+        is_ranked = isinstance(state_row, dict) and (
+            state_row.get('queueId') in (420, 440) or _is_ranked_like_state(state_row)
+        )
         if 'league of legends.exe' in names:
             phase = {'death':'阵亡','loading':'加载','waiting':'加载'}.get(state, '对局')
             if owned_health and not is_ranked and last_line(LOGS/'slot-log.jsonl', 2).get('page_visible') is True:

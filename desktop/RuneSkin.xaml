@@ -1399,6 +1399,15 @@ SOFTWARE.
           </StackPanel>
           <CheckBox x:Name="RankedAutoUpdate" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="随版本自动更新"/>
          </Grid>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,4"/>
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
+           <TextBlock Text="自定义与训练模式测试" Style="{StaticResource SettingsValue}" LineHeight="19"/>
+           <TextBlock Text="默认关闭。开启后在召唤师峡谷自定义或训练模式也可体验排位浮窗。" Style="{StaticResource SettingsCopy}" LineHeight="17" Margin="0,1,0,0"/>
+          </StackPanel>
+          <CheckBox x:Name="RankedCustomPractice" Grid.Column="1" IsChecked="False" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="自定义与训练模式测试"/>
+         </Grid>
         </StackPanel>
        </Border>
       </StackPanel>

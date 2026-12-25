@@ -257,15 +257,30 @@ def _is_ranked_event(ev):
     return False
 
 
-def _is_non_kiwi_match_event(ev):
-    """True when Ranked (420/440) or any non-KIWI in-match/loading state.
+def _is_ranked_test_event(ev):
+    """True for Summoner's Rift Custom or Practice Tool (opt-in test gate; strictly excludes KIWI/ARAM/mapId=12)."""
+    from ranked_counter import is_ranked_test_event
+    return is_ranked_test_event(ev)
+
+
+def _is_ranked_mode_active(ev, settings=None):
+    """True for real Ranked (420/440) or, when opt-in test toggle is enabled, SR Custom / Practice Tool."""
+    if _is_ranked_event(ev):
+        return True
+    if settings is not None and getattr(settings, 'ranked_custom_practice_enabled', False):
+        return _is_ranked_test_event(ev)
+    return False
+
+
+def _is_non_kiwi_match_event(ev, settings=None):
+    """True when Ranked (420/440), opt-in Ranked test mode, or any non-KIWI in-match/loading state.
 
     Guarantees hard hibernation of mss screen capture, OpenCV template/edge probes,
     Windows OCR, and choice-light animations so Ranked FPS never degrades.
     """
     if not isinstance(ev, dict):
         return False
-    if _is_ranked_event(ev):
+    if _is_ranked_mode_active(ev, settings):
         return True
     mode = ev.get('gameMode')
     state = ev.get('state')
@@ -274,14 +289,14 @@ def _is_non_kiwi_match_event(ev):
     return False
 
 
-def _aram_hotkey_allowed(capture_dormant, state):
-    """Disable ARAM gameplay/paging hotkeys whenever in Ranked or non-KIWI dormant mode."""
-    return not capture_dormant and not _is_ranked_event(state)
+def _aram_hotkey_allowed(capture_dormant, state, settings=None):
+    """Disable ARAM gameplay/paging hotkeys whenever in Ranked, opt-in test mode, or non-KIWI dormant mode."""
+    return not capture_dormant and not _is_ranked_mode_active(state, settings)
 
 
-def _should_skip_strategy_build(mode, state):
-    """Skip synchronous `node advise.js` subprocess in Ranked ChampSelect and Loading."""
-    return mode in ('loading', 'champ_select') and _is_ranked_event(state)
+def _should_skip_strategy_build(mode, state, settings=None):
+    """Skip synchronous `node advise.js` subprocess in Ranked / opt-in test ChampSelect and Loading."""
+    return mode in ('loading', 'champ_select') and _is_ranked_mode_active(state, settings)
 
 
 class Shower:
@@ -384,7 +399,7 @@ class Shower:
 
     def sync_capture_dormancy(self, ev):
         """Hibernate all screen grabs, OpenCV probes, OCR, and choice animations in Ranked / non-KIWI."""
-        dormant = _is_non_kiwi_match_event(ev)
+        dormant = _is_non_kiwi_match_event(ev, getattr(self, 'settings', None))
         was_dormant = getattr(self, 'capture_dormant', False)
         self.capture_dormant = dormant
         if dormant and not was_dormant:
@@ -558,7 +573,7 @@ class Shower:
         return self.scale(height, width,state)
 
     def show(self, ev, *, retry_footer=False, resume_choice_entry=False):
-        if getattr(self, 'capture_dormant', False) or _is_non_kiwi_match_event(ev):
+        if getattr(self, 'capture_dormant', False) or _is_non_kiwi_match_event(ev, getattr(self, 'settings', None)):
             return False
         if not self.owner_visible():
             return False
@@ -811,7 +826,22 @@ class Shower:
         enabled = getattr(self.settings, 'ranked_ledger_enabled', True)
         if not enabled and getattr(self, 'ranked_ledger', None) is None:
             return 'skipped_disabled'
-        return self._ranked_ledger_service().on_phase_update(effective_phase, enabled=enabled)
+        return self._ranked_ledger_service().on_phase_update(
+            effective_phase,
+            enabled=enabled,
+            queue_id=state.get('queueId'),
+            game_mode=state.get('gameMode'),
+            is_custom_game=state.get('isCustomGame'),
+        )
+
+    def _bp_is_ranked_active(self, ev, bp):
+        if not isinstance(bp, dict):
+            return False
+        if bp.get('isRanked'):
+            return True
+        if getattr(self.settings, 'ranked_custom_practice_enabled', False):
+            return bool(bp.get('isRankedTest')) or _is_ranked_test_event(ev)
+        return False
 
     def ranked_bp_hwnds(self):
         """Return all live Win32 HWNDs belonging to Ranked BP strips, lane dropdown, rune bar, and late-pick bar."""
@@ -1665,7 +1695,7 @@ class Shower:
             self.draft_panel.hide()
 
         bp = (ev.get('draft') or {}).get('bp')
-        if not isinstance(bp, dict) or not bp.get('isRanked'):
+        if not isinstance(bp, dict) or not self._bp_is_ranked_active(ev, bp):
             self.hide_ranked_bp(clear_manual=True)
             return
 
@@ -1810,6 +1840,7 @@ class Shower:
             late_picks = (
                 compute_bp_late_pick_recommendations(
                     bp, source=source, manual_lanes=manual_lanes, precomputed_counters=counters,
+                    allow_test=bool(getattr(self.settings, 'ranked_custom_practice_enabled', False)),
                 )
                 if bp_enabled else {'active': False, 'recommendations': []}
             )
@@ -1945,7 +1976,7 @@ class Shower:
         from ranked_insights import apply_authoritative_lanes_to_teams
         from ranked_stats_views import render_loading_ranked_row
 
-        if not _is_ranked_event(ev) or not getattr(self.settings, 'ranked_stats_enabled', True):
+        if not _is_ranked_mode_active(ev, getattr(self, 'settings', None)) or not getattr(self.settings, 'ranked_stats_enabled', True):
             self.clear_ranked_loading()
             return
         if isinstance(ev.get('loadingRoster'), dict):
@@ -1955,7 +1986,7 @@ class Shower:
             self.clear_ranked_loading()
             return
         svc = self._ranked_stats_service()
-        sig = (owner.target_hwnd, ev.get('queueId'), ev.get('heroId'))
+        sig = (owner.target_hwnd, ev.get('queueId'), ev.get('heroId'), ev.get('gameMode'), ev.get('isCustomGame'))
         snapshot = svc.request_match(sig, self_champion_id=ev.get('heroId'))
         if not snapshot or snapshot.get('phase') != 'match':
             return
@@ -2147,7 +2178,7 @@ class Shower:
 
         if (not focused or not tab_held or not fresh
                 or not getattr(self.settings, 'ranked_stats_enabled', True)
-                or not _is_ranked_event(state)
+                or not _is_ranked_mode_active(state, getattr(self, 'settings', None))
                 or state.get('state') not in ('in_game', 'death')):
             self.hide_ranked_tab()
             return
@@ -2156,7 +2187,7 @@ class Shower:
             self.hide_ranked_tab()
             return
         svc = self._ranked_stats_service()
-        sig = (owner.target_hwnd, state.get('queueId'), state.get('heroId'))
+        sig = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
         snapshot = svc.request_match(sig, self_champion_id=state.get('heroId'))
         item_gold = svc.request_live_item_gold(min_interval=1.5)
         if not snapshot or snapshot.get('phase') != 'match':
@@ -2223,7 +2254,7 @@ class Shower:
 
         if (not focused or not tilde_held or not fresh
                 or not getattr(self.settings, 'ranked_matchup_card_enabled', True)
-                or not _is_ranked_event(state)
+                or not _is_ranked_mode_active(state, getattr(self, 'settings', None))
                 or state.get('state') not in ('in_game', 'death')
                 or not state.get('heroId')):
             self.hide_ranked_matchup()
@@ -2238,14 +2269,21 @@ class Shower:
         live_pl = svc.current_live_playerlist()
         match_snap = svc.current()
         if not match_snap or match_snap.get('phase') != 'match':
-            match_snap = svc.request_match((owner.target_hwnd, state.get('queueId'), hero_id),
-                                           self_champion_id=hero_id)
+            match_snap = svc.request_match(
+                (owner.target_hwnd, state.get('queueId'), hero_id, state.get('gameMode'), state.get('isCustomGame')),
+                self_champion_id=hero_id,
+            )
         resolved = self._resolve_match_lanes(state, match_snap, live_pl)
         my_lane = resolved.get('myLane')
         allies_by_lane = resolved.get('alliesByLane') or {}
         enemies_by_lane = resolved.get('enemiesByLane') or {}
         data_rev = ranked_data_revision()
-        if my_lane in ('bottom', 'utility'):
+        is_1v1_practice = (
+            len(resolved.get('allyChampions') or ()) <= 1
+            and len(resolved.get('enemyChampions') or ()) <= 1
+            and not resolved.get('authoritative')
+        )
+        if my_lane in ('bottom', 'utility') and not is_1v1_practice:
             key = (
                 owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
                 allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
@@ -2347,7 +2385,7 @@ class Shower:
         focused = bool(focused_override or self.frame_target is _UNBOUND or self.is_ranked_bp_focused(target))
         draft = ev.get('draft') or {}
         bp = draft.get('bp')
-        if isinstance(bp, dict) and bp.get('isRanked'):
+        if isinstance(bp, dict) and self._bp_is_ranked_active(ev, bp):
             self.refresh_ranked_bp(target, ev, focused, force=force)
             return
         self.hide_ranked_bp(clear_manual=True)
@@ -2440,8 +2478,9 @@ class Shower:
 
     def show_loading(self, ev):
         """Attach historical readings to confirmed loading cards."""
-        is_ranked_mode = _is_ranked_event(ev)
-        is_non_kiwi = _is_non_kiwi_match_event(ev)
+        settings = getattr(self, 'settings', None)
+        is_ranked_mode = _is_ranked_mode_active(ev, settings)
+        is_non_kiwi = _is_non_kiwi_match_event(ev, settings)
         if is_ranked_mode:
             if not getattr(self.settings, 'ranked_stats_enabled', True):
                 self.clear_loading()
@@ -2722,12 +2761,13 @@ class Shower:
             if focused or (self.mode in ('draft','strategy') and self.panel.target_kind == 'client'):
                 self.consume_actions(self.panel)
             if self.mode == 'loading' and self.loading_event and self.panel.target_kind == 'game':
-                if _is_ranked_event(self.loading_event):
+                settings = getattr(self, 'settings', None)
+                if _is_ranked_mode_active(self.loading_event, settings):
                     self.refresh_ranked_loading(self.panel, self.loading_event)
                     for window in getattr(self, 'ranked_loading_windows', ()) or ():
                         if window and window.desired:
                             window.tick(allow_background=not focused)
-                elif not _is_non_kiwi_match_event(self.loading_event) and not getattr(self, 'capture_dormant', False):
+                elif not _is_non_kiwi_match_event(self.loading_event, settings) and not getattr(self, 'capture_dormant', False):
                     self.loading_readings.refresh(self.panel, self.loading_event, self.choice_capture,
                                                   Panel, time.monotonic(), table=self.loading_hero_table)
                     for window in self.loading_readings.windows:
@@ -2979,7 +3019,7 @@ def main():
                 settings = sh.settings = read_game_settings(hotkey_config)
                 guide.apply_settings(settings)
                 if sh.loading_event:
-                    if _is_ranked_event(sh.loading_event):
+                    if _is_ranked_mode_active(sh.loading_event, settings):
                         if not settings.ranked_stats_enabled:
                             sh.clear_loading()
                     elif not settings.loading_stats_enabled:
@@ -3119,7 +3159,7 @@ def main():
                 else:
                     sh.hide_ranked_tab()
                     sh.hide_ranked_matchup()
-            aram_hotkey_ok = _aram_hotkey_allowed(capture_dormant, policy.state)
+            aram_hotkey_ok = _aram_hotkey_allowed(capture_dormant, policy.state, settings)
             if not aram_hotkey_ok and policy.manual:
                 policy.manual = False
             if focused and not tab_down and aram_hotkey_ok:
@@ -3171,9 +3211,9 @@ def main():
             if (current_pick or (policy.state.get('state')=='death' and now-policy.state_at<=policy.STATE_TTL)) and policy.manual:
                 policy.manual=False
             mode = policy.choose(now)
-            if (capture_dormant or _is_ranked_event(policy.state)) and mode in ('pick', 'recognizing', 'strategy'):
+            if (capture_dormant or _is_ranked_mode_active(policy.state, settings)) and mode in ('pick', 'recognizing', 'strategy'):
                 mode = None
-            is_ranked_loading = _is_ranked_event(policy.state)
+            is_ranked_loading = _is_ranked_mode_active(policy.state, settings)
             if mode == 'loading' and ((is_ranked_loading and not settings.ranked_stats_enabled)
                                       or (not is_ranked_loading and not settings.loading_stats_enabled)):
                 mode = None
@@ -3312,7 +3352,7 @@ def main():
                                                    event.get('offerId'), event.get('slots') or ()))
                         shown = sh.show(event, retry_footer=frame_retry_due, resume_choice_entry=resume_choice_entry)
                 else:
-                    if _should_skip_strategy_build(mode, policy.state):
+                    if _should_skip_strategy_build(mode, policy.state, settings):
                         event = dict(policy.state)
                     else:
                         event = st_mod.build_strategy_event(policy.state)

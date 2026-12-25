@@ -78,14 +78,17 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         expected_ranked_controls = {
             'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
             'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard', 'RankedSpellStopwatch',
-            'RankedLedger', 'RankedAutoUpdate', 'ResetRanked',
+            'RankedLedger', 'RankedAutoUpdate', 'RankedCustomPractice', 'ResetRanked',
         }
         self.assertTrue(expected_ranked_controls <= ranked_settings_names,
                         f'Missing in RankedSettingsView: {expected_ranked_controls - ranked_settings_names}')
-        # RankedSpellStopwatch must strictly default to unchecked in XAML
+        # RankedSpellStopwatch and RankedCustomPractice must strictly default to unchecked in XAML
         sw_node = _find_by_name(ranked_settings_node, 'RankedSpellStopwatch')
         self.assertIsNotNone(sw_node)
         self.assertNotEqual(sw_node.attrib.get('IsChecked'), 'True')
+        cp_node = _find_by_name(ranked_settings_node, 'RankedCustomPractice')
+        self.assertIsNotNone(cp_node)
+        self.assertNotEqual(cp_node.attrib.get('IsChecked'), 'True')
         # Redundant counter description line must be gone
         self.assertNotIn('RankedCounterSourceDesc', ranked_settings_names)
 
@@ -175,6 +178,7 @@ $checks = @{
     'RankedSpellStopwatch' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
     'RankedAutoUpdate' = 'System.Windows.Controls.CheckBox'
+    'RankedCustomPractice' = 'System.Windows.Controls.CheckBox'
     'IdleSubtitle' = 'System.Windows.Controls.TextBlock'
     'RankedRuntimeDetail' = 'System.Windows.Controls.TextBlock'
     'RankedDataSummary' = 'System.Windows.Controls.TextBlock'
@@ -220,22 +224,25 @@ Write-Output 'XAML_LOAD_OK'
         self.assertNotIn('ranked', reset_draft_line.lower())
         for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
             self.assertIn(aram_field, reset_draft_line)
-        # ResetRanked must reset all 9 ranked fields (including rankedSpellStopwatch=false) and never touch ARAM fields
+        # ResetRanked must reset all 10 ranked fields (including rankedSpellStopwatch=false & rankedCustomPractice=false)
         for ranked_field in (
             'rankedStats', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
-            'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedSpellStopwatch', 'rankedCounterSource',
+            'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedSpellStopwatch',
+            'rankedCustomPractice', 'rankedCounterSource',
         ):
             self.assertIn(ranked_field, reset_ranked_line)
         self.assertIn('s.rankedSpellStopwatch=false', reset_ranked_line)
+        self.assertIn('s.rankedCustomPractice=false', reset_ranked_line)
         for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
             self.assertNotIn(aram_field, reset_ranked_line)
 
-        # Verify all 9 JSON keys remain 100% intact in RuneDesktop.cs
+        # Verify all 10 JSON keys remain 100% intact in RuneDesktop.cs
         desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
         for key in (
             'ranked_stats_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
             'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
-            'ranked_auto_update_enabled', 'ranked_spell_stopwatch_enabled', 'ranked_counter_source',
+            'ranked_auto_update_enabled', 'ranked_spell_stopwatch_enabled',
+            'ranked_custom_practice_enabled', 'ranked_counter_source',
         ):
             self.assertIn(f'"{key}"', desktop_src)
 
@@ -324,6 +331,33 @@ $endOff = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]42
 if ($endOff -ne '单双排 · 结算中') { throw "Mismatch(8 ledger off): got '$endOff'" }
 $endOn = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]420, 'EndOfGame', $false, $true))
 if ($endOn -ne '单双排 · 结算中') { throw "Mismatch(8 ledger on): got '$endOn'" }
+# ConnectionLabel(12): Practice Tool & Custom SR opt-in test labels (default off; rejects KIWI/ARAM/mapId=12)
+$m12 = $win.GetMethod('ConnectionLabel', $flags, $null, @(
+    [string],[bool],[bool],[bool],[Nullable[int]],[string],[bool],[bool],[bool],[string],[Nullable[bool]],[Nullable[int]]
+), $null)
+if ($null -eq $m12) { throw 'ConnectionLabel(12) not found' }
+$cases12 = @(
+    # Toggle OFF -> identical to normal labels
+    @('champ_select', $true, $true, $false, 3140, 'ChampSelect', $false, $true, $false, 'PRACTICETOOL', $true, 11, '英雄选择中'),
+    @('in_game', $true, $true, $true, 0, 'InProgress', $false, $true, $false, 'CLASSIC', $true, 11, '对局中'),
+    # Toggle ON -> Practice Tool & Custom SR labels
+    @('champ_select', $true, $true, $false, 3140, 'ChampSelect', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 选人中'),
+    @('in_game', $true, $true, $true, 3140, 'InProgress', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 对局中'),
+    @('loading', $true, $true, $true, 3140, 'GameStart', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 加载中'),
+    @('in_game', $true, $true, $true, 0, 'InProgress', $false, $true, $true, 'CLASSIC', $true, 11, '自定义峡谷（排位测试）· 对局中'),
+    @('champ_select', $true, $true, $false, 0, 'ChampSelect', $false, $true, $true, 'CLASSIC', $true, 11, '自定义峡谷（排位测试）· 选人中'),
+    # Toggle ON -> strictly reject KIWI / ARAM / mapId=12 even if isCustomGame=true
+    @('in_game', $true, $true, $true, 0, 'InProgress', $false, $true, $true, 'KIWI', $true, 12, '对局中'),
+    @('in_game', $true, $true, $true, 0, 'InProgress', $false, $true, $true, 'ARAM', $true, 12, '对局中'),
+    @('in_game', $true, $true, $true, 400, 'InProgress', $false, $true, $true, 'CLASSIC', $false, 11, '对局中')
+)
+foreach ($c in $cases12) {
+    $q = if ($null -eq $c[4]) { $null } else { [Nullable[int]][int]$c[4] }
+    $ic = if ($null -eq $c[10]) { $null } else { [Nullable[bool]][bool]$c[10] }
+    $mp = if ($null -eq $c[11]) { $null } else { [Nullable[int]][int]$c[11] }
+    $actual = $m12.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5], $c[6], $c[7], $c[8], $c[9], $ic, $mp))
+    if ($actual -ne $c[12]) { throw "Mismatch(12): expected '$($c[12])' got '$actual'" }
+}
 # RankedRuntimeDetailText: clean player-facing status without LCU/snapshot jargon; silent in lobby or non-ranked
 $rtDetail = $win.GetMethod('RankedRuntimeDetailText', $flags, $null, @([string],[Nullable[int]],[string],[bool],[bool],[string],[string],[bool]), $null)
 if ($null -eq $rtDetail) { throw 'RankedRuntimeDetailText not found' }
@@ -409,24 +443,31 @@ $showPage.Invoke($skin, @('data'))
 $showPage.Invoke($skin, @('performance'))
 $showPage.Invoke($skin, @('status'))
 if ($view.FindName('NavStatus').Tag -ne 'selected') { throw 'NavStatus should be selected on return' }
-# ShortcutSettings serialization/deserialization roundtrip for ranked_spell_stopwatch_enabled (default false!)
+# ShortcutSettings serialization/deserialization roundtrip for ranked_spell_stopwatch_enabled & ranked_custom_practice_enabled (both default false!)
 $settingsType = $asm.GetType('ShortcutSettings', $true)
 $loadMethod = $settingsType.GetMethod('Load', $flags)
 $saveMethod = $settingsType.GetMethod('Save', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $swField = $settingsType.GetField('rankedSpellStopwatch', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$cpField = $settingsType.GetField('rankedCustomPractice', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $tmpSettings = [string](Join-Path ([System.IO.Path]::GetDirectoryName($env:HEXTECH_TEST_EXE)) 'settings-roundtrip.json')
 $defObj = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($defObj) -ne $false) { throw 'ShortcutSettings.rankedSpellStopwatch must default to false' }
+if ($cpField.GetValue($defObj) -ne $false) { throw 'ShortcutSettings.rankedCustomPractice must default to false' }
 $swField.SetValue($defObj, $true)
+$cpField.SetValue($defObj, $true)
 $saveMethod.Invoke($defObj, [object[]]@($tmpSettings))
 $rawJson = [System.IO.File]::ReadAllText($tmpSettings, [System.Text.Encoding]::UTF8)
 if ($rawJson -notlike '*"ranked_spell_stopwatch_enabled":true*') { throw "Missing true key in saved JSON: $rawJson" }
+if ($rawJson -notlike '*"ranked_custom_practice_enabled":true*') { throw "Missing ranked_custom_practice_enabled true key in saved JSON: $rawJson" }
 $reloaded = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($reloaded) -ne $true) { throw 'Reloaded rankedSpellStopwatch should be true' }
+if ($cpField.GetValue($reloaded) -ne $true) { throw 'Reloaded rankedCustomPractice should be true' }
 $swField.SetValue($reloaded, $false)
+$cpField.SetValue($reloaded, $false)
 $saveMethod.Invoke($reloaded, [object[]]@($tmpSettings))
 $reloadedOff = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
 if ($swField.GetValue($reloadedOff) -ne $false) { throw 'Reloaded rankedSpellStopwatch should be false after reset' }
+if ($cpField.GetValue($reloadedOff) -ne $false) { throw 'Reloaded rankedCustomPractice should be false after reset' }
 Write-Output 'CONN_LABELS_OK'
 """
             vproc = subprocess.run(
