@@ -211,6 +211,11 @@ def _champion_name(champion_id: int | None) -> str:
                 name = str(meta['zh']).strip()
                 if name:
                     return name
+        for meta in (getattr(game_states, '_NEW_CHAMPIONS_FALLBACK', None) or {}).values():
+            if isinstance(meta, dict) and meta.get('id') == champion_id and meta.get('zh'):
+                name = str(meta['zh']).strip()
+                if name:
+                    return name
     except Exception:
         pass
     bundled = _bundled_champion_names().get(champion_id)
@@ -751,7 +756,7 @@ def _render_bot_duo_card(
         hx.draw_mixed_text(draw, rb_x, title_cy, role_badge, max(10, px(11.8)), HEX_MY_COLOR, bold=True)
 
     # Top-right legend + release hint
-    release_txt = '松开 ~ 收起'
+    release_txt = '按住 ~ 或 Alt+~ 开关'
     rel_w = hx.draw_mixed_text(
         draw, w - pad, title_cy, release_txt, hint_sz, (150, 148, 138, 215), align='right',
     )
@@ -869,12 +874,124 @@ def _render_bot_duo_card(
     return img, anchor
 
 
+def _render_practice_no_enemy_card(
+    card_data: dict[str, Any],
+    viewport_width: int,
+    viewport_height: int,
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """Compact obsidian-and-gold hint card for 1v0 Practice Tool / Custom SR when no enemy bot was added."""
+    scale = max(0.65, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
+
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    my_curve = card_data.get('myCurve') if isinstance(card_data.get('myCurve'), dict) else None
+    w = px(580)
+    h = px(164 if my_curve else 142)
+
+    img = hx.render_arch_panel(
+        w,
+        h,
+        fill_top=hx.ARCH_BG_TOP,
+        fill_bot=hx.ARCH_BG_BOT,
+        fill_alpha=246,
+        border_top=hx.ARCH_BORDER_TOP,
+        border_mid=hx.ARCH_BORDER_MID,
+        border_bot=hx.ARCH_BORDER_BOT,
+        border_alpha=242,
+        border_width=1,
+        inner_groove=True,
+        top_highlight=True,
+        bottom_highlight=True,
+    ).copy()
+
+    pad = px(20)
+    head_bot = px(66)
+    hx.apply_radial_glow(
+        img, pad + px(22), px(34), px(150), px(46), (43, 196, 179),
+        max_alpha=28, clip_box=(1, 1, w - 1, head_bot),
+    )
+
+    my_id = card_data.get('myChampionId')
+    avatar_sz = max(32, px(42))
+    ring_w = max(2, round(1.8 * scale))
+    hx.composite_metallic_circle(
+        img, pad, px(13), avatar_sz, _circle_portrait(my_id, avatar_sz),
+        preset='self', ring_width=ring_w,
+        fallback_text='?' if not my_id else '', fallback_color=HEX_MUTED,
+    )
+
+    draw = ImageDraw.Draw(img)
+    name_raw = str(card_data.get('myChampionName') or '').strip() or _champion_name(my_id)
+    name_x = pad + avatar_sz + px(13)
+    name_sz = max(13, px(17.5))
+    name_txt, fit_sz = _fit_header_name(name_raw, px(210), name_sz)
+    n_adv = hx.draw_mixed_text(
+        draw, name_x, px(26), name_txt, fit_sz, HEX_IVORY,
+        bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+
+    badge_lbl = str(card_data.get('laneLabel') or '训练模式')
+    badge_sz = max(9, px(11.0))
+    badge_w = max(px(54), round(hx.measure_mixed(badge_lbl, badge_sz, bold=True) + px(16)))
+    badge_h = max(17, px(19))
+    bx0 = round(name_x + n_adv + px(10))
+    by0 = px(17)
+    badge_btn = hx.render_arch_button(
+        badge_w, badge_h,
+        fill_top=(18, 30, 44), fill_bot=(9, 17, 28),
+        border_color=(168, 134, 72, 232), top_gleam_alpha=38,
+    )
+    img.alpha_composite(badge_btn, (bx0, by0))
+    draw = ImageDraw.Draw(img)
+    hx.draw_mixed_text(draw, bx0 + badge_w / 2.0, by0 + badge_h / 2.0, badge_lbl, badge_sz, HEX_GOLD, bold=True, align='center')
+
+    hx.draw_mixed_text(
+        draw, name_x, px(47), '对线速查卡已就绪（测试模式）', max(10, px(11.6)), HEX_MY_COLOR, bold=True,
+    )
+    hx.draw_mixed_text(
+        draw, w - px(16), px(14), '按住 ~ 或 Alt+~ 开关', max(9, px(10.8)), (150, 148, 138, 215),
+        align='right',
+    )
+
+    hx.draw_arch_hline(img, 2, w - 3, head_bot, color=hx.ARCH_HAIRLINE, alpha=94, feather=px(14))
+
+    title_txt = str(card_data.get('title') or '对线速查卡已就绪 · 当前无敌方英雄')
+    hint_txt = str(card_data.get('hint') or '当前训练模式无敌方英雄 · 请在房间点「+ 添加电脑」后查看 1v1 对线速查卡')
+    body_w = w - pad * 2
+    _draw_feathered_ribbon(img, pad, head_bot + px(10), body_w, px(50), (200, 162, 86), max_alpha=26, accent_left=True)
+    draw = ImageDraw.Draw(img)
+    hx.draw_mixed_text(
+        draw, pad + px(12), head_bot + px(24), title_txt, max(11, px(13.6)), HEX_GOLD,
+        bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    hint_fit = hx.fit_mixed_text(hint_txt, body_w - px(20), max(10, px(12.2)), bold=False)
+    hx.draw_mixed_text(
+        draw, pad + px(12), head_bot + px(46), hint_fit, max(10, px(12.2)), HEX_IVORY, bold=False,
+    )
+
+    if my_curve:
+        parts = []
+        for bk, bl in (('early', '<25m'), ('mid', '25-35m'), ('late', '35m+')):
+            v = my_curve.get(bk)
+            if isinstance(v, (int, float)):
+                parts.append(f'{bl} {float(v) * 100:.1f}%')
+        if parts:
+            curve_line = '本英雄发力期基准：' + '  ·  '.join(parts)
+            hx.draw_mixed_text(
+                draw, pad, h - px(18), curve_line, max(9, px(11.0)), HEX_MUTED, numeric_ascii=True,
+            )
+
+    anchor = compute_matchup_card_anchor(viewport_width, viewport_height, (w, h))
+    return img, anchor
+
+
 def render_matchup_card(
     card_data: dict[str, Any] | None,
     viewport_width: int,
     viewport_height: int,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render the widescreen centered in-game Ranked `~` matchup card (`solo` 1v1 or `bot_duo` panoramic).
+    """Render the widescreen centered in-game Ranked `~` matchup card (`solo` 1v1, `bot_duo` panoramic, or 1v0 test hint).
 
     Returns `(image, (anchor_x, anchor_y))` relative to the game viewport, or `None`.
     """
@@ -882,6 +999,10 @@ def render_matchup_card(
         return None
     if viewport_width < 640 or viewport_height < 480:
         return None
+    if card_data.get('kind') == 'practice_no_enemy':
+        if not card_data.get('myChampionId'):
+            return None
+        return _render_practice_no_enemy_card(card_data, viewport_width, viewport_height)
     if card_data.get('kind') == 'bot_duo':
         if not (card_data.get('myChampionId') or card_data.get('allyAdcId') or card_data.get('allySupportId')):
             return None
@@ -935,7 +1056,7 @@ def render_matchup_card(
 
     # Top-right quiet dismiss hint (generous vertical clearance above enemy portrait ring)
     hx.draw_mixed_text(
-        draw, w - px(16), px(10.5), '松开 ~ 收起', hint_sz, (148, 146, 136, 210),
+        draw, w - px(16), px(10.5), '按住 ~ 或 Alt+~ 开关', hint_sz, (148, 146, 136, 210),
         bold=False, align='right',
     )
 

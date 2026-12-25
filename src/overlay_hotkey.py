@@ -8,20 +8,25 @@ import os
 import re
 
 HOTKEY_ID = 0x4858
+RANKED_MATCHUP_TILDE_ID = 0x485B
+RANKED_MATCHUP_ALT_B_ID = 0x485C
 WM_HOTKEY = 0x0312
 MOD_NOREPEAT = 0x4000
 DEFAULT_KEY = 'Alt+B'
 MODS = {'Ctrl': 2, 'Alt': 1, 'Shift': 4}
+SPECIAL_KEYS = {'~': 0xC0, '`': 0xC0}
 
 
 def parse_key(text):
     parts = text.split('+')
     if len(parts) < 2 or len(set(parts)) != len(parts):
         raise ValueError('快捷键需要修饰键与一个字母')
-    if any(x not in MODS for x in parts[:-1]) or not re.fullmatch('[A-Z]', parts[-1]):
-        raise ValueError('仅支持 Ctrl/Alt/Shift 加一个英文字母')
+    last = parts[-1]
+    if any(x not in MODS for x in parts[:-1]) or (not re.fullmatch('[A-Z]', last) and last not in SPECIAL_KEYS):
+        raise ValueError('仅支持 Ctrl/Alt/Shift 加一个英文字母或 ~')
     mask = sum(MODS[x] for x in parts[:-1])
-    return mask | MOD_NOREPEAT, ord(parts[-1])
+    vk = SPECIAL_KEYS[last] if last in SPECIAL_KEYS else ord(last)
+    return mask | MOD_NOREPEAT, vk
 
 
 def read_key(config_path):
@@ -105,3 +110,72 @@ class StrategyToggle:
 
     def leave(self):
         self.expanded = False
+
+
+class RankedMatchupHotkeys:
+    """UIPI-piercing RegisterHotKey toggle controller (Alt+~ and Alt+B) for Ranked matchup card.
+
+    Registered strictly while in-game & foreground in Ranked / opt-in Ranked test mode, when ARAM
+    hotkeys are disabled. Auto-collapses on Tab open, focus loss, or leaving the match.
+    Never intercepts bare `~`.
+    """
+
+    def __init__(self, *, register=None, unregister=None):
+        self.tilde = GameHotkey('Alt+~', register=register, unregister=unregister, hotkey_id=RANKED_MATCHUP_TILDE_ID)
+        self.alt_b = GameHotkey('Alt+B', register=register, unregister=unregister, hotkey_id=RANKED_MATCHUP_ALT_B_ID)
+        self.toggled = False
+        self._logged = False
+
+    def sync_and_poll(
+        self,
+        *,
+        active,
+        focused,
+        tab_down,
+        hwnd=None,
+        pending_ids=(),
+        now=None,
+        key_state=None,
+        log=None,
+    ):
+        """Sync Win32 RegisterHotKey state and return updated `toggled` bool."""
+        if not active or not focused or not hwnd:
+            self.tilde.sync(False)
+            self.alt_b.sync(False)
+            self.toggled = False
+            self._logged = False
+            return False
+
+        reg_tilde = self.tilde.sync(True, hwnd)
+        reg_alt_b = self.alt_b.sync(True, hwnd)
+        if not self._logged:
+            if callable(log):
+                ready = [lbl for lbl, ok in (('Alt+~', reg_tilde), ('Alt+B', reg_alt_b)) if ok]
+                if ready:
+                    log('排位对线快捷键 ' + ' / '.join(ready) + ' 已就绪')
+                else:
+                    log('排位对线快捷键 Alt+~ / Alt+B 被占用，未抢占')
+            self._logged = True
+
+        if tab_down:
+            self.toggled = False
+            self.tilde.pressed(0, active=False, now=now, key_state=key_state)
+            self.alt_b.pressed(0, active=False, now=now, key_state=key_state)
+            return False
+
+        tilde_hits = sum(1 for wp in (pending_ids or ()) if wp == RANKED_MATCHUP_TILDE_ID)
+        alt_b_hits = sum(1 for wp in (pending_ids or ()) if wp == RANKED_MATCHUP_ALT_B_ID)
+        fired_tilde = self.tilde.pressed(tilde_hits, active=True, now=now, key_state=key_state)
+        fired_alt_b = self.alt_b.pressed(alt_b_hits, active=True, now=now, key_state=key_state)
+        if fired_tilde or fired_alt_b:
+            self.toggled = not self.toggled
+            if callable(log):
+                via = 'Alt+~' if fired_tilde else 'Alt+B'
+                log(f'排位对线快捷键 {via} -> ' + ('展开' if self.toggled else '收起'))
+        return self.toggled
+
+    def close(self):
+        self.tilde.close()
+        self.alt_b.close()
+        self.toggled = False
+        self._logged = False

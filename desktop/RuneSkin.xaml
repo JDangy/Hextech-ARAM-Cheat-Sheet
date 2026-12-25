@@ -1371,7 +1371,7 @@ SOFTWARE.
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
            <TextBlock Text="对线速查（~ 键）" Style="{StaticResource SettingsValue}" LineHeight="19"/>
-           <TextBlock Text="按住 ~ 看对线单杀、克制和下路组合配合。" Style="{StaticResource SettingsCopy}" LineHeight="17" Margin="0,1,0,0"/>
+           <TextBlock Text="按住 ~ 或 Alt+~ 看对线单杀、克制和下路组合配合。" Style="{StaticResource SettingsCopy}" LineHeight="17" Margin="0,1,0,0"/>
           </StackPanel>
           <CheckBox x:Name="RankedMatchupCard" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="对线速查（~ 键）"/>
          </Grid>

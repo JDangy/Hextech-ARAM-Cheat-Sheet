@@ -645,6 +645,12 @@ class Panel:
         if msg == 0x0312 and wp in (0x4859,0x485A):
             self.navigation_pending=getattr(self,'navigation_pending',0)+(1 if wp==0x485A else -1)
             return 0
+        if msg == 0x0312 and wp in (0x485B, 0x485C):
+            pending = getattr(self, 'ranked_matchup_hotkeys_pending', None)
+            if pending is None:
+                pending = self.ranked_matchup_hotkeys_pending = []
+            pending.append(int(wp))
+            return 0
         if msg == WM_MOUSEACTIVATE:
             return MA_NOACTIVATE
         if getattr(self, '_interactive', False) and hwnd == self.hwnd:
@@ -699,6 +705,14 @@ class Panel:
     def take_navigation(self):
         pending=getattr(self,'navigation_pending',0)
         self.navigation_pending=0
+        return pending
+
+    def take_ranked_matchup_hotkey(self):
+        """Drain pending Ranked matchup WM_HOTKEY IDs (0x485B Alt+~, 0x485C Alt+B)."""
+        pending = getattr(self, 'ranked_matchup_hotkeys_pending', None)
+        if not pending:
+            return []
+        self.ranked_matchup_hotkeys_pending = []
         return pending
 
     def take_actions(self):
@@ -1174,6 +1188,7 @@ class Panel:
             self._hide_controls()
             self.backgrounded = True
             self.hotkey_pending = self.navigation_pending = 0
+            self.ranked_matchup_hotkeys_pending = []
         demoted = not owner_on_top and _topmost(self.hwnd)
         if demoted and not u32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, LAYER_FLAGS | SWP_HIDEWINDOW):
             return False

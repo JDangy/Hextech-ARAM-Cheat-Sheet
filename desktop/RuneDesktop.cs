@@ -295,6 +295,7 @@ internal static class Program {
     [DataMember] public string gameMode;
     [DataMember] public bool? isCustomGame;
     [DataMember] public int? mapId;
+    [DataMember] public bool? isRankedTest;
     [DataMember] public string lcuPhase;
     [DataMember] public bool? draftAnonymous;
     [DataMember] public string source;
@@ -438,6 +439,7 @@ internal sealed class AssistantWindow : Form {
     string confirmedGameMode;
     bool? confirmedIsCustomGame;
     int? confirmedMapId;
+    bool? confirmedIsRankedTest;
     readonly SkinButton primary, settings;
     readonly LeagueSkin skin;
     readonly LeagueTrayMenu trayMenu;
@@ -904,6 +906,7 @@ internal sealed class AssistantWindow : Form {
             confirmedGameMode=null;
             confirmedIsCustomGame=null;
             confirmedMapId=null;
+            confirmedIsRankedTest=null;
             skin.SetHero(null);
             skin.SetRankedRuntimeDetail(null);
         }
@@ -1140,6 +1143,7 @@ internal sealed class AssistantWindow : Form {
             return null;
         if (mapId.HasValue && mapId.Value != 11) return null;
         if (queueId == 420 || queueId == 440 || queueId == 450 || queueId == 1700 || queueId == 1710) return null;
+        if (queueId.HasValue && queueId.Value > 0 && queueId.Value != 3140) return null;
         if (mode == "PRACTICETOOL" || queueId == 3140) return "训练模式（排位测试）";
         if ((mode == "CLASSIC" || mode == "") && (!mapId.HasValue || mapId.Value == 11)) {
             if (isCustomGame == true && (!queueId.HasValue || queueId.Value <= 0))
@@ -1172,7 +1176,7 @@ internal sealed class AssistantWindow : Form {
             if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
                 return ranked + " · 结算中";
             if (game && fresh && (state == "in_game" || state == "death"))
-                return ranked + " · 对局中（按 Tab 看战绩，~ 看对线）";
+                return ranked + " · 对局中（按 Tab 看战绩，按住 ~ 或 Alt+~ 看对线）";
             if (game || (fresh && (state == "loading" || state == "waiting")))
                 return ranked + " · 加载中";
             if (fresh && state == "champ_select")
@@ -1352,18 +1356,35 @@ internal sealed class AssistantWindow : Form {
         // A brief loss of data is not a second loading screen in the same match.
         if (!gamePresent || lobby || raw=="loading") {
             matchConfirmed=false; confirmedQueueId=null;
-            confirmedGameMode=null; confirmedIsCustomGame=null; confirmedMapId=null;
+            confirmedGameMode=null; confirmedIsCustomGame=null; confirmedMapId=null; confirmedIsRankedTest=null;
         } else if (live) {
             matchConfirmed=true;
             if (fresh && state.queueId.HasValue) confirmedQueueId=state.queueId;
-            if (fresh && !String.IsNullOrWhiteSpace(state.gameMode)) confirmedGameMode=state.gameMode;
+            if (fresh && !String.IsNullOrWhiteSpace(state.gameMode)) {
+                string incomingMode = state.gameMode.Trim();
+                bool keepPractice = String.Equals(confirmedGameMode, "PRACTICETOOL", StringComparison.OrdinalIgnoreCase)
+                    && String.Equals(incomingMode, "CLASSIC", StringComparison.OrdinalIgnoreCase)
+                    && (!state.mapId.HasValue || state.mapId.Value == 11);
+                if (!keepPractice) confirmedGameMode = incomingMode;
+            }
             if (fresh && state.isCustomGame.HasValue) confirmedIsCustomGame=state.isCustomGame;
             if (fresh && state.mapId.HasValue) confirmedMapId=state.mapId;
+            if (fresh && state.isRankedTest.HasValue) confirmedIsRankedTest=state.isRankedTest;
         }
         int? qid = fresh && state.queueId.HasValue ? state.queueId : (matchConfirmed ? confirmedQueueId : null);
         string effGameMode = fresh && !String.IsNullOrWhiteSpace(state.gameMode) ? state.gameMode : (matchConfirmed ? confirmedGameMode : null);
+        if (matchConfirmed && String.Equals(confirmedGameMode, "PRACTICETOOL", StringComparison.OrdinalIgnoreCase)
+            && String.Equals(effGameMode, "CLASSIC", StringComparison.OrdinalIgnoreCase)
+            && (!state.mapId.HasValue || state.mapId.Value == 11)) {
+            effGameMode = "PRACTICETOOL";
+        }
         bool? effIsCustom = fresh && state.isCustomGame.HasValue ? state.isCustomGame : (matchConfirmed ? confirmedIsCustomGame : null);
         int? effMapId = fresh && state.mapId.HasValue ? state.mapId : (matchConfirmed ? confirmedMapId : null);
+        bool? effIsRankedTest = fresh && state.isRankedTest.HasValue ? state.isRankedTest : (matchConfirmed ? confirmedIsRankedTest : null);
+        if (effIsRankedTest == true && !effIsCustom.HasValue && (!effMapId.HasValue || effMapId.Value == 11)
+            && (!qid.HasValue || qid.Value <= 0 || qid.Value == 3140)) {
+            effIsCustom = true;
+        }
         string lcuPhase = fresh ? state.lcuPhase : null;
         string effState = matchConfirmed ? "in_game" : raw;
         bool effFresh = fresh || matchConfirmed;

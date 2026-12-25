@@ -48,7 +48,7 @@ from live_advisor import ADVICE, STOP
 from win_overlay import (DraftWindow, Panel, _client_fully_covered, choice_visibility_occlusions, find_game,
                          foreground, foreground_target, passive_choice_target, _window_pid, pump)
 from overlay_policy import DisplayPolicy, JsonTail, panel_scale
-from overlay_hotkey import GameHotkey, read_key
+from overlay_hotkey import GameHotkey, RankedMatchupHotkeys, read_key
 from client_playbooks import champion_routes, personal_revision, DraftChoice
 from playbook_overlay import (GamePreferences, PlaybookHUD, ScoreboardProbe, guide_scene,
                               read_game_settings, scoreboard_visible, wait_tab_edge)
@@ -297,6 +297,16 @@ def _aram_hotkey_allowed(capture_dormant, state, settings=None):
 def _should_skip_strategy_build(mode, state, settings=None):
     """Skip synchronous `node advise.js` subprocess in Ranked / opt-in test ChampSelect and Loading."""
     return mode in ('loading', 'champ_select') and _is_ranked_mode_active(state, settings)
+
+
+def _ranked_tab_probe_allowed(target, state, *, fresh, focused, mode_allowed, suppressed, settings):
+    """Allow the lightweight 120x36 ScoreboardProbe in Ranked / test mode to bypass WeGame UIPI."""
+    return bool(
+        target and target[2] == 'game' and focused and mode_allowed and fresh and not suppressed
+        and getattr(settings, 'ranked_stats_enabled', True)
+        and _is_ranked_mode_active(state, settings)
+        and state.get('state') in ('in_game', 'death')
+    )
 
 
 class Shower:
@@ -2171,7 +2181,27 @@ class Shower:
         else:
             self.ranked_tab_timers_key = None
 
-    def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True):
+    def prewarm_ranked_match(self, owner, state, *, fresh=True):
+        """Background-prewarm match roster & live item gold so the very first Tab press renders immediately."""
+        if not fresh or not isinstance(state, dict):
+            return False
+        if not _is_ranked_mode_active(state, getattr(self, 'settings', None)):
+            return False
+        st = state.get('state')
+        if st not in ('loading', 'waiting', 'in_game', 'death'):
+            return False
+        if not (getattr(self.settings, 'ranked_stats_enabled', True)
+                or getattr(self.settings, 'ranked_matchup_card_enabled', True)):
+            return False
+        svc = self._ranked_stats_service()
+        hwnd = getattr(owner, 'target_hwnd', None) if owner is not None else None
+        sig = (hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
+        svc.request_match(sig, self_champion_id=state.get('heroId'))
+        if st in ('in_game', 'death'):
+            svc.request_live_item_gold(min_interval=3.0)
+        return True
+
+    def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True, trigger='Tab'):
         from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import apply_authoritative_lanes_to_teams
         from ranked_stats_views import order_team_players_by_lane, render_tab_ranked_board
@@ -2221,10 +2251,12 @@ class Shower:
         )
         key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, ranked_data_revision())
         panel = getattr(self, 'ranked_tab_panel', None)
+        was_visible = bool(panel is not None and panel.visible)
         if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
+            eff_qid = state.get('queueId') if state.get('queueId') is not None else snapshot.get('queueId')
             rendered = render_tab_ranked_board(
                 team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
-                queue_id=state.get('queueId') or snapshot.get('queueId'),
+                queue_id=eff_qid,
                 item_gold=item_gold,
             )
             if rendered is None:
@@ -2239,6 +2271,9 @@ class Shower:
             panel.inline_anchor = anchor
             if panel.show_decoration(image):
                 self.ranked_tab_key = key
+                if not was_visible:
+                    mode_tag = eff_qid if eff_qid is not None else (state.get('gameMode') or 'unknown')
+                    log(f'排位计分板已显示：队列={mode_tag} 触发={trigger} 队伍=蓝{len(team_one)}/红{len(team_two)}')
 
         # Opt-in companion manual stopwatch strip: zero creation & zero click interception when disabled!
         if getattr(self.settings, 'ranked_spell_stopwatch_enabled', False):
@@ -2247,7 +2282,7 @@ class Shower:
             self.hide_ranked_tab_timers()
 
     def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
-        """Show compact solo 1v1 or bot-duo panoramic matchup card ONLY while holding `~` in Ranked."""
+        """Show compact solo 1v1 or bot-duo panoramic matchup card when holding `~` or toggled via Alt+~ / Alt+B."""
         from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import build_ranked_matchup_card
         from ranked_matchup_overlay import render_matchup_card
@@ -2278,12 +2313,22 @@ class Shower:
         allies_by_lane = resolved.get('alliesByLane') or {}
         enemies_by_lane = resolved.get('enemiesByLane') or {}
         data_rev = ranked_data_revision()
+        is_test_mode = (not _is_ranked_event(state)) and _is_ranked_test_event(state)
+        is_practice_no_enemy = is_test_mode and len(resolved.get('enemyChampions') or ()) == 0
         is_1v1_practice = (
             len(resolved.get('allyChampions') or ()) <= 1
             and len(resolved.get('enemyChampions') or ()) <= 1
             and not resolved.get('authoritative')
         )
-        if my_lane in ('bottom', 'utility') and not is_1v1_practice:
+        if is_practice_no_enemy:
+            mode_label = (
+                '训练模式'
+                if (str(state.get('gameMode') or '').upper() == 'PRACTICETOOL' or state.get('queueId') == 3140)
+                else '自定义测试'
+            )
+            key = (owner.target_hwnd, tuple(rect), 'practice_no_enemy', hero_id, my_lane, mode_label, data_rev)
+        elif my_lane in ('bottom', 'utility') and not is_1v1_practice:
+            mode_label = '训练模式'
             key = (
                 owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
                 allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
@@ -2291,11 +2336,17 @@ class Shower:
                 data_rev,
             )
         else:
+            mode_label = '训练模式'
             key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane, data_rev)
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
-        card_data = build_ranked_matchup_card(hero_id, resolved_lanes=resolved)
+        card_data = build_ranked_matchup_card(
+            hero_id,
+            resolved_lanes=resolved,
+            practice_test=is_test_mode,
+            practice_mode_label=mode_label,
+        )
         rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1])
         if rendered is None:
             self.hide_ranked_matchup()
@@ -2938,6 +2989,7 @@ def main():
     ranked_updater = RankedAutoUpdateScheduler(probe_dir=PROBE, log_fn=log)
     settings = sh.settings
     hotkey = GameHotkey(read_key(hotkey_config))
+    ranked_matchup_hk = RankedMatchupHotkeys()
     next_hotkey_check = 0
     previous_page=GameHotkey('Ctrl+Alt+J',hotkey_id=0x4859)
     next_page=GameHotkey('Ctrl+Alt+L',hotkey_id=0x485A)
@@ -3120,9 +3172,16 @@ def main():
                           and policy.state.get('state') in ('in_game', 'death')
                           and policy.state.get('gameMode') == 'KIWI'
                           and now-policy.state_at <= policy.STATE_TTL)
-            tab_down = held_tab if capture_dormant else scoreboard.poll(
-                target, live_route and focused and settings.tab_strip_enabled
-                and not policy.suppressed, held_tab, sh.choice_capture, tick_started)
+            ranked_tab_probe_ok = _ranked_tab_probe_allowed(
+                target, policy.state,
+                fresh=state_fresh_now, focused=focused, mode_allowed=mode_allowed,
+                suppressed=policy.suppressed, settings=settings,
+            )
+            tab_probe_ok = (
+                ranked_tab_probe_ok if capture_dormant
+                else (live_route and focused and settings.tab_strip_enabled and not policy.suppressed)
+            )
+            tab_down = scoreboard.poll(target, tab_probe_ok, held_tab, sh.choice_capture, tick_started)
             tab_detected = time.monotonic() if tab_down and not last_tab else None
             if not capture_dormant:
                 sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
@@ -3146,22 +3205,55 @@ def main():
                 last_signature = None
                 time.sleep(.04)
                 continue
+            aram_hotkey_ok = _aram_hotkey_allowed(capture_dormant, policy.state, settings)
+            if not aram_hotkey_ok and policy.manual:
+                policy.manual = False
+            ranked_matchup_active = bool(
+                target and target[2] == 'game' and mode_allowed and state_fresh_now
+                and _is_ranked_mode_active(policy.state, settings)
+                and policy.state.get('state') in ('in_game', 'death')
+                and getattr(settings, 'ranked_matchup_card_enabled', True)
+            )
+            show_ranked_matchup = False
             if target:
                 # I6: Resolve active monitor BEFORE tick() so cross-monitor drag updates p.mon first.
                 p = sh.panel_for()
                 sh.tick(focused)
                 if guide.panel:
                     guide.panel.tick(allow_background=not focused)
+                # Ensure ARAM Alt+B is unregistered BEFORE Ranked Alt+B / Alt+~ registers (zero conflict).
+                if not (focused and not tab_down and aram_hotkey_ok):
+                    hotkey.sync(False)
+                    previous_page.sync(False)
+                    next_page.sync(False)
+                    hotkey_logged = False
+                    if tab_down or not aram_hotkey_ok:
+                        p.take_hotkey()
+                        p.take_navigation()
+                ranked_matchup_toggled = ranked_matchup_hk.sync_and_poll(
+                    active=ranked_matchup_active,
+                    focused=focused,
+                    tab_down=tab_down,
+                    hwnd=p.hwnd,
+                    pending_ids=p.take_ranked_matchup_hotkey(),
+                    now=tick_started,
+                    key_state=key_state,
+                    log=log,
+                )
+                show_ranked_matchup = (held_tilde or ranked_matchup_toggled) and not tab_down
                 if target[2] == 'game' and mode_allowed:
                     state_fresh = now - policy.state_at <= policy.STATE_TTL
-                    sh.refresh_ranked_tab(p, policy.state, focused, held_tab, fresh=state_fresh)
-                    sh.refresh_ranked_matchup(p, policy.state, focused, held_tilde and not tab_down, fresh=state_fresh)
+                    sh.prewarm_ranked_match(p, policy.state, fresh=state_fresh)
+                    sh.refresh_ranked_tab(
+                        p, policy.state, focused, tab_down, fresh=state_fresh,
+                        trigger='Tab' if held_tab else '计分板画面',
+                    )
+                    sh.refresh_ranked_matchup(p, policy.state, focused, show_ranked_matchup, fresh=state_fresh)
                 else:
                     sh.hide_ranked_tab()
                     sh.hide_ranked_matchup()
-            aram_hotkey_ok = _aram_hotkey_allowed(capture_dormant, policy.state, settings)
-            if not aram_hotkey_ok and policy.manual:
-                policy.manual = False
+            else:
+                ranked_matchup_hk.sync_and_poll(active=False, focused=False, tab_down=False)
             if focused and not tab_down and aram_hotkey_ok:
                 registered = hotkey.sync(True, p.hwnd)
                 paging=(sh.mode=='strategy' or
@@ -3191,9 +3283,6 @@ def main():
                 previous_page.sync(False)
                 next_page.sync(False)
                 hotkey_logged = False
-                if target and (tab_down or not aram_hotkey_ok):
-                    p.take_hotkey()
-                    p.take_navigation()
                 if not tab_down:
                     last_tab = False
             if not target:
@@ -3244,7 +3333,8 @@ def main():
                 page_index=0;page_context=context
             if target[2] == 'game' and not mode_allowed:
                 mode = scene = None
-            if tab_detected is not None and target[2]=='game' and scene != 'tab':
+            if (tab_detected is not None and target[2]=='game' and scene != 'tab'
+                    and not capture_dormant and not _is_ranked_mode_active(policy.state, settings)):
                 log(f'计分板未显示推荐：英雄={policy.state.get("heroId")} 开关={settings.tab_strip_enabled} '
                     f'对局有效={bool(live_route)} 暂停={policy.suppressed} 套路={len(guide.progress.routes)}')
             tab_ready = (settings.tab_strip_enabled and live_route and focused
@@ -3305,7 +3395,10 @@ def main():
             if mode is None:
                 if sh.mode: sh.hide()
                 last_signature = None
-                delay = .02 if preview_active else (.04 if current_pick else .12)
+                ranked_live_focus = focused and (ranked_tab_probe_ok or ranked_matchup_active)
+                delay = (.02 if preview_active else
+                         (.04 if (current_pick or (ranked_live_focus and (tab_down or show_ranked_matchup)))
+                          else (.06 if ranked_live_focus else .12)))
                 if tab_ready:
                     if not current_pick and not tab_down and HEAVY_WORK.allow():
                         guide.prime_tab(p)
@@ -3466,6 +3559,7 @@ def main():
         status_badge.close()
         guide.close()
         hotkey.close()
+        ranked_matchup_hk.close()
         previous_page.close()
         next_page.close()
         sh.hide()

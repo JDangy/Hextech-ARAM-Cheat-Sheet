@@ -902,22 +902,23 @@ def extract_gameflow_players(
     Authoritative lane priority per player:
       1. Live 2999 `playerlist[].position` (matched by riotId/summonerName or (team, championId))
       2. Gameflow `selectedPosition` / `assignedPosition`
+    When LCU `gameflow_session` is missing or both `teamOne`/`teamTwo` are empty, falls back to
+    building `teamOne` (ORDER) & `teamTwo` (CHAOS) directly from `live_playerlist` so Practice Tool
+    1v0/1v1 and WeGame LCU-delay scenarios still render Tab equipment gold and enemy stopwatch cleanly.
     """
     meta = queue_metadata(session)
-    if not isinstance(session, dict):
-        return {'queueId': None, 'isRanked': False, 'teamOne': [], 'teamTwo': [], 'players': []}
-    game_data = session.get('gameData') if isinstance(session.get('gameData'), dict) else {}
+    game_data = session.get('gameData') if isinstance(session, dict) and isinstance(session.get('gameData'), dict) else {}
 
     # Index liveclientdata/playerlist by riotId/summonerName and (team, championId) for exact lane matching.
     live_by_riot: dict[str, dict[str, Any]] = {}
     live_by_team_champ: dict[tuple[str, int], dict[str, Any]] = {}
     live_champ_counts: dict[int, int] = {}
     live_by_champ: dict[int, dict[str, Any]] = {}
+    try:
+        from game_states import _champion_key
+    except Exception:
+        _champion_key = None
     if isinstance(live_playerlist, list):
-        try:
-            from game_states import _champion_key
-        except Exception:
-            _champion_key = None
         for p in live_playerlist:
             if not isinstance(p, dict):
                 continue
@@ -937,6 +938,9 @@ def extract_gameflow_players(
                     live_by_team_champ[(team_u, cid_live)] = p
                 live_champ_counts[cid_live] = live_champ_counts.get(cid_live, 0) + 1
                 live_by_champ[cid_live] = p
+
+    if not isinstance(session, dict) and not (isinstance(live_playerlist, list) and live_playerlist):
+        return {'queueId': None, 'isRanked': False, 'teamOne': [], 'teamTwo': [], 'players': []}
 
     def _parse_side(raw_team: Any, side_name: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -1000,8 +1004,11 @@ def extract_gameflow_players(
     team_one = _parse_side(game_data.get('teamOne'), 'teamOne')
     team_two = _parse_side(game_data.get('teamTwo'), 'teamTwo')
 
-    # In Practice Tool / Custom games, supplement any live 2999 players (e.g. bots) omitted by gameflow.
-    if (meta.get('isPracticeTool') or meta.get('isCustomGame')) and isinstance(live_playerlist, list):
+    # Fallback when LCU gameflow is absent / has empty teams, or supplement missing bots in Practice/Custom.
+    need_live_build = (not team_one and not team_two)
+    need_live_supplement = bool(meta.get('isPracticeTool') or meta.get('isCustomGame'))
+    if (need_live_build or need_live_supplement) and isinstance(live_playerlist, list) and live_playerlist:
+        human_count = sum(1 for lp in live_playerlist if isinstance(lp, dict) and lp.get('isBot') is not True)
         for side_name, live_team, target_rows in (('teamOne', 'ORDER', team_one), ('teamTwo', 'CHAOS', team_two)):
             existing_cids = {r.get('championId') for r in target_rows if r.get('championId')}
             for lp in live_playerlist:
@@ -1012,11 +1019,17 @@ def extract_gameflow_players(
                 lcid = lp.get('championId') if type(lp.get('championId')) is int and lp['championId'] > 0 else None
                 if lcid is None and _champion_key is not None:
                     lcid = _champion_key(lp)[2]
-                if not lcid or lcid in existing_cids:
+                if not lcid:
+                    continue
+                if not need_live_build and lcid in existing_cids:
                     continue
                 existing_cids.add(lcid)
                 l_is_bot = bool(lp.get('isBot') is True)
                 l_pos = normalize_lane(lp.get('position'))
+                l_is_self = (not l_is_bot) and bool(
+                    (self_champion_id and lcid == self_champion_id)
+                    or (self_champion_id is None and human_count == 1)
+                )
                 target_rows.append({
                     'slot': len(target_rows),
                     'side': side_name,
@@ -1025,7 +1038,7 @@ def extract_gameflow_players(
                     'championId': lcid,
                     'position': l_pos,
                     'positionSource': 'live_2999' if l_pos else None,
-                    'isSelf': (not l_is_bot) and bool(self_champion_id and lcid == self_champion_id),
+                    'isSelf': l_is_self,
                     'isBot': l_is_bot,
                     'liveMatched': True,
                 })

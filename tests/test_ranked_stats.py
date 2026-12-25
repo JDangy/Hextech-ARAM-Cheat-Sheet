@@ -1160,6 +1160,34 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
         )
         self.assertIsNotNone(narrow_res)
 
+    def test_extract_gameflow_players_falls_back_to_2999_live_playerlist_when_gameflow_empty(self):
+        # 1. gameflow_session is None, 2999 live_playerlist has 1v0 Yunara -> builds teamOne cleanly!
+        live_1v0 = [
+            {'rawChampionName': 'game_character_displayname_Yunara', 'championName': '芸阿娜',
+             'team': 'ORDER', 'position': 'BOTTOM', 'isBot': False},
+        ]
+        ex_1v0 = rs.extract_gameflow_players(None, live_playerlist=live_1v0, self_champion_id=804)
+        self.assertEqual(len(ex_1v0['teamOne']), 1)
+        self.assertEqual(len(ex_1v0['teamTwo']), 0)
+        self.assertEqual(ex_1v0['teamOne'][0]['championId'], 804)
+        self.assertTrue(ex_1v0['teamOne'][0]['isSelf'])
+        self.assertFalse(ex_1v0['teamOne'][0]['isBot'])
+        self.assertEqual(ex_1v0['teamOne'][0]['position'], 'bottom')
+
+        # 2. gameflow_session has empty teamOne/teamTwo, 2999 live_playerlist has 1v1 with enemy bot
+        empty_gf = {'phase': 'InProgress', 'gameData': {'teamOne': [], 'teamTwo': []}}
+        live_1v1 = [
+            {'championId': 804, 'team': 'ORDER', 'position': '', 'isBot': False},
+            {'championId': 22, 'team': 'CHAOS', 'position': '', 'isBot': True},
+        ]
+        ex_1v1 = rs.extract_gameflow_players(empty_gf, live_playerlist=live_1v1, self_champion_id=804)
+        self.assertEqual(len(ex_1v1['teamOne']), 1)
+        self.assertEqual(len(ex_1v1['teamTwo']), 1)
+        self.assertTrue(ex_1v1['teamOne'][0]['isSelf'])
+        self.assertTrue(ex_1v1['teamTwo'][0]['isBot'])
+        self.assertFalse(ex_1v1['teamTwo'][0]['isSelf'])
+        self.assertEqual(ex_1v1['teamTwo'][0]['championId'], 22)
+
 
 if __name__ == '__main__':
     unittest.main()

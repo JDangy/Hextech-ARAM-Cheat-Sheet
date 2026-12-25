@@ -512,5 +512,329 @@ class BotZeroLcuAndPartialTeamTests(unittest.TestCase):
         self.assertIsNotNone(rendered_adc)
 
 
+class V0106UipiLobbyPrewarmAndYunaraTests(unittest.TestCase):
+    def test_uipi_scoreboard_probe_triggers_ranked_tab_and_never_self_overlaps(self):
+        # 1. Verify ScoreboardProbe is permitted in Ranked / Practice Tool when focused & enabled
+        target = (1001, (0, 0, 1920, 1080), 'game')
+        practice_state = {'state': 'in_game', 'gameMode': 'PRACTICETOOL', 'queueId': 3140, 'mapId': 11, 'heroId': 804}
+        ranked_state = {'state': 'in_game', 'gameMode': 'CLASSIC', 'queueId': 420, 'mapId': 11, 'heroId': 804}
+        on_prefs = po.GamePreferences(ranked_stats_enabled=True, ranked_custom_practice_enabled=True)
+        off_prefs = po.GamePreferences(ranked_stats_enabled=True, ranked_custom_practice_enabled=False)
+
+        self.assertTrue(overlay._ranked_tab_probe_allowed(
+            target, ranked_state, fresh=True, focused=True, mode_allowed=True, suppressed=False, settings=off_prefs,
+        ))
+        self.assertFalse(overlay._ranked_tab_probe_allowed(
+            target, practice_state, fresh=True, focused=True, mode_allowed=True, suppressed=False, settings=off_prefs,
+        ))
+        self.assertTrue(overlay._ranked_tab_probe_allowed(
+            target, practice_state, fresh=True, focused=True, mode_allowed=True, suppressed=False, settings=on_prefs,
+        ))
+        # Normal non-ranked ARAM / Normal Draft must NOT enable ranked tab probe
+        self.assertFalse(overlay._ranked_tab_probe_allowed(
+            target, {'state': 'in_game', 'gameMode': 'CLASSIC', 'queueId': 400, 'mapId': 11},
+            fresh=True, focused=True, mode_allowed=True, suppressed=False, settings=on_prefs,
+        ))
+
+        # 2. Verify scoreboard_box sits strictly below our Ranked Tab banner across 720p/1080p/1440p/4K (zero self-trigger!)
+        for vw, vh in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)):
+            geo = rsv.tab_ranked_board_geometry(vw, vh)
+            box = po.scoreboard_box((0, 0, vw, vh))
+            banner_bottom = geo['anchorY'] + geo['height']
+            self.assertLess(banner_bottom, box['top'], f'Tab banner ({banner_bottom}) overlaps scoreboard_box ({box}) at {vw}x{vh}')
+
+        # 3. Simulate WeGame UIPI: held_tab=False, ScoreboardProbe detects scoreboard_visible=True -> Ranked Tab pops!
+        probe = po.ScoreboardProbe()
+        with patch.object(po, 'scoreboard_visible', return_value=True):
+            tab_down = probe.poll(target, True, False, lambda: None, 10.0)
+        self.assertTrue(tab_down)
+
+        sh = overlay.Shower.__new__(overlay.Shower)
+        sh.settings = on_prefs
+        sh.ranked_tab_panel = None
+        sh.ranked_tab_key = None
+        sh.ranked_tab_timers_panel = None
+        sh.ranked_tab_timers_key = None
+        sh.ranked_tab_timers_hover = None
+        sh._ranked_tab_timers_meta = None
+        sh.ranked_spell_stopwatch = None
+        sh.ranked_bp_final_lanes = None
+        sh.ranked_loading_roster_cache = None
+
+        fake_snap = {
+            'phase': 'match', 'queueId': 3140, 'isRanked': False,
+            'teamOne': [{'championId': 804, 'status': 'ok', 'isSelf': True, 'tierLabel': '翡翠II 55LP',
+                         'primaryRank': {'tier': 'EMERALD', 'division': 'II', 'lp': 55, 'games': 20, 'winRate': 0.55}}],
+            'teamTwo': [rs.bot_player_stats(champion_id=22, slot=0, side='teamTwo')],
+        }
+        fake_svc = Mock()
+        fake_svc.request_match.return_value = fake_snap
+        fake_svc.request_live_item_gold.return_value = {
+            'orderTotal': 3400, 'chaosTotal': 1300, 'byChampionId': {804: 3400, 22: 1300},
+            'byTeamChampion': {('ORDER', 804): 3400, ('CHAOS', 22): 1300},
+        }
+        fake_svc.current_live_playerlist.return_value = [
+            {'championId': 804, 'team': 'ORDER', 'isBot': False, 'position': ''},
+            {'championId': 22, 'team': 'CHAOS', 'isBot': True, 'position': ''},
+        ]
+        sh.ranked_stats = fake_svc
+
+        class _StubTabPanel:
+            def __init__(self, *a, **kw):
+                self.visible = False
+                self.desired = False
+                self.last_img = None
+
+            def show_decoration(self, img):
+                self.last_img = img
+                self.visible = True
+                self.desired = True
+                return True
+
+            def hide(self):
+                self.visible = False
+                self.desired = False
+
+        owner = types.SimpleNamespace(
+            mon={'left': 0, 'top': 0, 'width': 1920, 'height': 1080},
+            target_hwnd=1001, target_rect=(0, 0, 1920, 1080), target_kind='game',
+        )
+        logs: list[str] = []
+        with patch.object(overlay, 'Panel', _StubTabPanel), patch.object(overlay, 'log', side_effect=logs.append):
+            sh.refresh_ranked_tab(owner, practice_state, True, tab_down, fresh=True, trigger='计分板画面')
+            self.assertIsNotNone(sh.ranked_tab_panel)
+            self.assertTrue(sh.ranked_tab_panel.visible)
+            self.assertTrue(any('排位计分板已显示' in m and '触发=计分板画面' in m for m in logs))
+
+    def test_uipi_alt_tilde_and_alt_b_wm_hotkey_toggle_and_auto_collapse(self):
+        import overlay_hotkey as oh
+        import win_overlay as wo
+
+        # 1. parse_key supports Alt+~ (VK_OEM_3 = 0xC0) and Alt+B
+        self.assertEqual(oh.parse_key('Alt+~'), (oh.MODS['Alt'] | oh.MOD_NOREPEAT, 0xC0))
+        self.assertEqual(oh.parse_key('Alt+B'), (oh.MODS['Alt'] | oh.MOD_NOREPEAT, ord('B')))
+
+        # 2. Panel._wndproc captures both 0x485B (Alt+~) and 0x485C (Alt+B) into take_ranked_matchup_hotkey()
+        fake_panel = wo.Panel.__new__(wo.Panel)
+        fake_panel._controls = {}
+        fake_panel.hwnd = 777
+        fake_panel._interactive = False
+        self.assertEqual(fake_panel._wndproc(777, 0x0312, oh.RANKED_MATCHUP_TILDE_ID, 0), 0)
+        self.assertEqual(fake_panel._wndproc(777, 0x0312, oh.RANKED_MATCHUP_ALT_B_ID, 0), 0)
+        self.assertEqual(
+            fake_panel.take_ranked_matchup_hotkey(),
+            [oh.RANKED_MATCHUP_TILDE_ID, oh.RANKED_MATCHUP_ALT_B_ID],
+        )
+        self.assertEqual(fake_panel.take_ranked_matchup_hotkey(), [])
+
+        # 3. RankedMatchupHotkeys under WeGame UIPI (GetAsyncKeyState always returns 0!)
+        registered: list[tuple] = []
+        unregistered: list[tuple] = []
+        ctrl = oh.RankedMatchupHotkeys(
+            register=lambda hwnd, hid, mods, vk: registered.append((hwnd, hid, mods, vk)) or 1,
+            unregister=lambda hwnd, hid: unregistered.append((hwnd, hid)) or 1,
+        )
+        uipi_zero_keys = lambda vk: 0
+
+        # Idle in-game -> registers both Alt+~ and Alt+B, toggled starts False
+        self.assertFalse(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=False, hwnd=777, pending_ids=[], now=1.0, key_state=uipi_zero_keys,
+        ))
+        self.assertEqual({h[1] for h in registered}, {oh.RANKED_MATCHUP_TILDE_ID, oh.RANKED_MATCHUP_ALT_B_ID})
+
+        # Press Alt+~ (WM_HOTKEY 0x485B) with held_tilde=False -> toggles ON!
+        self.assertTrue(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=False, hwnd=777,
+            pending_ids=[oh.RANKED_MATCHUP_TILDE_ID], now=2.0, key_state=uipi_zero_keys,
+        ))
+
+        # Press Alt+B (WM_HOTKEY 0x485C) -> toggles OFF!
+        self.assertFalse(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=False, hwnd=777,
+            pending_ids=[oh.RANKED_MATCHUP_ALT_B_ID], now=3.0, key_state=uipi_zero_keys,
+        ))
+
+        # Press Alt+B -> toggles ON, then opening Tab auto-collapses!
+        self.assertTrue(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=False, hwnd=777,
+            pending_ids=[oh.RANKED_MATCHUP_ALT_B_ID], now=4.0, key_state=uipi_zero_keys,
+        ))
+        self.assertFalse(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=True, hwnd=777,
+            pending_ids=[], now=4.2, key_state=uipi_zero_keys,
+        ))
+
+        # Toggle ON again, then lose focus -> auto-collapses AND unregisters both hotkeys!
+        self.assertTrue(ctrl.sync_and_poll(
+            active=True, focused=True, tab_down=False, hwnd=777,
+            pending_ids=[oh.RANKED_MATCHUP_TILDE_ID], now=5.0, key_state=uipi_zero_keys,
+        ))
+        self.assertFalse(ctrl.sync_and_poll(
+            active=True, focused=False, tab_down=False, hwnd=777,
+            pending_ids=[], now=5.2, key_state=uipi_zero_keys,
+        ))
+        self.assertEqual({h[1] for h in unregistered}, {oh.RANKED_MATCHUP_TILDE_ID, oh.RANKED_MATCHUP_ALT_B_ID})
+
+    def test_yunara_804_resolution_1v0_friendly_hint_card_and_1v1_matchup_card(self):
+        # 1. Yunara (芸阿娜, 804) resolves in game_states._champion_key and ranked_matchup_overlay._champion_name
+        self.assertEqual(
+            gs._champion_key({'rawChampionName': 'game_character_displayname_Yunara', 'championName': '芸阿娜'}),
+            ('Yunara', '芸阿娜', 804),
+        )
+        self.assertEqual(gs._champion_key({'rawChampionName': '', 'championName': '芸阿娜'})[2], 804)
+        self.assertEqual(rmo._champion_name(804), '芸阿娜')
+
+        # 2. Yunara exists in bundled ranked-insights & ranked-counters snapshots
+        snap_i = ri.load_insights_snapshot()
+        self.assertIn('804', snap_i.get('champions') or {})
+        self.assertIsNotNone(ri.get_champion_curve(804, snapshot=snap_i))
+
+        # 3. Practice Tool 1v0 (no enemy bots) -> friendly hint card (kind='practice_no_enemy'), NEVER None!
+        live_1v0 = [{'championId': 804, 'team': 'ORDER', 'position': '', 'isBot': False}]
+        card_1v0 = ri.build_ranked_matchup_card(804, live_playerlist=live_1v0, practice_test=True)
+        self.assertEqual(card_1v0['kind'], 'practice_no_enemy')
+        self.assertIn('添加电脑', card_1v0['hint'])
+        rendered_1v0 = rmo.render_matchup_card(card_1v0, 1920, 1080)
+        self.assertIsNotNone(rendered_1v0)
+        self.assertGreater(rendered_1v0[0].width, 300)
+
+        # Real Ranked (practice_test=False) NEVER uses practice_no_enemy
+        card_real = ri.build_ranked_matchup_card(804, live_playerlist=live_1v0, practice_test=False)
+        self.assertNotEqual(card_real['kind'], 'practice_no_enemy')
+
+        # 4. Practice Tool 1v1 (Yunara vs Ashe bot) -> full 1v1 solo matchup card with soloKillRate & curves!
+        live_1v1 = [
+            {'championId': 804, 'team': 'ORDER', 'position': '', 'isBot': False},
+            {'championId': 22, 'team': 'CHAOS', 'position': '', 'isBot': True},
+        ]
+        card_1v1 = ri.build_ranked_matchup_card(804, live_playerlist=live_1v1, practice_test=True)
+        self.assertEqual(card_1v1['kind'], 'solo')
+        self.assertTrue(card_1v1['matched'])
+        self.assertEqual(card_1v1['enemyChampionId'], 22)
+        self.assertIsNotNone(card_1v1['mySoloKillRate'])
+        rendered_1v1 = rmo.render_matchup_card(card_1v1, 1920, 1080)
+        self.assertIsNotNone(rendered_1v1)
+
+    def test_lobby_fallback_and_practicetool_sticky_protection_against_2999_classic(self):
+        # 1. queue_metadata merges /lol-lobby/v2/lobby gameConfig when gameflow is missing or uninitialized
+        meta_solo = rc.queue_metadata(
+            {'phase': 'Lobby', 'gameData': {'queue': {'id': -1}, 'isCustomGame': False}},
+            lobby_session={'gameConfig': {'queueId': 420, 'gameMode': 'CLASSIC', 'mapId': 11, 'isCustom': False}},
+        )
+        self.assertEqual(meta_solo['queueId'], 420)
+        self.assertTrue(meta_solo['isRanked'])
+
+        meta_practice = rc.queue_metadata(
+            None,
+            lobby_session={'gameConfig': {'queueId': 3140, 'gameMode': 'PRACTICETOOL', 'mapId': 11, 'isCustom': True}},
+        )
+        self.assertEqual(meta_practice['queueId'], 3140)
+        self.assertEqual(meta_practice['gameMode'], 'PRACTICETOOL')
+        self.assertTrue(meta_practice['isCustomGame'])
+        self.assertTrue(meta_practice['isRankedTest'])
+
+        meta_custom = rc.queue_metadata(
+            {'phase': 'Lobby', 'gameData': {'queue': {'id': -1}}},
+            lobby_session={'gameConfig': {'queueId': -1, 'gameMode': 'CLASSIC', 'mapId': 11, 'isCustom': True}},
+        )
+        self.assertTrue(meta_custom['isCustomGame'])
+        self.assertTrue(meta_custom['isRankedTest'])
+
+        # Missing isCustomGame stays None (not False!), allowing CLASSIC + mapId=11 + queueId=0/-1
+        meta_omitted_custom = rc.queue_metadata({'map': {'id': 11}, 'gameData': {'queue': {'id': 0, 'gameMode': 'CLASSIC'}}})
+        self.assertIsNone(meta_omitted_custom['isCustomGame'])
+        self.assertTrue(meta_omitted_custom['isRankedTest'])
+        # Positive non-3140 queues strictly rejected
+        self.assertFalse(rc.is_ranked_test_metadata(queue_id=400, game_mode='CLASSIC', is_custom_game=None, map_id=11))
+        self.assertFalse(rc.is_ranked_test_metadata(queue_id=400, game_mode='PRACTICETOOL', is_custom_game=True, map_id=11))
+
+        # 2. lcu_lobby_info handles HTTP 404 silently without credential rediscovery
+        import urllib.error
+        orig_lobby = dict(gs._lobby)
+        orig_pt = dict(gs._pt_cache)
+        try:
+            gs._lobby.update(data=None, at=0.0)
+            gs._pt_cache['pt'] = ('29999', 'tok')
+            gs._pt_cache['at'] = 9e12
+            with patch.object(gs, '_OPENER') as mock_opener, patch.object(gs, '_endpoint_failure') as mock_fail:
+                mock_opener.open.side_effect = urllib.error.HTTPError(
+                    'https://127.0.0.1:29999/lol-lobby/v2/lobby', 404, 'Not Found', {}, None,
+                )
+                self.assertIsNone(gs.lcu_lobby_info(min_gap=0.0))
+                mock_fail.assert_not_called()
+        finally:
+            gs._lobby.clear()
+            gs._lobby.update(orig_lobby)
+            gs._pt_cache.clear()
+            gs._pt_cache.update(orig_pt)
+
+        # 3. lcu_queue_info falls back to lcu_lobby_info during Lobby when gameflow has no ranked/test info
+        orig_phase = gs._pt_cache.get('phase')
+        try:
+            gs._pt_cache['phase'] = 'Lobby'
+            with patch.object(gs, 'lcu_gameflow_session', return_value=None), \
+                 patch.object(gs, 'lcu_lobby_info', return_value={
+                     'gameConfig': {'queueId': 3140, 'gameMode': 'PRACTICETOOL', 'mapId': 11, 'isCustom': True}
+                 }):
+                qi = gs.lcu_queue_info(min_gap=0.0)
+                self.assertEqual(qi['queueId'], 3140)
+                self.assertEqual(qi['gameMode'], 'PRACTICETOOL')
+                self.assertTrue(qi['isRankedTest'])
+        finally:
+            gs._pt_cache['phase'] = orig_phase
+
+        # 4. PRACTICETOOL is NOT overwritten by 2999's 'CLASSIC', and clears on Lobby / KIWI / mapId!=11!
+        active_pt, sticky = gs.resolve_session_metadata_for_state(
+            gs.LOADING, 'GameStart', None,
+            lambda: {'queueId': 3140, 'gameMode': 'PRACTICETOOL', 'isCustomGame': True, 'mapId': 11, 'isRankedTest': True},
+        )
+        self.assertEqual(active_pt['gameMode'], 'PRACTICETOOL')
+        self.assertTrue(active_pt['isRankedTest'])
+
+        # 2999 reports 'CLASSIC' on map 11 -> _apply_session_metadata keeps PRACTICETOOL & isRankedTest=True
+        merged_live = gs._apply_session_metadata(
+            {'state': gs.IN_GAME, 'gameMode': 'CLASSIC', 'mapId': 11, 'heroId': 804},
+            active_pt,
+        )
+        self.assertEqual(merged_live['gameMode'], 'PRACTICETOOL')
+        self.assertTrue(merged_live['isRankedTest'])
+        self.assertTrue(overlay._is_ranked_test_event(merged_live))
+
+        # Non-SR 2999 event (KIWI / mapId=12) MUST clear isRankedTest and NEVER become PRACTICETOOL!
+        merged_kiwi = gs._apply_session_metadata(
+            {'state': gs.IN_GAME, 'gameMode': 'KIWI', 'mapId': 12, 'heroId': 119},
+            active_pt,
+        )
+        self.assertEqual(merged_kiwi['gameMode'], 'KIWI')
+        self.assertNotIn('isRankedTest', merged_kiwi)
+        self.assertFalse(overlay._is_ranked_test_event(merged_kiwi))
+
+        # Returning to a non-test Lobby clears sticky PRACTICETOOL / isRankedTest
+        active_back, sticky_back = gs.resolve_session_metadata_for_state(
+            gs.OFFLINE, 'Lobby', sticky,
+            lambda: {'queueId': 450, 'gameMode': 'KIWI', 'isCustomGame': False, 'mapId': 12, 'isRankedTest': False},
+        )
+        self.assertEqual(active_back['gameMode'], 'KIWI')
+        self.assertFalse(active_back['isRankedTest'])
+
+    def test_prewarm_ranked_match_triggers_before_tab_press(self):
+        sh = overlay.Shower.__new__(overlay.Shower)
+        sh.settings = po.GamePreferences(ranked_stats_enabled=True, ranked_custom_practice_enabled=True)
+        fake_svc = Mock()
+        sh.ranked_stats = fake_svc
+        owner = types.SimpleNamespace(target_hwnd=2025)
+        state = {'state': 'in_game', 'queueId': 3140, 'gameMode': 'PRACTICETOOL', 'isCustomGame': True, 'mapId': 11, 'heroId': 804}
+
+        self.assertTrue(sh.prewarm_ranked_match(owner, state, fresh=True))
+        fake_svc.request_match.assert_called_once()
+        fake_svc.request_live_item_gold.assert_called_once_with(min_interval=3.0)
+
+        # Disabled toggle -> does NOT prewarm in Practice Tool
+        fake_svc.reset_mock()
+        sh.settings = po.GamePreferences(ranked_stats_enabled=True, ranked_custom_practice_enabled=False)
+        self.assertFalse(sh.prewarm_ranked_match(owner, state, fresh=True))
+        fake_svc.request_match.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

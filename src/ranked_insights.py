@@ -2434,9 +2434,14 @@ def build_ranked_matchup_card(
     self_puuid: str | None = None,
     insights: dict[str, Any] | None = None,
     counter_snapshot: dict[str, Any] | None = None,
+    practice_test: bool = False,
+    practice_mode_label: str = '训练模式',
 ) -> dict[str, Any] | None:
     """Build the authoritative in-game `~` matchup card payload.
 
+    - When `practice_test=True` (opt-in Practice Tool / SR Custom ONLY; NEVER real Ranked 420/440)
+      and `enemyChampions` is empty (1v0), returns a dedicated compact `practice_no_enemy` hint card
+      so the player gets immediate visual confirmation that `~` / `Alt+~` works.
     - When local player's confirmed lane is `bottom` or `utility`, builds `kind='bot_duo'`
       containing BOTH `adcMatchup` (bottom vs bottom) AND `supportMatchup` (utility vs utility),
       plus `allySynergy` and `enemySynergy` (or `None` when no duo sample exists).
@@ -2464,6 +2469,28 @@ def build_ranked_matchup_card(
     my_lane = normalize_lane(resolved.get('myLane'))
     allies_by_lane = resolved.get('alliesByLane') or {}
     enemies_by_lane = resolved.get('enemiesByLane') or {}
+
+    if practice_test and len(resolved.get('enemyChampions') or ()) == 0:
+        is_custom_label = '自定义' in str(practice_mode_label or '')
+        hint_text = (
+            '当前自定义房间无敌方英雄 · 请添加敌方英雄或电脑后查看 1v1 对线速查卡'
+            if is_custom_label
+            else '当前训练模式无敌方英雄 · 请在房间点「+ 添加电脑」后查看 1v1 对线速查卡'
+        )
+        return {
+            'kind': 'practice_no_enemy',
+            'matched': False,
+            'myChampionId': my_id,
+            'enemyChampionId': None,
+            'myLane': my_lane,
+            'lane': my_lane,
+            'laneLabel': str(practice_mode_label or '训练模式'),
+            'myCurve': get_champion_curve(my_id, my_lane, snapshot=snap),
+            'title': '对线速查卡已就绪 · 当前无敌方英雄',
+            'hint': hint_text,
+            'laneSource': resolved.get('source'),
+            'authoritativeLanes': False,
+        }
 
     is_1v1_practice = (
         len(resolved.get('allyChampions') or ()) <= 1

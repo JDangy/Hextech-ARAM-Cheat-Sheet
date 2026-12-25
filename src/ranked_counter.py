@@ -116,7 +116,8 @@ def is_ranked_test_metadata(
     """True strictly for Practice Tool or Summoner's Rift Custom Games (opt-in test gate).
 
     Strictly rejects Howling Abyss / Hextech ARAM (`KIWI`, `ARAM`, `CHERRY`, `mapId == 12`,
-    or any non-SR `mapId != 11`) and real Ranked queues (`420`, `440`).
+    or any non-SR `mapId != 11`) and all positive non-3140 queues (including Ranked 420/440,
+    Normal 400/430/490, ARAM 450, Arena 1700/1710).
     """
     mode = str(game_mode or '').strip().upper()
     if mode in _DISALLOWED_TEST_MODES:
@@ -124,6 +125,8 @@ def is_ranked_test_metadata(
     if type(map_id) is int and map_id != SUMMONERS_RIFT_MAP_ID:
         return False
     if queue_id in RANKED_QUEUES or queue_id in (450, 1700, 1710):
+        return False
+    if type(queue_id) is int and queue_id > 0 and queue_id != PRACTICE_TOOL_QUEUE:
         return False
     # 1. Practice Tool (Summoner's Rift)
     if mode == 'PRACTICETOOL' or queue_id == PRACTICE_TOOL_QUEUE:
@@ -144,7 +147,7 @@ def is_ranked_test_event(ev: Any) -> bool:
     draft = ev.get('draft') if isinstance(ev.get('draft'), dict) else {}
     bp = draft.get('bp') if isinstance(draft.get('bp'), dict) else {}
 
-    # Strict early veto: if ANY nested layer declares a disallowed mode or non-SR map, reject immediately.
+    # Strict early veto: if ANY nested layer declares a disallowed mode, non-SR map, or positive non-3140 queue, reject immediately.
     for container in (ev, draft, bp):
         mode = str(container.get('gameMode') or '').strip().upper()
         if mode in _DISALLOWED_TEST_MODES:
@@ -154,6 +157,8 @@ def is_ranked_test_event(ev: Any) -> bool:
             return False
         qid = container.get('queueId')
         if qid in RANKED_QUEUES or qid in (450, 1700, 1710):
+            return False
+        if type(qid) is int and qid > 0 and qid != PRACTICE_TOOL_QUEUE:
             return False
 
     queue_id = ev.get('queueId')
@@ -175,7 +180,7 @@ def is_ranked_test_event(ev: Any) -> bool:
     if not isinstance(is_custom, bool):
         is_custom = None
 
-    if bp.get('isRankedTest') is True:
+    if ev.get('isRankedTest') is True or draft.get('isRankedTest') is True or bp.get('isRankedTest') is True:
         return True
     return is_ranked_test_metadata(
         queue_id=queue_id,
@@ -189,15 +194,18 @@ def queue_metadata(
     gameflow_session: dict[str, Any] | None,
     *,
     champ_select_session: dict[str, Any] | None = None,
+    lobby_session: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Extract normalized queue/mode metadata from `/lol-gameflow/v1/session`."""
-    if not isinstance(gameflow_session, dict):
+    """Extract normalized queue/mode metadata from `/lol-gameflow/v1/session` (+ optional `/lol-lobby/v2/lobby`)."""
+    gf = gameflow_session if isinstance(gameflow_session, dict) else {}
+    lb = lobby_session if isinstance(lobby_session, dict) else {}
+    if not gf and not lb:
         return {
             'queueId': None,
             'queueType': None,
             'gameMode': None,
             'mapId': None,
-            'isCustomGame': False,
+            'isCustomGame': None,
             'isRanked': False,
             'isRankedSolo': False,
             'isRankedFlex': False,
@@ -205,24 +213,58 @@ def queue_metadata(
             'isRankedTest': False,
             'anonymousChampSelect': False,
         }
-    game_data = gameflow_session.get('gameData') if isinstance(gameflow_session.get('gameData'), dict) else {}
+    game_data = gf.get('gameData') if isinstance(gf.get('gameData'), dict) else {}
     queue = game_data.get('queue') if isinstance(game_data.get('queue'), dict) else {}
-    map_obj = gameflow_session.get('map') if isinstance(gameflow_session.get('map'), dict) else {}
+    map_obj = gf.get('map') if isinstance(gf.get('map'), dict) else {}
+    lobby_cfg = lb.get('gameConfig') if isinstance(lb.get('gameConfig'), dict) else {}
 
-    raw_qid = _int_or_none(queue.get('id'))
-    qid = raw_qid if (raw_qid is not None and raw_qid >= -1) else None
-    qtype = queue.get('type') if isinstance(queue.get('type'), str) else None
-    gmode = None
+    gf_qid_raw = _int_or_none(queue.get('id'))
+    gf_qid = gf_qid_raw if (gf_qid_raw is not None and gf_qid_raw >= -1) else None
+    lb_qid_raw = _int_or_none(lobby_cfg.get('queueId'))
+    lb_qid = lb_qid_raw if (lb_qid_raw is not None and lb_qid_raw >= -1) else None
+    if gf_qid is not None and gf_qid > 0:
+        qid = gf_qid
+    elif lb_qid is not None and lb_qid > 0:
+        qid = lb_qid
+    elif gf_qid is not None:
+        qid = gf_qid
+    else:
+        qid = lb_qid
+
+    qtype = queue.get('type') if isinstance(queue.get('type'), str) and queue.get('type').strip() else None
+    if qtype is None and isinstance(lobby_cfg.get('queueType'), str) and lobby_cfg.get('queueType').strip():
+        qtype = lobby_cfg['queueType'].strip()
+
+    gf_mode = None
     for cand in (queue.get('gameMode'), map_obj.get('gameMode'), game_data.get('gameMode')):
         if isinstance(cand, str) and cand.strip():
-            gmode = cand.strip()
+            gf_mode = cand.strip()
             break
+    lb_mode = lobby_cfg.get('gameMode').strip() if isinstance(lobby_cfg.get('gameMode'), str) and lobby_cfg.get('gameMode').strip() else None
+    if lb_mode and lb_mode.upper() == 'PRACTICETOOL' and (gf_mode is None or gf_mode.upper() == 'CLASSIC'):
+        gmode = 'PRACTICETOOL'
+    else:
+        gmode = gf_mode or lb_mode
+
     map_id = (
         _positive_int(map_obj.get('id'))
         or _positive_int(queue.get('mapId'))
         or _positive_int(game_data.get('mapId'))
+        or _positive_int(lobby_cfg.get('mapId'))
     )
-    is_custom = bool(game_data.get('isCustomGame') is True)
+
+    gf_custom = game_data.get('isCustomGame') if isinstance(game_data.get('isCustomGame'), bool) else None
+    lb_custom = (
+        lobby_cfg.get('isCustom') if isinstance(lobby_cfg.get('isCustom'), bool)
+        else (lobby_cfg.get('isCustomGame') if isinstance(lobby_cfg.get('isCustomGame'), bool) else None)
+    )
+    if gf_custom is True or lb_custom is True:
+        is_custom: bool | None = True
+    elif gf_custom is False:
+        is_custom = False
+    else:
+        is_custom = lb_custom
+
     is_solo = qid == RANKED_SOLO_QUEUE or qtype == 'RANKED_SOLO_5x5'
     is_flex = qid == RANKED_FLEX_QUEUE or qtype == 'RANKED_FLEX_SR'
     if qid is None or qid <= 0:

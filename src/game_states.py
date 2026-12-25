@@ -530,6 +530,7 @@ def lcu_port_token(force=False):
 _draft = {'data': None, 'at': 0.0, 'phase': None}
 _champ = {'id': None, 'name': None, 'at': 0.0}
 _gameflow = {'data': None, 'at': 0.0}
+_lobby = {'data': None, 'at': 0.0}
 _DRAFT_CLEAR = _PREGAME + ('None', 'TerminatedInError', 'EndOfGame', 'PreEndOfGame', 'WaitingForStats')
 
 
@@ -537,6 +538,7 @@ def _forget_draft(phase=None):
     _draft.update(data=None, at=0.0, phase=phase)
     _champ.update(id=None, name=None, at=0.0)
     _gameflow.update(data=None, at=0.0)
+    _lobby.update(data=None, at=0.0)
 
 
 def lcu_gameflow_session(min_gap=1.5, timeout=1.0):
@@ -564,10 +566,57 @@ def lcu_gameflow_session(min_gap=1.5, timeout=1.0):
     return _gameflow['data']
 
 
+def lcu_lobby_info(min_gap=2.0, timeout=0.8):
+    """Strictly read-only local loopback GET /lol-lobby/v2/lobby (cached).
+
+    HTTP 404 (not in a lobby) returns None silently without triggering credential rediscovery.
+    """
+    now = time.time()
+    if _lobby['at'] > 0.0 and now - _lobby['at'] < min_gap:
+        return _lobby['data']
+    pt = lcu_port_token()
+    if not pt:
+        _lobby.update(data=None, at=now)
+        return None
+    port, token = pt
+    auth = base64.b64encode(f'riot:{token}'.encode()).decode()
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port}/lol-lobby/v2/lobby',
+        headers={'Authorization': 'Basic ' + auth})
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as response:
+            data = json.load(response)
+        _pt_cache.pop('lobby_timeout_port', None)
+        _lobby.update(data=data if isinstance(data, dict) else None, at=now)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            _pt_cache.pop('lobby_timeout_port', None)
+            _lobby.update(data=None, at=now)
+            return None
+        _endpoint_failure(port, e, now, 'lobby')
+        _lobby.update(data=None, at=now)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _endpoint_failure(port, e, now, 'lobby')
+        _lobby.update(data=None, at=now)
+    return _lobby['data']
+
+
 def lcu_queue_info(min_gap=1.5, timeout=1.0):
-    """Return normalized queue/mode metadata from the local read-only gameflow session."""
+    """Return normalized queue/mode metadata from local read-only gameflow (+ lobby fallback)."""
     from ranked_counter import queue_metadata
-    return queue_metadata(lcu_gameflow_session(min_gap=min_gap, timeout=timeout))
+    session = lcu_gameflow_session(min_gap=min_gap, timeout=timeout)
+    info = queue_metadata(session)
+    phase = _pt_cache.get('phase')
+    needs_lobby = (
+        session is None
+        or (not info.get('isRanked') and not info.get('isRankedTest')
+            and (phase in _PREGAME or info.get('queueId') in (None, 0, -1)))
+    )
+    if needs_lobby:
+        lobby = lcu_lobby_info(min_gap=max(min_gap, 2.0) if min_gap > 0 else 0.0, timeout=min(timeout, 0.8))
+        if lobby is not None:
+            info = queue_metadata(session, lobby_session=lobby)
+    return info
 
 
 def _endpoint_failure(port, error, now, stage):
@@ -703,6 +752,8 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
             parsed['isCustomGame'] = qinfo['isCustomGame']
         if type(qinfo.get('mapId')) is int and qinfo['mapId'] > 0:
             parsed['mapId'] = qinfo['mapId']
+        if qinfo.get('isRankedTest') is True:
+            parsed['isRankedTest'] = True
         if qinfo.get('isRanked') or qinfo.get('isRankedTest'):
             from ranked_counter import parse_bp_session
             bp = parse_bp_session(
@@ -931,6 +982,14 @@ def _identity(p):
 
 _ranked_champ_cache = (None, {}, {})
 
+# Lightweight fallback for newest champions when running outside the unpacked seed bundle.
+_NEW_CHAMPIONS_FALLBACK = {
+    'Ambessa': {'zh': '安蓓萨', 'id': 799},
+    'Mel': {'zh': '梅尔', 'id': 800},
+    'Yunara': {'zh': '芸阿娜', 'id': 804},
+    'Zaahen': {'zh': '亚恒', 'id': 904},
+}
+
 
 def _ranked_champion_fallback(en, cn):
     """Fallback champion lookup from loaded Route 2 ranked-insights snapshot for newly released champions."""
@@ -1006,6 +1065,9 @@ def _champion_key(me):
     ranked_hit = _ranked_champion_fallback(en, cn)
     if ranked_hit is not None:
         return ranked_hit
+    for fb_en, fb_meta in _NEW_CHAMPIONS_FALLBACK.items():
+        if (en and alias(en) == alias(fb_en)) or (cn and (alias(cn) == alias(fb_en) or cn.strip() == fb_meta['zh'])):
+            return fb_en, fb_meta['zh'], fb_meta['id']
     return (en or cn or None), None, None
 
 
@@ -1366,9 +1428,13 @@ def champ_select_payload(now=None):
             ps['isCustomGame'] = d['isCustomGame']
         if type(d.get('mapId')) is int and d['mapId'] > 0:
             ps['mapId'] = d['mapId']
+        if d.get('isRankedTest') is True:
+            ps['isRankedTest'] = True
         bp = d.get('bp')
         if isinstance(bp, dict) and 'anonymous' in bp:
             ps['draftAnonymous'] = bool(bp['anonymous'])
+        if isinstance(bp, dict) and bp.get('isRankedTest') is True:
+            ps['isRankedTest'] = True
     _champ.update(id=cid, name=cname, at=ps['wall'])
     return ps
 
@@ -1450,16 +1516,23 @@ def resolve_queue_id_for_state(sm_state, lcu_phase_value, last_ranked_queue_id, 
     return active_qid, last_ranked_queue_id
 
 
+_DISALLOWED_TEST_MODES_GS = frozenset((
+    'KIWI', 'ARAM', 'CHERRY', 'ARENA', 'TFT', 'ONEFORALL', 'URF', 'ULTBOOK', 'BRAWL', 'STRAWBERRY',
+))
+
+
 def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fetch_queue_info):
-    """Resolve active session metadata (`queueId`, `gameMode`, `isCustomGame`, `mapId`)
+    """Resolve active session metadata (`queueId`, `gameMode`, `isCustomGame`, `mapId`, `isRankedTest`)
     with zero extra in-game polling and continuity across 2999 live & EndOfGame phases.
 
     Returns (active_meta_dict, updated_last_meta_dict_or_none).
     """
+    from ranked_counter import is_ranked_test_metadata
+
     prev = dict(last_meta) if isinstance(last_meta, dict) else {}
     in_match_state = sm_state in (LOADING, WAITING, IN_GAME, DEATH)
     should_query = in_match_state or lcu_phase_value in _QUEUE_TRACKED_PHASES
-    active = {'queueId': None, 'gameMode': None, 'isCustomGame': None, 'mapId': None}
+    active = {'queueId': None, 'gameMode': None, 'isCustomGame': None, 'mapId': None, 'isRankedTest': None}
 
     if should_query:
         qinfo = fetch_queue_info() or {}
@@ -1475,31 +1548,70 @@ def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fet
             mid = qinfo.get('mapId')
             if type(mid) is int and mid > 0:
                 active['mapId'] = mid
+            if isinstance(qinfo.get('isRankedTest'), bool):
+                active['isRankedTest'] = qinfo['isRankedTest']
+            elif is_ranked_test_metadata(
+                queue_id=active['queueId'],
+                game_mode=active['gameMode'],
+                is_custom_game=active['isCustomGame'],
+                map_id=active['mapId'],
+            ):
+                active['isRankedTest'] = True
 
-    has_live_signal = any(v is not None for v in active.values())
+    def _finalize_merged(base, incoming):
+        merged = dict(base)
+        for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId', 'isRankedTest'):
+            v = incoming.get(k)
+            if v is not None:
+                merged[k] = v
+        prev_mode = str(base.get('gameMode') or '').strip().upper()
+        inc_mode = str(incoming.get('gameMode') or '').strip().upper()
+        eff_map = merged.get('mapId')
+        eff_qid = merged.get('queueId')
+        non_sr = (
+            inc_mode in _DISALLOWED_TEST_MODES_GS
+            or (type(eff_map) is int and eff_map != 11)
+            or (type(eff_qid) is int and eff_qid > 0 and eff_qid != 3140)
+        )
+        if non_sr:
+            merged['isRankedTest'] = False
+        else:
+            if prev_mode == 'PRACTICETOOL' and inc_mode == 'CLASSIC':
+                merged['gameMode'] = 'PRACTICETOOL'
+            if is_ranked_test_metadata(
+                queue_id=eff_qid,
+                game_mode=merged.get('gameMode'),
+                is_custom_game=merged.get('isCustomGame'),
+                map_id=eff_map,
+            ):
+                merged['isRankedTest'] = True
+            elif base.get('isRankedTest') is True and merged.get('isCustomGame') is not False:
+                merged['isRankedTest'] = True
+        return {k: merged.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId', 'isRankedTest')}
+
+    has_live_signal = any(active.get(k) is not None for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId'))
     if in_match_state or lcu_phase_value in ('ChampSelect', 'GameStart', 'InProgress'):
         if has_live_signal:
-            # Fill any temporarily missing fields from sticky match metadata while keeping live values authoritative.
-            merged = dict(prev)
-            for k, v in active.items():
-                if v is not None:
-                    merged[k] = v
-            active = {k: merged.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
+            active = _finalize_merged(prev, active)
             next_last = dict(active)
         elif prev:
-            active = {k: prev.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
+            active = {k: prev.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId', 'isRankedTest')}
             next_last = dict(prev)
         else:
             next_last = None
     elif lcu_phase_value in _ENDGAME_PHASES:
-        # Client often clears gameflow queue/custom metadata right at EndOfGame; preserve sticky match metadata.
-        merged = dict(prev)
-        for k, v in active.items():
-            if v is not None:
-                merged[k] = v
-        active = {k: merged.get(k) for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')}
-        next_last = dict(active) if any(v is not None for v in active.values()) else None
+        active = _finalize_merged(prev, active)
+        next_last = dict(active) if any(active.get(k) is not None for k in ('queueId', 'gameMode', 'isCustomGame', 'mapId')) else None
     elif lcu_phase_value in _PREGAME:
+        # Returning to lobby clears any previous match's sticky PRACTICETOOL / isRankedTest state.
+        if active['isRankedTest'] is None and has_live_signal:
+            if is_ranked_test_metadata(
+                queue_id=active['queueId'],
+                game_mode=active['gameMode'],
+                is_custom_game=active['isCustomGame'],
+                map_id=active['mapId'],
+            ):
+                active['isRankedTest'] = True
         next_last = dict(active) if has_live_signal else None
     else:
         # Phase is None / 'None' / TerminatedInError -> clear sticky session metadata.
@@ -1509,18 +1621,45 @@ def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fet
 
 
 def _apply_session_metadata(payload, meta):
-    """Attach LCU session metadata onto an event payload without clobbering richer 2999 values."""
+    """Attach LCU session metadata onto an event payload without clobbering richer 2999 values.
+
+    Preserves LCU `PRACTICETOOL` against 2999's generic `'CLASSIC'` and propagates `isRankedTest: True`
+    while strictly clearing/blocking it on non-SR modes (`KIWI`/`ARAM`/`mapId != 11`).
+    """
     if not isinstance(meta, dict):
         return payload
     out = dict(payload)
+    raw_out_mode = str(out.get('gameMode') or '').strip().upper()
+    raw_out_map = out.get('mapId')
+    is_non_sr = (
+        raw_out_mode in _DISALLOWED_TEST_MODES_GS
+        or (type(raw_out_map) is int and raw_out_map != 11)
+    )
     if meta.get('queueId') is not None and 'queueId' not in out:
         out['queueId'] = meta['queueId']
     if isinstance(meta.get('isCustomGame'), bool) and 'isCustomGame' not in out:
         out['isCustomGame'] = meta['isCustomGame']
     if type(meta.get('mapId')) is int and meta['mapId'] > 0 and out.get('mapId') is None:
         out['mapId'] = meta['mapId']
-    if meta.get('gameMode') and not out.get('gameMode'):
-        out['gameMode'] = meta['gameMode']
+    meta_mode = str(meta.get('gameMode') or '').strip()
+    if meta_mode:
+        if not out.get('gameMode'):
+            out['gameMode'] = meta_mode
+        elif meta_mode.upper() == 'PRACTICETOOL' and raw_out_mode == 'CLASSIC' and not is_non_sr:
+            out['gameMode'] = 'PRACTICETOOL'
+    eff_qid = out.get('queueId') if type(out.get('queueId')) is int else None
+    eff_map = out.get('mapId') if type(out.get('mapId')) is int else None
+    eff_mode = str(out.get('gameMode') or '').strip().upper()
+    eff_non_sr = (
+        is_non_sr
+        or eff_mode in _DISALLOWED_TEST_MODES_GS
+        or (eff_map is not None and eff_map != 11)
+        or (eff_qid is not None and eff_qid > 0 and eff_qid != 3140)
+    )
+    if eff_non_sr:
+        out.pop('isRankedTest', None)
+    elif meta.get('isRankedTest') is True and out.get('isCustomGame') is not False:
+        out['isRankedTest'] = True
     return out
 
 
@@ -1541,13 +1680,14 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     last_queue_id = None
     last_custom = None
     last_map_id = None
+    last_ranked_test = None
     last_session_meta = None
     next_roster_poll = 0.0
     print(f'状态识别已启动 -> {out_path}', flush=True)
 
     def emit(payload, confirmed_lobby=False):
         nonlocal last_write, last_state, last_mode, last_roster, last_inventory
-        nonlocal last_lcu_phase, last_queue_id, last_custom, last_map_id
+        nonlocal last_lcu_phase, last_queue_id, last_custom, last_map_id, last_ranked_test
         if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
             payload = dict(payload, draftUnavailable=True)
         if confirmed_lobby:
@@ -1565,6 +1705,7 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         last_queue_id = payload.get('queueId')
         last_custom = payload.get('isCustomGame')
         last_map_id = payload.get('mapId')
+        last_ranked_test = payload.get('isRankedTest')
 
     while True:
         metrics.flush()
@@ -1584,6 +1725,7 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                 'gameMode': cs.get('gameMode'),
                 'isCustomGame': cs.get('isCustomGame') if isinstance(cs.get('isCustomGame'), bool) else None,
                 'mapId': cs.get('mapId'),
+                'isRankedTest': True if cs.get('isRankedTest') is True else None,
             }
             if any(v is not None for v in cs_meta.values()):
                 last_session_meta = cs_meta
@@ -1610,9 +1752,13 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
                         hb['isCustomGame'] = cst.draft['isCustomGame']
                     if type(cst.draft.get('mapId')) is int and cst.draft['mapId'] > 0:
                         hb['mapId'] = cst.draft['mapId']
+                    if cst.draft.get('isRankedTest') is True:
+                        hb['isRankedTest'] = True
                     bp_hb = cst.draft.get('bp')
                     if isinstance(bp_hb, dict) and 'anonymous' in bp_hb:
                         hb['draftAnonymous'] = bool(bp_hb['anonymous'])
+                    if isinstance(bp_hb, dict) and bp_hb.get('isRankedTest') is True:
+                        hb['isRankedTest'] = True
                 emit(hb)
             # 还在选人、英雄没换：不落盘，也绝不能往下走去 fetch 发一条 offline
             time.sleep(interval)
@@ -1657,6 +1803,8 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             or (active_meta.get('queueId') != last_queue_id)
             or (active_meta.get('isCustomGame') != last_custom)
             or (active_meta.get('mapId') != last_map_id)
+            or (active_meta.get('gameMode') and active_meta.get('gameMode') != last_mode)
+            or ((True if active_meta.get('isRankedTest') is True else None) != last_ranked_test)
         )
         for kind, payload in evs:
             fresh = (now - last_write) >= heartbeat

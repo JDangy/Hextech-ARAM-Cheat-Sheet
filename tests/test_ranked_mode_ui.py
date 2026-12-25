@@ -124,6 +124,9 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertEqual(removed_tech_controls & preview_names, set(),
                          f'Legacy technical controls still present: {removed_tech_controls & preview_names}')
 
+        # Verify updated UIPI-friendly Alt+~ copy in RuneSkin.xaml
+        self.assertIn('按住 ~ 或 Alt+~ 看对线', xaml_path.read_text(encoding='utf-8'))
+
         # Player-facing ranked & overview console XAML must be completely free of developer jargon
         ranked_xml_text = '\n'.join(
             ET.tostring(node, encoding='unicode')
@@ -302,7 +305,7 @@ $cases6 = @(
     @('champ_select', $true, $true, $false, 420, 'ChampSelect', '单双排 · 选人中'),
     @('champ_select', $true, $true, $false, 440, 'ChampSelect', '灵活排位 · 选人中'),
     @('loading', $true, $true, $true, 420, 'GameStart', '单双排 · 加载中'),
-    @('in_game', $true, $true, $true, 420, 'InProgress', '单双排 · 对局中（按 Tab 看战绩，~ 看对线）'),
+    @('in_game', $true, $true, $true, 420, 'InProgress', '单双排 · 对局中（按 Tab 看战绩，按住 ~ 或 Alt+~ 看对线）'),
     @('offline', $true, $true, $false, 420, 'EndOfGame', '单双排 · 结算中'),
     @('offline', $true, $true, $false, 440, 'Lobby', '灵活排位 · 排位房间中'),
     @('offline', $true, $true, $false, 420, 'Matchmaking', '单双排 · 匹配队列中'),
@@ -340,7 +343,9 @@ $cases12 = @(
     # Toggle OFF -> identical to normal labels
     @('champ_select', $true, $true, $false, 3140, 'ChampSelect', $false, $true, $false, 'PRACTICETOOL', $true, 11, '英雄选择中'),
     @('in_game', $true, $true, $true, 0, 'InProgress', $false, $true, $false, 'CLASSIC', $true, 11, '对局中'),
-    # Toggle ON -> Practice Tool & Custom SR labels
+    # Toggle ON -> Practice Tool & Custom SR labels (including Lobby!)
+    @('offline', $true, $true, $false, 3140, 'Lobby', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 房间中'),
+    @('offline', $true, $true, $false, -1, 'Lobby', $false, $true, $true, 'CLASSIC', $true, 11, '自定义峡谷（排位测试）· 房间中'),
     @('champ_select', $true, $true, $false, 3140, 'ChampSelect', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 选人中'),
     @('in_game', $true, $true, $true, 3140, 'InProgress', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 对局中'),
     @('loading', $true, $true, $true, 3140, 'GameStart', $false, $true, $true, 'PRACTICETOOL', $true, 11, '训练模式（排位测试）· 加载中'),
