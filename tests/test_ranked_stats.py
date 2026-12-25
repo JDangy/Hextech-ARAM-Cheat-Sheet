@@ -749,5 +749,411 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
         self.assertTrue(cli3.in_backoff())
 
 
+class RankedPremadeAndArchetypeTests(unittest.TestCase):
+    @staticmethod
+    def _make_game(
+        game_id: int,
+        *,
+        team_id: int = 100,
+        champion_id: int = 122,
+        win: bool = True,
+        queue_id: int = 420,
+        duration: int = 1800,
+        lane: str | None = 'TOP',
+        role: str | None = 'SOLO',
+        team_position: str | None = None,
+        early_surrender: bool = False,
+        creation: int | None = None,
+    ) -> dict:
+        part: dict = {
+            'teamId': team_id,
+            'championId': champion_id,
+            'stats': {
+                'win': win,
+                'kills': 8 if win else 2,
+                'deaths': 2 if win else 6,
+                'assists': 6 if win else 3,
+                'gameEndedInEarlySurrender': early_surrender,
+            },
+        }
+        if team_position is not None:
+            part['teamPosition'] = team_position
+        if lane is not None or role is not None:
+            part['timeline'] = {'lane': lane or 'NONE', 'role': role or 'NONE'}
+        return {
+            'gameId': game_id,
+            'queueId': queue_id,
+            'gameCreation': creation if creation is not None else game_id * 1000,
+            'gameDuration': duration,
+            'participants': [part],
+        }
+
+    def test_match_history_extracts_same_team_games_roles_and_filters_remakes_under_300s(self):
+        raw = {
+            'games': {
+                'games': [
+                    # Valid ranked TOP
+                    self._make_game(1001, team_id=100, champion_id=122, duration=1800, lane='TOP', role='SOLO'),
+                    # Remake 295s (< 300s) -> must NOT enter recentSameTeamGames
+                    self._make_game(1002, team_id=100, champion_id=122, duration=295, lane='TOP', role='SOLO'),
+                    # Early surrender -> must NOT enter recentSameTeamGames or ranked stats
+                    self._make_game(1003, team_id=100, champion_id=122, duration=900, early_surrender=True),
+                    # Valid ranked BOTTOM DUO_CARRY -> bottom
+                    self._make_game(1004, team_id=200, champion_id=222, duration=1700, lane='BOTTOM', role='DUO_CARRY'),
+                    # Valid ranked BOTTOM DUO_SUPPORT -> utility
+                    self._make_game(1005, team_id=200, champion_id=412, duration=1600, lane='BOTTOM', role='DUO_SUPPORT'),
+                    # Ambiguous BOTTOM DUO -> role stays unknown (None), never miscounted as ADC or Support
+                    self._make_game(1006, team_id=100, champion_id=222, duration=1500, lane='BOTTOM', role='DUO'),
+                    # Modern teamPosition field overrides ambiguous timeline
+                    self._make_game(1007, team_id=100, champion_id=64, duration=1500, lane='NONE', role='NONE', team_position='JUNGLE'),
+                    # Valid ARAM game -> contributes to same-team games for premade detection, not ranked stats
+                    self._make_game(1008, team_id=100, champion_id=157, queue_id=450, duration=1200, lane='NONE', role='NONE'),
+                ]
+            }
+        }
+        summary = rs.parse_match_history_response(raw, PUUID_A, champion_id=122)
+        same_team = dict(summary['recentSameTeamGames'])
+        self.assertIn(1001, same_team)
+        self.assertEqual(same_team[1001], 100)
+        self.assertNotIn(1002, same_team)  # < 300s remake ignored
+        self.assertNotIn(1003, same_team)  # early surrender ignored
+        self.assertEqual(same_team[1004], 200)
+        self.assertEqual(same_team[1005], 200)
+        self.assertEqual(same_team[1008], 100)
+        self.assertEqual(summary['recentRoleCounts'], {'top': 2, 'bottom': 1, 'utility': 1, 'jungle': 1})
+        self.assertEqual(summary['recentChampCounts'][122], 2)
+
+    def test_detect_team_premades_rules_thresholds_queues_and_multigroup(self):
+        # 1. Opposite teams in same gameId must NEVER count as premade; same team >= 2 counts as 双排
+        team_basic = [
+            {'status': 'ok', 'primaryRank': {'tier': 'EMERALD'}, 'recentSameTeamGames': ((1, 100), (2, 100), (3, 100))},
+            {'status': 'ok', 'primaryRank': {'tier': 'DIAMOND'}, 'recentSameTeamGames': ((1, 100), (2, 100))},
+            # Played in games 1 & 2 on OPPOSITE team (200) -> NOT premade with 0/1!
+            {'status': 'ok', 'primaryRank': {'tier': 'EMERALD'}, 'recentSameTeamGames': ((1, 200), (2, 200))},
+            # Second distinct duo pair on same team (group 2)
+            {'status': 'ok', 'primaryRank': {'tier': 'PLATINUM'}, 'recentSameTeamGames': ((9, 200), (10, 100))},
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': ((9, 200), (10, 100))},
+        ]
+        res = rs.detect_team_premades(team_basic, queue_id=420)
+        self.assertEqual(set(res.keys()), {0, 1, 3, 4})
+        self.assertEqual(res[0]['groupId'], 1)
+        self.assertEqual(res[1]['groupId'], 1)
+        self.assertEqual(res[0]['label'], '双排')
+        self.assertEqual(res[3]['groupId'], 2)
+        self.assertEqual(res[4]['groupId'], 2)
+        self.assertEqual(res[3]['label'], '双排')
+        self.assertNotIn(2, res)
+
+        # 2. Apex tier (Master+) raises threshold to >= 3 shared same-team games
+        team_apex_2 = [
+            {'status': 'ok', 'primaryRank': {'tier': 'MASTER'}, 'recentSameTeamGames': ((1, 100), (2, 100))},
+            {'status': 'ok', 'primaryRank': {'tier': 'DIAMOND'}, 'recentSameTeamGames': ((1, 100), (2, 100))},
+        ]
+        self.assertEqual(rs.detect_team_premades(team_apex_2, queue_id=420), {})
+
+        team_apex_3 = [
+            {'status': 'ok', 'primaryRank': {'tier': 'GRANDMASTER'}, 'recentSameTeamGames': ((1, 100), (2, 100), (3, 200))},
+            {'status': 'ok', 'primaryRank': {'tier': 'DIAMOND'}, 'recentSameTeamGames': ((1, 100), (2, 100), (3, 200))},
+        ]
+        apex_res = rs.detect_team_premades(team_apex_3, queue_id=420)
+        self.assertEqual(set(apex_res.keys()), {0, 1})
+        self.assertEqual(apex_res[0]['label'], '双排')
+
+        # 3. Queue 420 caps coincidental 3-node connected component to highest-overlap disjoint pair
+        team_chain = [
+            # 0-1 share 2 games; 1-2 share 4 games -> 420 must pair (1, 2) only and NOT emit 3黑!
+            {'status': 'ok', 'primaryRank': {'tier': 'EMERALD'}, 'recentSameTeamGames': ((1, 100), (2, 100))},
+            {'status': 'ok', 'primaryRank': {'tier': 'EMERALD'}, 'recentSameTeamGames': ((1, 100), (2, 100), (3, 100), (4, 100), (5, 100), (6, 100))},
+            {'status': 'ok', 'primaryRank': {'tier': 'EMERALD'}, 'recentSameTeamGames': ((3, 100), (4, 100), (5, 100), (6, 100))},
+        ]
+        solo_cap = rs.detect_team_premades(team_chain, queue_id=420)
+        self.assertEqual(set(solo_cap.keys()), {1, 2})
+        self.assertEqual(solo_cap[1]['label'], '双排')
+        self.assertEqual(solo_cap[2]['size'], 2)
+
+        # 4. Queue 440 Flex: 3黑, 车队 (4 visible + 1 privacy hidden), and 5黑
+        flex_3 = rs.detect_team_premades(team_chain, queue_id=440)
+        self.assertEqual(set(flex_3.keys()), {0, 1, 2})
+        self.assertTrue(all(v['label'] == '3黑' and v['size'] == 3 for v in flex_3.values()))
+
+        shared_5 = ((11, 100), (12, 200))
+        flex_4_plus_hidden = [
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': shared_5},
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': shared_5},
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': shared_5},
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': shared_5},
+            {'status': 'hidden', 'recentSameTeamGames': shared_5},  # hidden must NEVER be linked
+        ]
+        res_4 = rs.detect_team_premades(flex_4_plus_hidden, queue_id=440)
+        self.assertEqual(set(res_4.keys()), {0, 1, 2, 3})
+        self.assertNotIn(4, res_4)
+        self.assertTrue(all(v['label'] == '车队' for v in res_4.values()))
+
+        flex_5 = [
+            {'status': 'ok', 'primaryRank': {'tier': 'GOLD'}, 'recentSameTeamGames': shared_5}
+            for _ in range(5)
+        ]
+        res_5 = rs.detect_team_premades(flex_5, queue_id=440)
+        self.assertEqual(len(res_5), 5)
+        self.assertTrue(all(v['label'] == '5黑' for v in res_5.values()))
+
+    def test_classify_player_archetype_thresholds_priority_and_authoritative_lane_recompute(self):
+        import ranked_insights as ri
+
+        # Low sample (< 8 games) -> None
+        self.assertIsNone(rs.classify_player_archetype(
+            recent_ranked_games=7, current_champion_id=122, current_champ_games=7, current_champ_wr=0.86,
+            current_lane='top', recent_role_counts={'top': 7},
+        ))
+        # Hidden player -> None
+        self.assertIsNone(rs.classify_player_archetype({'status': 'hidden', 'recentGames': 20, 'champGames': 15, 'champWinRate': 0.7}))
+
+        # 绝活 branches:
+        # (a) cg >= 5, share >= 40%, wr >= 50%
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=12, current_champion_id=122, current_champ_games=5, current_champ_wr=0.60,
+        ), '绝活')
+        # (b) cg >= 8, wr >= 50% even if share < 40% (8/22 = 36.4%)
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=22, current_champion_id=122, current_champ_games=8, current_champ_wr=0.50,
+        ), '绝活')
+        # (c) cg >= 10, share >= 60%, wr >= 48%
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=16, current_champion_id=122, current_champ_games=10, current_champ_wr=0.49,
+        ), '绝活')
+        # Low winrate OTP filtered out (wr = 0.45)
+        self.assertIsNone(rs.classify_player_archetype(
+            recent_ranked_games=16, current_champion_id=122, current_champ_games=10, current_champ_wr=0.45,
+            current_lane='top', recent_role_counts={'top': 16},
+        ))
+
+        # 补位 branches (also accepts uppercase TOP/MID/SUPPORT keys)
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=10, current_champion_id=64, current_champ_games=2, current_champ_wr=0.50,
+            current_lane='JUNGLE', recent_role_counts={'TOP': 8, 'MID': 2},
+        ), '补位')
+        # Secondary 补位 rule: rg >= 15, lane_games <= 1, cg == 0
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=16, current_champion_id=412, current_champ_games=0, current_champ_wr=None,
+            current_lane='SUPPORT', recent_role_counts={'TOP': 15, 'SUPPORT': 1},
+        ), '补位')
+        # Insufficient role-tagged games (< 8) -> does NOT false-positive 补位
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=10, current_champion_id=64, current_champ_games=0, current_champ_wr=None,
+            current_lane='jungle', recent_role_counts={'top': 5},
+        ), '首秀')
+
+        # 首秀: on-role with 0 recent champ games and >= 8 ranked games
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=10, current_champion_id=103, current_champ_games=0, current_champ_wr=None,
+            current_lane='middle', recent_role_counts={'middle': 10},
+        ), '首秀')
+
+        # Strict priority: 绝活 > 补位 > 首秀
+        # Qualifies for both 绝活 and 补位 -> 绝活 wins!
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=12, current_champion_id=122, current_champ_games=6, current_champ_wr=0.67,
+            current_lane='jungle', recent_role_counts={'top': 12},
+        ), '绝活')
+        # Qualifies for both 补位 and 首秀 -> 补位 wins!
+        self.assertEqual(rs.classify_player_archetype(
+            recent_ranked_games=12, current_champion_id=64, current_champ_games=0, current_champ_wr=None,
+            current_lane='jungle', recent_role_counts={'top': 12},
+        ), '补位')
+
+        # Authoritative lane re-confirmation recomputes 补位 -> clears stale BP-guessed autofill!
+        player_bp_guessed = {
+            'status': 'ok',
+            'championId': 122,
+            'position': 'jungle',  # wrong BP guess
+            'recentGames': 12,
+            'champGames': 3,
+            'champWinRate': 0.67,
+            'recentRoleCounts': {'top': 12},
+            'archetypeTag': '补位',
+        }
+        self.assertEqual(rs.classify_player_archetype(player_bp_guessed), '补位')
+        t1_new, _ = ri.apply_authoritative_lanes_to_teams(
+            [player_bp_guessed],
+            [],
+            {'teamOneLanesByChamp': {122: 'top'}, 'teamTwoLanesByChamp': {}},
+        )
+        self.assertEqual(t1_new[0]['position'], 'top')
+        self.assertIsNone(t1_new[0]['archetypeTag'])
+
+    def test_query_match_detects_premades_and_archetypes_with_zero_extra_lcu_requests(self):
+        # 5 blue + 5 red; blue slot 4 has zero PUUID (hidden -> 0 requests);
+        # blue 0+1 share 3 games (group 1), blue 2+3 share 2 games (group 2).
+        blue_puuids = [f'aaaa0000-0000-0000-0000-00000000000{i}' for i in range(4)] + ['00000000-0000-0000-0000-000000000000']
+        red_puuids = [f'bbbb0000-0000-0000-0000-00000000000{i}' for i in range(5)]
+
+        def build_history(puuid: str):
+            games = []
+            if puuid == blue_puuids[0]:
+                # Top OTP Darius (122): 8/10 games, 75% WR, shares 5001/5002/5003 on team 100 with blue[1]
+                for idx in range(10):
+                    games.append(self._make_game(
+                        5001 + idx, team_id=100, champion_id=122 if idx < 8 else 266,
+                        win=(idx < 7), lane='TOP', role='SOLO',
+                    ))
+            elif puuid == blue_puuids[1]:
+                # Jungle Lee Sin (64), shares 5001/5002/5003 on team 100 with blue[0]
+                for idx in range(10):
+                    games.append(self._make_game(
+                        5001 + idx if idx < 3 else 6001 + idx, team_id=100,
+                        champion_id=64 if idx < 2 else 234, win=(idx % 2 == 0), lane='JUNGLE', role='NONE',
+                    ))
+            elif puuid == blue_puuids[2]:
+                # Mid Ahri (103) 首秀 (0 games on 103, 10 games mid on 157), shares 7001/7002 on team 200 with blue[3]
+                for idx in range(10):
+                    games.append(self._make_game(
+                        7001 + idx if idx < 2 else 7100 + idx, team_id=200,
+                        champion_id=157, win=(idx < 5), lane='MIDDLE', role='SOLO',
+                    ))
+            elif puuid == blue_puuids[3]:
+                # Autofill ADC Jinx (222) 补位 (10 games TOP, 0 BOTTOM), shares 7001/7002 on team 200 with blue[2]
+                for idx in range(10):
+                    games.append(self._make_game(
+                        7001 + idx if idx < 2 else 7200 + idx, team_id=200,
+                        champion_id=266, win=(idx < 4), lane='TOP', role='SOLO',
+                    ))
+            else:
+                for idx in range(10):
+                    games.append(self._make_game(
+                        8000 + hash(puuid) % 1000 + idx, team_id=100,
+                        champion_id=99, win=(idx < 5), lane='TOP', role='SOLO',
+                    ))
+            return {'games': {'games': games}}
+
+        def handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {'tier': 'EMERALD', 'division': 'I', 'leaguePoints': 60, 'wins': 30, 'losses': 25},
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                for p in blue_puuids + red_puuids:
+                    if p in req.full_url:
+                        return _FakeJsonResponse(build_history(p))
+            raise AssertionError(f'Unexpected extra LCU request: {req.full_url}')
+
+        opener = _FakeOpener(handler)
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener,
+            max_workers=3,
+            jitter_range=(0.0, 0.0),
+        )
+        lanes = ('TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY')
+        blue_champs = (122, 64, 103, 222, 412)
+        red_champs = (10, 234, 157, 51, 111)
+        gameflow = {
+            'phase': 'GameStart',
+            'gameData': {
+                'queue': {'id': 420, 'type': 'RANKED_SOLO_5x5', 'gameMode': 'CLASSIC'},
+                'teamOne': [
+                    {'puuid': blue_puuids[i], 'championId': blue_champs[i], 'selectedPosition': lanes[i]}
+                    for i in range(5)
+                ],
+                'teamTwo': [
+                    {'puuid': red_puuids[i], 'championId': red_champs[i], 'selectedPosition': lanes[i]}
+                    for i in range(5)
+                ],
+            },
+        }
+        match_res = client.query_match(gameflow_session=gameflow, live_playerlist=[], self_puuid=blue_puuids[0])
+        # Strictly 9 valid players * 2 read-only GETs = 18 calls (ZERO extra calls for premades/archetypes!)
+        self.assertEqual(len(opener.calls), 18)
+        self.assertTrue(all(method == 'GET' for method, _ in opener.calls))
+
+        t1 = match_res['teamOne']
+        self.assertEqual((t1[0]['premadeGroupId'], t1[0]['premadeLabel']), (1, '双排'))
+        self.assertEqual((t1[1]['premadeGroupId'], t1[1]['premadeLabel']), (1, '双排'))
+        self.assertEqual((t1[2]['premadeGroupId'], t1[2]['premadeLabel']), (2, '双排'))
+        self.assertEqual((t1[3]['premadeGroupId'], t1[3]['premadeLabel']), (2, '双排'))
+        self.assertIsNone(t1[4]['premadeGroupId'])
+        self.assertEqual(t1[4]['premadeLabel'], '')
+        self.assertEqual(t1[0]['archetypeTag'], '绝活')
+        self.assertIsNone(t1[1]['archetypeTag'])
+        self.assertEqual(t1[2]['archetypeTag'], '首秀')
+        self.assertEqual(t1[3]['archetypeTag'], '补位')
+        self.assertIsNone(t1[4]['archetypeTag'])
+
+    def test_loading_and_tab_v5_render_with_duo_groups_and_archetypes_no_overflow(self):
+        from unittest.mock import patch
+        import numpy as np
+        import ranked_preview as rp
+        import ranked_stats_views as rv
+
+        snap = rp.build_preview_loading_snapshot()
+        # Group 1 and Group 2 must use visually distinct colors
+        self.assertNotEqual(rv.premade_group_style(1)[0], rv.premade_group_style(2)[0])
+
+        # 1. Loading screen across 1080p / 1440p / 4K stays strictly inside left-of-portrait pocket
+        for width, height in ((1920, 1080), (2560, 1440), (3840, 2160)):
+            scale, centers, tops = rv.loading_card_positions(width, height)
+            for side_idx, team in enumerate((snap['teamOne'], snap['teamTwo'])):
+                rendered = rv.render_loading_ranked_row(team, width, height, side_idx)
+                self.assertIsNotNone(rendered)
+                img, (ax, ay) = rendered
+                rgba = np.asarray(img)
+                alpha = rgba[:, :, 3]
+                self.assertEqual(int(alpha[0, 0]), 0)
+                self.assertEqual(int(alpha[-1, -1]), 0)
+                self.assertLess(float((alpha > 0).mean()), 0.25)
+                ys, xs = np.nonzero(alpha > 0)
+                occ_x = xs + ax
+                for idx, center in enumerate(centers):
+                    near = occ_x[np.abs(occ_x - center) < 250 * scale]
+                    self.assertGreater(near.size, 10)
+                    self.assertGreaterEqual(int(near.min()), round(center - 246 * scale) - 1)
+                    self.assertLessEqual(int(near.max()), round(center - 60 * scale) + 1)
+
+        # 2. Tab v5 at 1080p: renders all 3 coexisting badges without colliding with KDA or gold bars
+        drawn_calls: list[tuple[float, float, str, str, float]] = []
+        orig_draw = rv.hx.draw_mixed_text
+
+        def _spy_draw(draw, x, cy, text, size, fill, *args, **kwargs):
+            w = orig_draw(draw, x, cy, text, size, fill, *args, **kwargs)
+            align = kwargs.get('align', 'left')
+            if align == 'right':
+                x0, x1 = x - w, x
+            elif align == 'center':
+                x0, x1 = x - w / 2.0, x + w / 2.0
+            else:
+                x0, x1 = x, x + w
+            drawn_calls.append((x0, x1, text, align, cy))
+            return w
+
+        with patch.object(rv.hx, 'draw_mixed_text', side_effect=_spy_draw):
+            tab_res = rv.render_tab_ranked_board(
+                snap['teamOne'], snap['teamTwo'], 1920, 1080,
+                queue_id=420, item_gold=snap['itemGold'],
+            )
+        self.assertIsNotNone(tab_res)
+        texts = [t for _, _, t, _, _ in drawn_calls]
+        for expected in ('双排', '绝活', '补位', '首秀', '4连胜', '3连败', '隐藏'):
+            self.assertIn(expected, texts)
+
+        # Verify Blue Row 0 (Darius: 3.4 · 67%/18 + 4连胜 + 绝活 + 双排 + 5.2k) has strictly non-overlapping X intervals!
+        row0_items = [
+            (x0, x1, txt)
+            for x0, x1, txt, _, cy in drawn_calls
+            if abs(cy - 63.5) < 6.0 and x1 < 570 and txt in ('3.4 · 67%/18', '4连胜', '绝活', '双排', '5.2k')
+        ]
+        self.assertEqual(len(row0_items), 5, f'Expected 5 non-overlapping row0 items, got {row0_items}')
+        row0_items.sort(key=lambda item: item[0])
+        for a, b in zip(row0_items, row0_items[1:]):
+            self.assertLess(a[1], b[0], f'Horizontal overlap between {a} and {b}')
+
+        # Narrow width (1280x720) renders cleanly without crash
+        narrow_res = rv.render_tab_ranked_board(
+            snap['teamOne'], snap['teamTwo'], 1280, 720,
+            queue_id=420, item_gold=snap['itemGold'],
+        )
+        self.assertIsNotNone(narrow_res)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1967,11 +1967,16 @@ def apply_authoritative_lanes_to_teams(
     team_two: list[dict[str, Any]],
     resolved: dict[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return shallow copies of teamOne/teamTwo with each player's `position` updated to authoritative lanes."""
+    """Return shallow copies of teamOne/teamTwo with each player's `position` updated to authoritative lanes.
+
+    When a player's lane changes and role-history metadata is present, recomputes `archetypeTag` in memory
+    so BP-guessed lanes never leave stale `补位` tags after authoritative lane confirmation.
+    """
     if not isinstance(resolved, dict):
         return list(team_one or ()), list(team_two or ())
     t1_map = resolved.get('teamOneLanesByChamp') or {}
     t2_map = resolved.get('teamTwoLanesByChamp') or {}
+    from ranked_stats import classify_player_archetype
 
     def _patch(rows: list[dict[str, Any]], lmap: dict[int, str]) -> list[dict[str, Any]]:
         patched: list[dict[str, Any]] = []
@@ -1981,7 +1986,13 @@ def apply_authoritative_lanes_to_teams(
             cid = _positive_int(row.get('championId'))
             lane = lmap.get(cid) if cid is not None else None
             if lane and row.get('position') != lane:
-                patched.append({**row, 'position': lane})
+                updated = {**row, 'position': lane}
+                if (
+                    updated.get('status') == 'ok'
+                    and ('recentRoleCounts' in updated or 'recent_role_counts' in updated or 'recentChampCounts' in updated)
+                ):
+                    updated['archetypeTag'] = classify_player_archetype(updated)
+                patched.append(updated)
             else:
                 patched.append(row)
         return patched

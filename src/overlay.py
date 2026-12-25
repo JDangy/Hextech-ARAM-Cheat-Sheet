@@ -1918,7 +1918,10 @@ class Shower:
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
         stats_sig = tuple(
-            tuple((p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
+            tuple((
+                p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
+                p.get('recentWinRate'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+            ) for p in side)
             for side in teams
         )
         key = (owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig)
@@ -1974,7 +1977,10 @@ class Shower:
         if not team_one and not team_two:
             return
         stats_sig = tuple(
-            tuple((p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'), p.get('recentWinRate')) for p in side)
+            tuple((
+                p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
+                p.get('recentWinRate'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+            ) for p in side)
             for side in (team_one, team_two)
         )
         gold_sig = (

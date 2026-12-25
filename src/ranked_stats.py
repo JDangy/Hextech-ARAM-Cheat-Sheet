@@ -63,6 +63,8 @@ _ZERO_PUUID = '00000000-0000-0000-0000-000000000000'
 _VALID_PUUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
 REMAKE_MIN_DURATION_SEC = 240
+PREMADE_REMAKE_MIN_DURATION_SEC = 300
+_NON_STANDARD_TEAM_QUEUES = frozenset((1090, 1100, 1130, 1160, 1700, 1710))
 DEFAULT_MAX_WORKERS = 3
 DEFAULT_SUCCESS_TTL = 600.0
 DEFAULT_NEGATIVE_TTL = 300.0
@@ -229,6 +231,70 @@ def _extract_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | N
     return None
 
 
+def _positive_int(value: Any) -> int | None:
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _extract_participant_team_id(game: dict[str, Any], part: dict[str, Any]) -> int | None:
+    tid = _positive_int(part.get('teamId'))
+    if tid is not None:
+        return tid
+    return _positive_int(game.get('teamId'))
+
+
+def _extract_lane_from_pair(lane_raw: Any, role_raw: Any) -> str | None:
+    lane_u = str(lane_raw or '').strip().upper()
+    role_u = str(role_raw or '').strip().upper()
+    if role_u in ('DUO_SUPPORT', 'SUPPORT', 'UTILITY'):
+        return 'utility'
+    if role_u in ('DUO_CARRY', 'CARRY'):
+        return 'bottom'
+    if lane_u in ('TOP', 'JUNGLE', 'MID', 'MIDDLE', 'UTILITY', 'SUPPORT'):
+        return normalize_lane(lane_u)
+    if lane_u == 'BOTTOM' and role_u == 'SOLO':
+        return 'bottom'
+    return None
+
+
+def _extract_participant_lane(part: dict[str, Any]) -> str | None:
+    """Extract canonical lane (`top`/`jungle`/`middle`/`bottom`/`utility`) from LCU participant payload."""
+    for field in ('teamPosition', 'individualPosition', 'position'):
+        norm = normalize_lane(part.get(field))
+        if norm is not None:
+            return norm
+    timeline = part.get('timeline')
+    if isinstance(timeline, dict):
+        tl_lane = _extract_lane_from_pair(timeline.get('lane'), timeline.get('role'))
+        if tl_lane is not None:
+            return tl_lane
+    return _extract_lane_from_pair(part.get('lane'), part.get('role'))
+
+
+def _normalize_same_team_games(raw: Any) -> tuple[tuple[int, int], ...]:
+    pairs: list[tuple[int, int]] = []
+    seen_gids: set[int] = set()
+    if isinstance(raw, dict):
+        items = raw.items()
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = raw
+    else:
+        return ()
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        gid = _positive_int(item[0])
+        tid = _positive_int(item[1])
+        if gid is not None and tid is not None and gid not in seen_gids:
+            seen_gids.add(gid)
+            pairs.append((gid, tid))
+    return tuple(pairs)
+
+
 def parse_match_history_response(
     raw: Any,
     puuid: str,
@@ -237,7 +303,7 @@ def parse_match_history_response(
     ranked_queues: frozenset[int] = RANKED_QUEUES,
     max_recent: int = 20,
 ) -> dict[str, Any]:
-    """Filter local match history to recent ranked games and compute WR, champ WR, KDA, streak."""
+    """Filter local match history to recent ranked games and compute WR, champ WR, KDA, streak, and social metadata."""
     games_list: list[dict[str, Any]] = []
     if isinstance(raw, dict):
         outer = raw.get('games')
@@ -252,18 +318,40 @@ def parse_match_history_response(
     games_list.sort(key=lambda g: g.get('gameCreation') or 0, reverse=True)
 
     ranked_records: list[dict[str, Any]] = []
+    same_team_games: list[tuple[int, int]] = []
+    seen_same_team_gids: set[int] = set()
+
     for game in games_list:
         qid = game.get('queueId')
-        if qid not in ranked_queues:
-            continue
         duration = game.get('gameDuration')
-        if isinstance(duration, (int, float)) and duration < REMAKE_MIN_DURATION_SEC:
-            continue
         part = _extract_participant(game, puuid)
         if not part:
             continue
         stats = part.get('stats') if isinstance(part.get('stats'), dict) else {}
-        if stats.get('gameEndedInEarlySurrender') is True:
+        early_surrender = stats.get('gameEndedInEarlySurrender') is True
+        gid = _positive_int(game.get('gameId'))
+        tid = _extract_participant_team_id(game, part)
+
+        # Collect valid non-remake (gameId, teamId) pairs for in-memory premade detection (zero extra requests).
+        if (
+            len(same_team_games) < max_recent
+            and qid not in _NON_STANDARD_TEAM_QUEUES
+            and not early_surrender
+            and not (isinstance(duration, (int, float)) and duration < PREMADE_REMAKE_MIN_DURATION_SEC)
+            and gid is not None
+            and tid is not None
+            and gid not in seen_same_team_gids
+        ):
+            seen_same_team_gids.add(gid)
+            same_team_games.append((gid, tid))
+
+        if len(ranked_records) >= max_recent:
+            continue
+        if qid not in ranked_queues:
+            continue
+        if isinstance(duration, (int, float)) and duration < REMAKE_MIN_DURATION_SEC:
+            continue
+        if early_surrender:
             continue
         win = stats.get('win')
         if not isinstance(win, bool):
@@ -272,6 +360,7 @@ def parse_match_history_response(
         deaths = int(stats.get('deaths') or 0)
         assists = int(stats.get('assists') or 0)
         cid = part.get('championId') if type(part.get('championId')) is int else None
+        lane = _extract_participant_lane(part)
         ranked_records.append({
             'win': win,
             'kills': max(0, kills),
@@ -279,19 +368,40 @@ def parse_match_history_response(
             'assists': max(0, assists),
             'championId': cid,
             'queueId': qid,
+            'gameId': gid,
+            'teamId': tid,
+            'gameDuration': duration if isinstance(duration, (int, float)) else None,
+            'lane': lane,
         })
-        if len(ranked_records) >= max_recent:
-            break
 
-    return summarize_ranked_records(ranked_records, champion_id=champion_id)
+    return summarize_ranked_records(
+        ranked_records,
+        champion_id=champion_id,
+        same_team_games=tuple(same_team_games),
+    )
 
 
 def summarize_ranked_records(
     records: list[dict[str, Any]],
     *,
     champion_id: int | None = None,
+    same_team_games: tuple[tuple[int, int], ...] | list[tuple[int, int]] | dict[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Compute recent ranked WR, current-champion WR, avg KDA, and streak from parsed records."""
+    """Compute recent ranked WR, current-champion WR, avg KDA, streak, and role/champ/same-team metadata."""
+    if same_team_games is not None:
+        norm_same_team = _normalize_same_team_games(same_team_games)
+    else:
+        derived_pairs: list[tuple[int, int]] = []
+        for r in records:
+            dur = r.get('gameDuration')
+            if isinstance(dur, (int, float)) and dur < PREMADE_REMAKE_MIN_DURATION_SEC:
+                continue
+            gid = _positive_int(r.get('gameId'))
+            tid = _positive_int(r.get('teamId'))
+            if gid is not None and tid is not None:
+                derived_pairs.append((gid, tid))
+        norm_same_team = _normalize_same_team_games(derived_pairs)
+
     n = len(records)
     if n == 0:
         return {
@@ -308,6 +418,9 @@ def summarize_ranked_records(
             'streakKind': None,
             'streakCount': 0,
             'streakTag': '',
+            'recentSameTeamGames': norm_same_team,
+            'recentRoleCounts': {},
+            'recentChampCounts': {},
             'records': [],
         }
 
@@ -316,6 +429,16 @@ def summarize_ranked_records(
     deaths = sum(r['deaths'] for r in records)
     assists = sum(r['assists'] for r in records)
     kda = round((kills + assists) / max(1, deaths), 2)
+
+    role_counts: dict[str, int] = {}
+    champ_counts: dict[int, int] = {}
+    for r in records:
+        lane = normalize_lane(r.get('lane'))
+        if lane is not None:
+            role_counts[lane] = role_counts.get(lane, 0) + 1
+        rcid = r.get('championId')
+        if type(rcid) is int and rcid > 0:
+            champ_counts[rcid] = champ_counts.get(rcid, 0) + 1
 
     champ_games = 0
     champ_wins = 0
@@ -350,8 +473,253 @@ def summarize_ranked_records(
         'streakKind': streak_kind,
         'streakCount': streak_count,
         'streakTag': streak_tag,
+        'recentSameTeamGames': norm_same_team,
+        'recentRoleCounts': role_counts,
+        'recentChampCounts': champ_counts,
         'records': records,
     }
+
+
+def _player_is_apex_tier(player: dict[str, Any] | None) -> bool:
+    if not isinstance(player, dict):
+        return False
+    for key in ('primaryRank', 'solo', 'flex'):
+        entry = player.get(key)
+        if isinstance(entry, dict):
+            tier = str(entry.get('tier') or '').upper()
+            if tier in APEX_TIERS:
+                return True
+    tier_direct = str(player.get('tier') or '').upper()
+    return tier_direct in APEX_TIERS
+
+
+def _premade_label_for_size(size: int, *, queue_id: int | None = None) -> str:
+    if size < 2:
+        return ''
+    if queue_id == RANKED_SOLO_QUEUE or size == 2:
+        return '双排'
+    if size == 3:
+        return '3黑'
+    if size == 4:
+        return '车队'
+    return '5黑'
+
+
+def detect_team_premades(
+    team_players: list[dict[str, Any]],
+    *,
+    queue_id: int | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Pure in-memory team premade/duo detector using already-fetched `(gameId, teamId)` pairs.
+
+    Anti-false-positive rules:
+      - Only same-team players with `status != 'hidden'` and matching `(gameId, teamId)` are compared.
+        Opposite-team encounters (`teamId` differs) and remakes (`< 300s`) are never counted.
+      - Threshold: `>= 2` shared same-team games below Master; `>= 3` if either player is Master+.
+      - Queue 420 (Solo/Duo): strictly caps parties at 2 via greedy highest-overlap disjoint matching.
+      - Queue 440 (Flex) / other: connected components map to `双排` (2), `3黑` (3), `车队` (4), `5黑` (5).
+      - Distinct groups within the same team get deterministic `groupId` (`1`, `2`, ...) ordered by lowest slot index.
+    """
+    if not isinstance(team_players, list) or len(team_players) < 2:
+        return {}
+
+    game_sets: dict[int, set[tuple[int, int]]] = {}
+    apex_flags: dict[int, bool] = {}
+    for idx, player in enumerate(team_players):
+        if not isinstance(player, dict) or player.get('status') == 'hidden':
+            continue
+        raw_games = player.get('recentSameTeamGames')
+        if raw_games is None:
+            raw_games = player.get('recent_same_team_games')
+        pairs = _normalize_same_team_games(raw_games)
+        if not pairs:
+            continue
+        game_sets[idx] = set(pairs)
+        apex_flags[idx] = _player_is_apex_tier(player)
+
+    valid_indices = sorted(game_sets.keys())
+    if len(valid_indices) < 2:
+        return {}
+
+    adj: dict[int, set[int]] = {i: set() for i in valid_indices}
+    edge_weights: dict[tuple[int, int], int] = {}
+    for pos_a, i in enumerate(valid_indices):
+        set_i = game_sets[i]
+        apex_i = apex_flags[i]
+        for j in valid_indices[pos_a + 1:]:
+            shared = len(set_i & game_sets[j])
+            threshold = 3 if (apex_i or apex_flags[j]) else 2
+            if shared >= threshold:
+                adj[i].add(j)
+                adj[j].add(i)
+                edge_weights[(i, j)] = shared
+
+    if not edge_weights:
+        return {}
+
+    # Connected components with size >= 2
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for node in valid_indices:
+        if node in visited or not adj[node]:
+            continue
+        stack = [node]
+        comp: list[int] = []
+        visited.add(node)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in adj[cur]:
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        if len(comp) >= 2:
+            components.append(sorted(comp))
+
+    groups: list[tuple[list[int], int]] = []
+    for comp in components:
+        if queue_id == RANKED_SOLO_QUEUE and len(comp) > 2:
+            # Solo/Duo hard cap: greedily match highest-overlap disjoint pairs.
+            comp_set = set(comp)
+            cand_edges = [
+                (w, u, v)
+                for (u, v), w in edge_weights.items()
+                if u in comp_set and v in comp_set
+            ]
+            cand_edges.sort(key=lambda item: (-item[0], item[1], item[2]))
+            used: set[int] = set()
+            for w, u, v in cand_edges:
+                if u in used or v in used:
+                    continue
+                used.add(u)
+                used.add(v)
+                groups.append(([u, v], w))
+        else:
+            comp_set = set(comp)
+            max_shared = max(
+                (w for (u, v), w in edge_weights.items() if u in comp_set and v in comp_set),
+                default=2,
+            )
+            groups.append((comp, max_shared))
+
+    groups.sort(key=lambda item: item[0][0])
+    result: dict[int, dict[str, Any]] = {}
+    for gid, (members, shared_cnt) in enumerate(groups, start=1):
+        size = len(members)
+        label = _premade_label_for_size(size, queue_id=queue_id)
+        for member_idx in members:
+            result[member_idx] = {
+                'groupId': gid,
+                'label': label,
+                'size': size,
+                'sharedGames': shared_cnt,
+            }
+    return result
+
+
+def classify_player_archetype(
+    player: dict[str, Any] | None = None,
+    *,
+    recent_ranked_games: int | None = None,
+    current_champion_id: int | None = None,
+    current_champ_games: int | None = None,
+    current_champ_wr: float | None = None,
+    current_lane: str | None = None,
+    recent_role_counts: dict[str, int] | None = None,
+) -> str | None:
+    """Classify a single 2-character tactical archetype tag (`绝活` / `补位` / `首秀` / None).
+
+    Strict priority: `绝活` > `补位` > `首秀`. Privacy-hidden or low-sample (< 8 games) accounts return None.
+    """
+    p = player if isinstance(player, dict) else {}
+    if p.get('status') == 'hidden':
+        return None
+
+    rg_raw = recent_ranked_games
+    if rg_raw is None:
+        rg_raw = p.get('recentGames') if p.get('recentGames') is not None else p.get('recent_ranked_games')
+    rg = int(rg_raw) if isinstance(rg_raw, int) and not isinstance(rg_raw, bool) and rg_raw > 0 else 0
+    if rg < 8:
+        return None
+
+    cid = _positive_int(current_champion_id if current_champion_id is not None else p.get('championId'))
+    champ_counts = p.get('recentChampCounts') if isinstance(p.get('recentChampCounts'), dict) else {}
+    if current_champ_games is not None:
+        cg = max(0, int(current_champ_games))
+        has_champ_context = True
+    elif p.get('champGames') is not None:
+        cg = max(0, int(p.get('champGames') or 0))
+        has_champ_context = cid is not None or cg > 0
+    elif cid is not None and champ_counts:
+        cg = max(0, int(champ_counts.get(cid, 0) or 0))
+        has_champ_context = True
+    else:
+        cg = 0
+        has_champ_context = cid is not None
+
+    cwr = current_champ_wr if current_champ_wr is not None else p.get('champWinRate')
+    if not isinstance(cwr, (int, float)) or isinstance(cwr, bool):
+        cwr = None
+
+    # Priority 1: `绝活` (One-trick / main with solid recent winrate)
+    if has_champ_context and cg > 0 and cwr is not None:
+        share = cg / float(rg)
+        if (
+            (cg >= 5 and share >= 0.40 and cwr >= 0.50)
+            or (cg >= 8 and cwr >= 0.50)
+            or (cg >= 10 and share >= 0.60 and cwr >= 0.48)
+        ):
+            return '绝活'
+
+    # Priority 2: `补位` (Autofill / off-role with authoritative lane known and >= 8 role-tagged games)
+    lane = normalize_lane(current_lane if current_lane is not None else p.get('position'))
+    raw_roles = recent_role_counts
+    if raw_roles is None:
+        raw_roles = p.get('recentRoleCounts')
+        if not isinstance(raw_roles, dict):
+            raw_roles = p.get('recent_role_counts')
+    if lane is not None and isinstance(raw_roles, dict) and raw_roles:
+        norm_roles: dict[str, int] = {}
+        for k, v in raw_roles.items():
+            lk = normalize_lane(k)
+            if lk is not None and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                norm_roles[lk] = norm_roles.get(lk, 0) + v
+        role_total = sum(norm_roles.values())
+        if role_total >= 8:
+            lane_games = norm_roles.get(lane, 0)
+            if lane_games == 0 or (rg >= 15 and lane_games <= 1 and cg == 0):
+                return '补位'
+
+    # Priority 3: `首秀` (On-role or unknown-role player picking a champion with 0 recent ranked games)
+    if has_champ_context and cg == 0:
+        return '首秀'
+
+    return None
+
+
+def annotate_team_social_and_archetype(
+    team_players: list[dict[str, Any]],
+    *,
+    queue_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return shallow copies of team players annotated with premade group & 2-char archetype tag."""
+    if not team_players:
+        return []
+    premades = detect_team_premades(team_players, queue_id=queue_id)
+    out: list[dict[str, Any]] = []
+    for idx, player in enumerate(team_players):
+        if not isinstance(player, dict):
+            continue
+        pm = premades.get(idx)
+        arch = classify_player_archetype(player) if player.get('status') == 'ok' else None
+        out.append({
+            **player,
+            'premadeGroupId': pm['groupId'] if pm else None,
+            'premadeLabel': pm['label'] if pm else '',
+            'premadeSize': pm['size'] if pm else 0,
+            'archetypeTag': arch,
+        })
+    return out
 
 
 def hidden_player_stats(
@@ -390,6 +758,13 @@ def hidden_player_stats(
         'streakKind': None,
         'streakCount': 0,
         'streakTag': '',
+        'recentSameTeamGames': (),
+        'recentRoleCounts': {},
+        'recentChampCounts': {},
+        'premadeGroupId': None,
+        'premadeLabel': '',
+        'premadeSize': 0,
+        'archetypeTag': None,
     }
 
 
@@ -577,8 +952,8 @@ class LocalRankedClient:
         self._last_rediscover: float = float('-inf')
         self.rediscover_interval: float = 5.0
         self._semaphore = threading.Semaphore(self.max_workers)
-        # puuid -> (expires_at, status, ranked_dict, match_records_list)
-        self._puuid_cache: dict[str, tuple[float, str, dict[str, Any], list[dict[str, Any]]]] = {}
+        # puuid -> (expires_at, status, ranked_dict, match_records_list, same_team_games_tuple)
+        self._puuid_cache: dict[str, tuple[float, str, dict[str, Any], list[dict[str, Any]], tuple[tuple[int, int], ...]]] = {}
         # summonerId -> (expires_at, puuid_or_none)
         self._sid_cache: dict[int, tuple[float, str | None]] = {}
         self._backoff_until: float = 0.0
@@ -805,11 +1180,13 @@ class LocalRankedClient:
         status: str,
         ranked: dict[str, dict[str, Any]],
         records: list[dict[str, Any]],
+        same_team_games: tuple[tuple[int, int], ...] = (),
         champion_id: int | None,
         queue_id: int | None,
         slot: int | None,
         side: str | None,
         is_self: bool,
+        position: str | None = None,
     ) -> dict[str, Any]:
         if status != 'ok':
             return hidden_player_stats(
@@ -823,7 +1200,11 @@ class LocalRankedClient:
             primary = flex if (flex and flex.get('tier') != 'NONE') else (solo or flex)
         else:
             primary = solo if (solo and solo.get('tier') != 'NONE') else (flex or solo)
-        summary = summarize_ranked_records(records, champion_id=champion_id)
+        summary = summarize_ranked_records(
+            records,
+            champion_id=champion_id,
+            same_team_games=same_team_games if same_team_games else None,
+        )
         tier_label = format_tier_short(primary) if primary else '未定级'
         has_any_data = bool(
             (primary and (primary.get('tier') != 'NONE' or primary.get('games', 0) > 0))
@@ -834,7 +1215,7 @@ class LocalRankedClient:
                 puuid=puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason='empty',
             )
-        return {
+        out = {
             'status': 'ok',
             'reason': 'ok',
             'displayStatus': '',
@@ -860,7 +1241,17 @@ class LocalRankedClient:
             'streakKind': summary['streakKind'],
             'streakCount': summary['streakCount'],
             'streakTag': summary['streakTag'],
+            'recentSameTeamGames': summary['recentSameTeamGames'],
+            'recentRoleCounts': summary['recentRoleCounts'],
+            'recentChampCounts': summary['recentChampCounts'],
+            'premadeGroupId': None,
+            'premadeLabel': '',
+            'premadeSize': 0,
         }
+        if position:
+            out['position'] = position
+        out['archetypeTag'] = classify_player_archetype(out)
+        return out
 
     def query_player(
         self,
@@ -872,6 +1263,7 @@ class LocalRankedClient:
         slot: int | None = None,
         side: str | None = None,
         is_self: bool = False,
+        position: str | None = None,
     ) -> dict[str, Any]:
         """Query one player's ranked stats with TTL caching and silent degradation."""
         resolved_puuid = puuid if is_valid_puuid(puuid) else None
@@ -887,10 +1279,12 @@ class LocalRankedClient:
         with self._lock:
             cached = self._puuid_cache.get(resolved_puuid)
             if cached and cached[0] > now:
-                _, status, ranked, records = cached
+                _, status, ranked, records, same_team_games = cached
                 return self._assemble_player_stats(
                     puuid=resolved_puuid, status=status, ranked=ranked, records=records,
-                    champion_id=champion_id, queue_id=queue_id, slot=slot, side=side, is_self=is_self,
+                    same_team_games=same_team_games,
+                    champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
+                    is_self=is_self, position=position,
                 )
 
         quoted = urllib.parse.quote(resolved_puuid, safe='-')
@@ -900,7 +1294,7 @@ class LocalRankedClient:
             ttl = self._negative_cache_ttl(r_status)
             if ttl > 0:
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,
@@ -915,7 +1309,7 @@ class LocalRankedClient:
             ttl = self._negative_cache_ttl(eff_code)
             if ttl > 0:
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,
@@ -924,25 +1318,30 @@ class LocalRankedClient:
         ranked = parse_ranked_stats_response(r_data) if r_status == 200 else {}
         summary = (
             parse_match_history_response(m_data, resolved_puuid, champion_id=champion_id)
-            if m_status == 200 else {'records': []}
+            if m_status == 200 else {'records': [], 'recentSameTeamGames': ()}
         )
         records = summary.get('records') or []
+        same_team_games = summary.get('recentSameTeamGames') or ()
         if not ranked and not records and m_status in (403, 404, 429):
             reason = f'http_{m_status}'
             ttl = self._negative_cache_ttl(m_status)
             if ttl > 0:
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [])
+                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], ())
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason,
             )
 
         with self._lock:
-            self._puuid_cache[resolved_puuid] = (self._clock() + self.success_ttl, 'ok', ranked, records)
+            self._puuid_cache[resolved_puuid] = (
+                self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games,
+            )
         return self._assemble_player_stats(
             puuid=resolved_puuid, status='ok', ranked=ranked, records=records,
-            champion_id=champion_id, queue_id=queue_id, slot=slot, side=side, is_self=is_self,
+            same_team_games=same_team_games,
+            champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
+            is_self=is_self, position=position,
         )
 
     def query_players_batch(
@@ -966,6 +1365,7 @@ class LocalRankedClient:
                     slot=p.get('slot'),
                     side=p.get('side'),
                     is_self=bool(p.get('isSelf')),
+                    position=p.get('position'),
                 ): idx
                 for idx, p in enumerate(players)
             }
@@ -984,6 +1384,8 @@ class LocalRankedClient:
                     )
                 if p.get('position') and 'position' not in item:
                     item['position'] = p['position']
+                    if item.get('status') == 'ok':
+                        item['archetypeTag'] = classify_player_archetype(item)
                 if p.get('positionSource') and 'positionSource' not in item:
                     item['positionSource'] = p['positionSource']
                 results[idx] = item
@@ -1001,6 +1403,7 @@ class LocalRankedClient:
         if extracted['anonymous']:
             return {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}
         allies = self.query_players_batch(extracted['players'], queue_id=queue_id)
+        allies = annotate_team_social_and_archetype(allies, queue_id=queue_id)
         return {
             'phase': 'champ_select',
             'queueId': queue_id,
@@ -1027,8 +1430,15 @@ class LocalRankedClient:
         )
         qid = extracted['queueId']
         batch = self.query_players_batch(extracted['players'], queue_id=qid)
-        team_one = [row for row in batch if row.get('side') == 'teamOne']
-        team_two = [row for row in batch if row.get('side') == 'teamTwo']
+        team_one = annotate_team_social_and_archetype(
+            [row for row in batch if row.get('side') == 'teamOne'],
+            queue_id=qid,
+        )
+        team_two = annotate_team_social_and_archetype(
+            [row for row in batch if row.get('side') == 'teamTwo'],
+            queue_id=qid,
+        )
+        all_rows = team_one + team_two
         return {
             'phase': 'match',
             'queueId': qid,
@@ -1037,7 +1447,7 @@ class LocalRankedClient:
             'teamTwo': team_two,
             'byChampionId': {
                 int(row['championId']): row
-                for row in batch
+                for row in all_rows
                 if type(row.get('championId')) is int and row['championId'] > 0
             },
         }

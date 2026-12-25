@@ -91,13 +91,43 @@ _LOAD_STREAK_WIN = (118, 218, 188, 255)
 _LOAD_STREAK_LOSS = (228, 136, 130, 255)
 _LOAD_SELF_GOLD = (246, 218, 148, 255)
 
+# Harmonized low-saturation premade group palette: (text_rgba, border_rgba, fill_rgba)
+PREMADE_GROUP_STYLES: tuple[
+    tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]],
+    ...,
+] = (
+    # Group 1: Warm Antique Gold #E6C472
+    ((230, 196, 114, 255), (230, 196, 114, 196), (42, 33, 16, 174)),
+    # Group 2: Hextech Cyan #58C7D4
+    ((88, 199, 212, 255), (88, 199, 212, 196), (14, 38, 44, 174)),
+    # Group 3+: Soft Wisteria #B99BE0
+    ((185, 155, 224, 255), (185, 155, 224, 196), (32, 24, 44, 174)),
+)
+ARCHETYPE_TAG_COLORS: dict[str, tuple[int, int, int, int]] = {
+    '绝活': (234, 201, 120, 255),  # Warm gilded gold
+    '补位': (224, 164, 90, 255),   # Muted amber
+    '首秀': (226, 146, 142, 255),  # Soft coral-rose
+}
+
+
+def premade_group_style(
+    group_id: int | None,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]:
+    idx = (max(1, int(group_id)) - 1) if isinstance(group_id, int) and group_id > 0 else 0
+    return PREMADE_GROUP_STYLES[idx % len(PREMADE_GROUP_STYLES)]
+
+
+def archetype_tag_color(tag: str | None) -> tuple[int, int, int, int]:
+    return ARCHETYPE_TAG_COLORS.get(str(tag or '').strip(), HEX_IVORY)
+
+
 # Loading card geometry — 100% aligned with loading_card_readings.py (4K 3840x2160 reference).
 LOAD_CENTERS = (730, 1322, 1915, 2505, 3097)
 LOAD_ROW_TOPS = (885, 1932)
 LOAD_READOUT_OFFSET = 158
-LOAD_READOUT_WIDTH = 160
-LOAD_LINE1_MAX_WIDTH = 142
-LOAD_LINE2_MAX_WIDTH = 154
+LOAD_READOUT_WIDTH = 168
+LOAD_LINE1_MAX_WIDTH = 160
+LOAD_LINE2_MAX_WIDTH = 162
 LOAD_READOUT_HEIGHT = 74
 # Backward-compatible aliases
 _LOAD_CENTERS = LOAD_CENTERS
@@ -153,18 +183,53 @@ def format_loading_tier(player: dict[str, Any] | None) -> str:
     return raw or '未定级'
 
 
+def format_loading_tier_compact(player: dict[str, Any] | None) -> str:
+    """Format compact primary tier for loading readout (e.g. '翡I 62', '钻IV 28', '大师 145', '隐藏/暂无')."""
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return '隐藏/暂无'
+    primary = player.get('primaryRank') or {}
+    if isinstance(primary, dict):
+        tier = str(primary.get('tier') or '').upper()
+        if tier and tier not in ('NONE', 'UNRANKED'):
+            short_zh = _TIER_SHORT_ZH.get(tier, tier)
+            div = '' if tier in _APEX_TIERS else str(primary.get('division') or '').upper()
+            if div in ('NA', 'NONE'):
+                div = ''
+            lp = primary.get('lp')
+            if not isinstance(lp, int):
+                lp = primary.get('leaguePoints')
+            if isinstance(lp, int) and lp >= 0:
+                return f'{short_zh}{div} {lp}'
+            return f'{short_zh}{div}'
+    raw = format_loading_tier(player)
+    for full_zh, short_zh in (('黑铁', '铁'), ('青铜', '铜'), ('白银', '银'), ('黄金', '黄'),
+                              ('铂金', '铂'), ('翡翠', '翡'), ('钻石', '钻')):
+        if raw.startswith(full_zh):
+            return short_zh + raw[len(full_zh):]
+    return raw
+
+
 def format_loading_subline_parts(player: dict[str, Any] | None) -> list[tuple[str, tuple[int, int, int, int]]]:
-    """Return colored (text, rgba) segments for loading card secondary line."""
+    """Return colored (text, rgba) segments for loading card secondary line.
+
+    Prioritizes the 2-char player archetype tag (`绝活` / `补位` / `首秀`) beside winrate;
+    falls back to streak or KDA when no archetype tag applies.
+    """
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return []
     primary = player.get('primaryRank') or {}
     wr = primary.get('winRate') if isinstance(primary, dict) and primary.get('games', 0) > 0 else player.get('recentWinRate')
+    archetype = str(player.get('archetypeTag') or '').strip()
+    if archetype not in ARCHETYPE_TAG_COLORS:
+        archetype = ''
     streak = str(player.get('streakTag') or '').strip()
     kda = player.get('kda')
 
     wr_part = (f'{wr * 100:.0f}%', _loading_wr_color(wr)) if isinstance(wr, (int, float)) else None
     tail_part: tuple[str, tuple[int, int, int, int]] | None = None
-    if streak:
+    if archetype:
+        tail_part = (archetype, archetype_tag_color(archetype))
+    elif streak:
         tail_col = _LOAD_STREAK_WIN if '连胜' in streak else (_LOAD_STREAK_LOSS if '连败' in streak else _LOAD_KDA_INK)
         tail_part = (streak, tail_col)
     elif isinstance(kda, (int, float)):
@@ -292,6 +357,104 @@ def _fit_mixed_size(
     return lo, clipped
 
 
+def _draw_loading_headline(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    player: dict[str, Any],
+    tier_col: tuple[int, int, int, int],
+    max_width: float,
+    start_size: int,
+    min_size: int,
+    *,
+    scale: float,
+    stroke: int = 1,
+) -> None:
+    """Draw loading-card line 1: compact tier + optional group-colored premade tag with strict width fit."""
+    compact_tier = format_loading_tier_compact(player)
+    premade_label = str(player.get('premadeLabel') or '').strip()
+    premade_gid = player.get('premadeGroupId')
+    if not premade_label:
+        t_sz, t_fitted = _fit_mixed_size(compact_tier, max_width, start_size, min_size, bold=True, stroke=stroke)
+        hx.draw_mixed_text(
+            draw, cx, cy, t_fitted, t_sz, tier_col,
+            bold=True, numeric_ascii=True, align='center',
+            stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+        )
+        return
+
+    pm_col = premade_group_style(premade_gid)[0]
+    limit = max(8.0, float(max_width) - 2.0 * stroke)
+    hi = max(9, int(start_size))
+    lo = max(9, min(hi, int(min_size)))
+    dot_r = max(1.6, 2.2 * scale)
+    dot_gap = max(1.6, 2.2 * scale)
+    mid_gap = max(4.5, 7.2 * scale)
+
+    tier_variants = [compact_tier]
+    if ' ' in compact_tier:
+        no_space = compact_tier.replace(' ', '')
+        if no_space != compact_tier:
+            tier_variants.append(no_space)
+        head_only = compact_tier.split()[0]
+        if head_only and head_only not in tier_variants:
+            tier_variants.append(head_only)
+
+    chosen_tier = tier_variants[-1]
+    chosen_sz = lo
+    chosen_pm_sz = max(9, lo - 1)
+    chosen_gap = max(3.5, mid_gap * 0.72)
+    found = False
+    for tv in tier_variants:
+        for sz in range(hi, lo - 1, -1):
+            pm_sz = max(9, sz - 1)
+            for gap_try in (mid_gap, max(3.5, mid_gap * 0.72)):
+                tw = hx.measure_mixed(tv, sz, bold=True, numeric_ascii=True)
+                pw = (2.0 * dot_r) + dot_gap + hx.measure_mixed(premade_label, pm_sz, bold=True, numeric_ascii=True)
+                if tw + gap_try + pw <= limit:
+                    chosen_tier = tv
+                    chosen_sz = sz
+                    chosen_pm_sz = pm_sz
+                    chosen_gap = gap_try
+                    found = True
+                    break
+            if found:
+                break
+        if found:
+            break
+
+    tw = hx.measure_mixed(chosen_tier, chosen_sz, bold=True, numeric_ascii=True)
+    pm_tw = hx.measure_mixed(premade_label, chosen_pm_sz, bold=True, numeric_ascii=True)
+    pw = (2.0 * dot_r) + dot_gap + pm_tw
+    total_w = tw + chosen_gap + pw
+    if total_w > limit:
+        # Extreme narrow safety fallback: clip tier while preserving premade tag intact.
+        rem = max(8.0, limit - chosen_gap - pw)
+        chosen_tier = hx.fit_mixed_text(chosen_tier, rem, chosen_sz, bold=True, numeric_ascii=True)
+        tw = hx.measure_mixed(chosen_tier, chosen_sz, bold=True, numeric_ascii=True)
+        total_w = tw + chosen_gap + pw
+
+    x0 = cx - total_w / 2.0
+    adv = hx.draw_mixed_text(
+        draw, x0, cy, chosen_tier, chosen_sz, tier_col,
+        bold=True, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+    )
+    dot_cx = x0 + adv + chosen_gap + dot_r
+    # Tiny dark-haloed group dot to instantly link premade pairs/groups by color
+    draw.ellipse(
+        (dot_cx - dot_r - 1, cy - dot_r - 1, dot_cx + dot_r + 1, cy + dot_r + 1),
+        fill=_LOAD_STROKE,
+    )
+    draw.ellipse(
+        (dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r),
+        fill=pm_col,
+    )
+    hx.draw_mixed_text(
+        draw, dot_cx + dot_r + dot_gap, cy, premade_label, chosen_pm_sz, pm_col,
+        bold=True, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+    )
+
+
 def _draw_centered_segments(
     draw: ImageDraw.ImageDraw,
     cx: float,
@@ -303,33 +466,51 @@ def _draw_centered_segments(
     *,
     bold: bool = True,
     stroke: int = 1,
+    extra_candidates: list[list[tuple[str, tuple[int, int, int, int]]]] | None = None,
+    extra_min_size: int | None = None,
 ) -> None:
     if not segments:
         return
     limit = max(8.0, float(max_width) - 2.0 * stroke)
-
-    candidates: list[list[tuple[str, tuple[int, int, int, int]]]] = [segments]
-    if len(segments) == 3 and segments[1][0] == ' · ':
-        candidates.append([segments[0], ('·', segments[1][1]), segments[2]])
-        if segments[2][0].endswith('KDA'):
-            candidates.append([segments[0], ('·', segments[1][1]), (segments[2][0][:-2], segments[2][1])])
-        candidates.append([segments[0]])
-
-    chosen_segs = candidates[-1]
-    chosen_sz = max(9, int(min_size))
     hi = max(9, int(start_size))
     lo = max(9, min(hi, int(min_size)))
-    found = False
-    for cand in candidates:
-        full = ''.join(t for t, _ in cand)
-        for sz in range(hi, lo - 1, -1):
-            if hx.measure_mixed(full, sz, bold=bold, numeric_ascii=True) <= limit:
-                chosen_segs = cand
-                chosen_sz = sz
-                found = True
+
+    chosen_segs: list[tuple[str, tuple[int, int, int, int]]] | None = None
+    chosen_sz = lo
+
+    # Optional spacious layout candidates (e.g. `59% 绝活 4连胜`) tried ONLY above `extra_min_size`
+    if extra_candidates:
+        ex_lo = max(lo, int(extra_min_size)) if extra_min_size is not None else lo
+        for cand in extra_candidates:
+            full = ''.join(t for t, _ in cand)
+            for sz in range(hi, ex_lo - 1, -1):
+                if hx.measure_mixed(full, sz, bold=bold, numeric_ascii=True) <= limit:
+                    chosen_segs = cand
+                    chosen_sz = sz
+                    break
+            if chosen_segs is not None:
                 break
-        if found:
-            break
+
+    if chosen_segs is None:
+        candidates: list[list[tuple[str, tuple[int, int, int, int]]]] = [segments]
+        if len(segments) == 3 and segments[1][0] == ' · ':
+            candidates.append([segments[0], ('·', segments[1][1]), segments[2]])
+            if segments[2][0].endswith('KDA'):
+                candidates.append([segments[0], ('·', segments[1][1]), (segments[2][0][:-2], segments[2][1])])
+            candidates.append([segments[0]])
+
+        chosen_segs = candidates[-1]
+        for cand in candidates:
+            full = ''.join(t for t, _ in cand)
+            found = False
+            for sz in range(hi, lo - 1, -1):
+                if hx.measure_mixed(full, sz, bold=bold, numeric_ascii=True) <= limit:
+                    chosen_segs = cand
+                    chosen_sz = sz
+                    found = True
+                    break
+            if found:
+                break
 
     total_w = sum(hx.measure_mixed(t, chosen_sz, bold=bold, numeric_ascii=True) for t, _ in chosen_segs)
     if total_w <= 0:
@@ -409,7 +590,6 @@ def render_loading_ranked_row(
                 stroke_width=stroke, stroke_fill=_LOAD_STROKE,
             )
         else:
-            tier_txt = format_loading_tier(player)
             sub_parts = format_loading_subline_parts(player)
             primary = player.get('primaryRank') or {}
             tier_key = str(primary.get('tier') or 'NONE').upper() if isinstance(primary, dict) else 'NONE'
@@ -418,25 +598,39 @@ def render_loading_ranked_row(
             else:
                 t_col = tier_color(player)
 
-            t_sz, t_fitted = _fit_mixed_size(tier_txt, max_w1, size1_hi, size1_lo, bold=True, stroke=stroke)
+            # Optional spacious 3-segment line 2 (`59% 绝活 4连胜`) ONLY when room allows without cramping.
+            extra_sub: list[list[tuple[str, tuple[int, int, int, int]]]] | None = None
+            arch_tag = str(player.get('archetypeTag') or '').strip()
+            streak_tag = str(player.get('streakTag') or '').strip()
+            if arch_tag in ARCHETYPE_TAG_COLORS and streak_tag and len(sub_parts) == 3:
+                s_col = (
+                    _LOAD_STREAK_WIN if '连胜' in streak_tag
+                    else (_LOAD_STREAK_LOSS if '连败' in streak_tag else _LOAD_KDA_INK)
+                )
+                extra_sub = [
+                    [sub_parts[0], (' ', _LOAD_DOT_INK), sub_parts[2], (' ', _LOAD_DOT_INK), (streak_tag, s_col)],
+                ]
+
             if sub_parts:
                 cy1 = round(20 * scale)
                 cy2 = round(53 * scale)
                 if cy2 - cy1 < 12:
                     cy1 = max(6, round(cell_h * 0.27))
                     cy2 = min(cell_h - 6, round(cell_h * 0.74))
-                hx.draw_mixed_text(
-                    cdraw, cx, cy1, t_fitted, t_sz, t_col,
-                    bold=True, numeric_ascii=True, align='center',
-                    stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+                _draw_loading_headline(
+                    cdraw, cx, cy1, player, t_col, max_w1, size1_hi, size1_lo,
+                    scale=scale, stroke=stroke,
                 )
-                _draw_centered_segments(cdraw, cx, cy2, sub_parts, max_w2, size2_hi, size2_lo,
-                                        bold=True, stroke=stroke)
+                _draw_centered_segments(
+                    cdraw, cx, cy2, sub_parts, max_w2, size2_hi, size2_lo,
+                    bold=True, stroke=stroke,
+                    extra_candidates=extra_sub,
+                    extra_min_size=max(9, round(19 * scale)),
+                )
             else:
-                hx.draw_mixed_text(
-                    cdraw, cx, cell_h * 0.5, t_fitted, t_sz, t_col,
-                    bold=True, numeric_ascii=True, align='center',
-                    stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+                _draw_loading_headline(
+                    cdraw, cx, cell_h * 0.5, player, t_col, max_w1, size1_hi, size1_lo,
+                    scale=scale, stroke=stroke,
                 )
 
         paste_x = centers[idx] - offset_x - cell_w // 2 - strip_left
@@ -655,6 +849,145 @@ def _draw_axis_gold_bar(
     draw.rectangle((ex, y0, ex + 1, y0 + h - 1), fill=(rgb[0], rgb[1], rgb[2], min(225, max_alpha + 110)))
 
 
+def _draw_tab_premade_pill(
+    img: Image.Image,
+    x0: float,
+    cy: float,
+    width: float,
+    height: float,
+    label: str,
+    group_id: int | None,
+    font_size: int,
+    scale: float,
+) -> None:
+    """Draw a restrained group-colored premade micro-capsule with a crisp matching dot."""
+    text_col, border_col, fill_col = premade_group_style(group_id)
+    rx0 = round(x0)
+    ry0 = round(cy - height / 2.0)
+    rx1 = round(x0 + width)
+    ry1 = round(cy + height / 2.0)
+    radius = max(3, round(4.0 * scale))
+
+    overlay = Image.new('RGBA', (max(1, rx1 - rx0 + 1), max(1, ry1 - ry0 + 1)), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    odraw.rounded_rectangle(
+        (0, 0, rx1 - rx0, ry1 - ry0),
+        radius=radius,
+        fill=fill_col,
+        outline=border_col,
+        width=1,
+    )
+    img.alpha_composite(overlay, (rx0, ry0))
+
+    draw = ImageDraw.Draw(img)
+    pad_x = max(4.0, 5.2 * scale)
+    dot_r = max(1.8, 2.3 * scale)
+    dot_gap = max(3.0, 3.6 * scale)
+    dot_cx = x0 + pad_x + dot_r
+    draw.ellipse((dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r), fill=text_col)
+    hx.draw_mixed_text(
+        draw,
+        dot_cx + dot_r + dot_gap,
+        cy,
+        label,
+        font_size,
+        text_col,
+        bold=True,
+        numeric_ascii=True,
+        stroke_width=1,
+        stroke_fill=hx.TEXT_SHADOW,
+    )
+
+
+def _draw_tab_tag_channel(
+    img: Image.Image,
+    *,
+    anchor_x: float,
+    cy: float,
+    avail_width: float,
+    align_right: bool,
+    premade_label: str,
+    premade_gid: int | None,
+    archetype_tag: str,
+    streak_tag: str,
+    scale: float,
+) -> None:
+    """Render premade pill + 2-char archetype micro-tag + streak tag inside the Tab tag channel.
+
+    Uses exact mixed-font pixel-width budgeting so badges never collide with `KDA · 英雄` or
+    the center-axis equipment bars. Premade pills share a fixed vertical rail for instant group pairing.
+    """
+    if avail_width < max(16.0, 20.0 * scale):
+        return
+
+    pm_lbl = premade_label.strip()
+    arch_lbl = archetype_tag.strip() if archetype_tag.strip() in ARCHETYPE_TAG_COLORS else ''
+    st_lbl = streak_tag.strip()
+    if not (pm_lbl or arch_lbl or st_lbl):
+        return
+
+    pm_sz = max(9, round(10.8 * scale))
+    arch_sz = max(9, round(11.6 * scale))
+    st_sz = max(9, round(11.6 * scale))
+    pm_h = max(14.0, 17.5 * scale)
+    pad_x = max(4.0, 5.2 * scale)
+    dot_r = max(1.8, 2.3 * scale)
+    dot_gap = max(3.0, 3.6 * scale)
+
+    items: list[tuple[str, float, dict[str, Any]]] = []
+    if pm_lbl:
+        pm_tw = hx.measure_mixed(pm_lbl, pm_sz, bold=True, numeric_ascii=True)
+        pm_w = pad_x + 2.0 * dot_r + dot_gap + pm_tw + pad_x
+        items.append(('premade', pm_w, {'label': pm_lbl, 'gid': premade_gid, 'sz': pm_sz, 'h': pm_h}))
+    if arch_lbl:
+        arch_w = hx.measure_mixed(arch_lbl, arch_sz, bold=True, numeric_ascii=True)
+        items.append(('archetype', arch_w, {'label': arch_lbl, 'sz': arch_sz, 'col': archetype_tag_color(arch_lbl)}))
+    if st_lbl:
+        st_w = hx.measure_mixed(st_lbl, st_sz, bold=True, numeric_ascii=True)
+        st_col = hx.SEM_TEAL if '连胜' in st_lbl else hx.SEM_NEG
+        items.append(('streak', st_w, {'label': st_lbl, 'sz': st_sz, 'col': st_col}))
+
+    def _fit_items(cand: list[tuple[str, float, dict[str, Any]]]) -> float | None:
+        if not cand:
+            return None
+        w_sum = sum(w for _, w, _ in cand)
+        for gap_try in (max(4.5, 6.5 * scale), max(3.0, 4.0 * scale)):
+            if w_sum + gap_try * (len(cand) - 1) <= avail_width:
+                return gap_try
+        return None
+
+    # Priority: preserve premade + archetype first; drop streak only if extreme narrow width forces it.
+    chosen = items
+    gap = _fit_items(chosen)
+    if gap is None and any(k == 'streak' for k, _, _ in chosen):
+        chosen = [it for it in chosen if it[0] != 'streak']
+        gap = _fit_items(chosen)
+    if gap is None and len(chosen) > 1:
+        chosen = chosen[:1]
+        gap = _fit_items(chosen)
+    if gap is None or not chosen:
+        return
+
+    cur_x = float(anchor_x)
+    for kind, item_w, meta in chosen:
+        item_x0 = (cur_x - item_w) if align_right else cur_x
+        if kind == 'premade':
+            _draw_tab_premade_pill(
+                img, item_x0, cy, item_w, meta['h'],
+                meta['label'], meta['gid'], meta['sz'], scale,
+            )
+        else:
+            draw = ImageDraw.Draw(img)
+            hx.draw_mixed_text(
+                draw, item_x0, cy, meta['label'], meta['sz'], meta['col'],
+                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+            )
+        if align_right:
+            cur_x = item_x0 - gap
+        else:
+            cur_x = item_x0 + item_w + gap
+
+
 def _draw_team_gold_progress_bar(
     image: Image.Image,
     x0: int,
@@ -834,15 +1167,15 @@ def render_tab_ranked_board(
 
     # Quiet subtle column headers on outer wings to decode denoised numeric columns at a glance
     hint_y = px(34)
-    hx.draw_mixed_text(draw, safe_l + px(36), hint_y, '段位', col_hint_sz, hint_col)
-    hx.draw_mixed_text(draw, safe_l + px(112), hint_y, '胜率', col_hint_sz, hint_col)
-    hx.draw_mixed_text(draw, safe_l + px(198), hint_y, 'KDA · 英雄', col_hint_sz, hint_col)
+    hx.draw_mixed_text(draw, safe_l + px(34), hint_y, '段位', col_hint_sz, hint_col)
+    hx.draw_mixed_text(draw, safe_l + px(106), hint_y, '胜率', col_hint_sz, hint_col)
+    hx.draw_mixed_text(draw, safe_l + px(184), hint_y, 'KDA · 英雄', col_hint_sz, hint_col)
     if has_gold:
         hx.draw_mixed_text(draw, mid_x - px(96), hint_y, '装备价值', col_hint_sz, (*hx.GOLD_ANTIQUE, 195), align='right')
         hx.draw_mixed_text(draw, mid_x + px(96), hint_y, '装备价值', col_hint_sz, (*hx.GOLD_ANTIQUE, 195), align='left')
-    hx.draw_mixed_text(draw, safe_r - px(198), hint_y, 'KDA · 英雄', col_hint_sz, hint_col, align='right')
-    hx.draw_mixed_text(draw, safe_r - px(112), hint_y, '胜率', col_hint_sz, hint_col, align='right')
-    hx.draw_mixed_text(draw, safe_r - px(36), hint_y, '段位', col_hint_sz, hint_col, align='right')
+    hx.draw_mixed_text(draw, safe_r - px(184), hint_y, 'KDA · 英雄', col_hint_sz, hint_col, align='right')
+    hx.draw_mixed_text(draw, safe_r - px(106), hint_y, '胜率', col_hint_sz, hint_col, align='right')
+    hx.draw_mixed_text(draw, safe_r - px(34), hint_y, '段位', col_hint_sz, hint_col, align='right')
 
     # Clean 1px header hairline separator
     hx.draw_arch_hline(img, safe_l - px(18), safe_r + px(18), top_h, color=hx.GOLD_ANTIQUE, alpha=105, feather=px(30))
@@ -883,7 +1216,7 @@ def render_tab_ranked_board(
     axis_diff_sz = max(10, px(13.2))
     avatar_sz = max(18, px(26))
     ring_w = max(1, round(1.5 * s))
-    max_bar_w = px(108)
+    max_bar_w = px(104)
 
     for idx in range(5):
         ry = y0 + idx * row_h
@@ -936,7 +1269,7 @@ def render_tab_ranked_board(
                     stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
 
-            tier_x = safe_l + px(36)
+            tier_x = safe_l + px(34)
             if p_blue.get('status') != 'ok':
                 hx.draw_mixed_text(
                     draw, tier_x, cy, '隐藏', tier_sz, (148, 152, 158, 210),
@@ -952,17 +1285,20 @@ def render_tab_ranked_board(
                 primary = p_blue.get('primaryRank') or {}
                 wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_blue.get('recentWinRate')
                 games_n = primary.get('games') or p_blue.get('recentGames') or 0
-                wr_x = safe_l + px(112)
+                wr_x = safe_l + px(106)
+                wr_end_x = float(wr_x + px(48))
                 if wr is not None:
                     w_adv = hx.draw_mixed_text(
                         draw, wr_x, cy, f'{wr * 100:.0f}%', wr_sz, wr_color(wr),
                         bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                     )
+                    wr_end_x = wr_x + w_adv
                     if games_n > 0:
-                        hx.draw_mixed_text(
+                        g_adv = hx.draw_mixed_text(
                             draw, wr_x + w_adv + px(3), cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
                             bold=False, numeric_ascii=True,
                         )
+                        wr_end_x = wr_x + w_adv + px(3) + g_adv
                 else:
                     hx.draw_mixed_text(draw, wr_x, cy, '—', tier_sz, HEX_MUTED)
 
@@ -975,21 +1311,31 @@ def render_tab_ranked_board(
                     meta_parts.append(f'{kda:.1f}')
                 if champ_g > 0 and isinstance(champ_wr, (int, float)):
                     meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
+                meta_x = safe_l + px(184)
+                meta_end_x = wr_end_x
                 if meta_parts:
-                    hx.draw_mixed_text(
-                        draw, safe_l + px(198), cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
+                    meta_w = hx.draw_mixed_text(
+                        draw, meta_x, cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
                         bold=False, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                     )
+                    meta_end_x = meta_x + meta_w
 
-                # 4. Streak Tag
-                streak = str(p_blue.get('streakTag') or '').strip()
-                if streak:
-                    s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
-                    hx.draw_mixed_text(
-                        draw, axis_l - px(118), cy, streak, streak_sz, s_col,
-                        bold=True, numeric_ascii=True, align='right',
-                        stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                    )
+                # 4. Tag Channel: Premade Pill + 2-char Archetype Micro-tag + Streak (collision-guarded)
+                tag_anchor_x = (axis_l - px(110)) if has_gold else (mid_x - px(14))
+                avail_tag_w = max(0.0, tag_anchor_x - (meta_end_x + px(7)))
+                _draw_tab_tag_channel(
+                    img,
+                    anchor_x=tag_anchor_x,
+                    cy=cy,
+                    avail_width=avail_tag_w,
+                    align_right=True,
+                    premade_label=str(p_blue.get('premadeLabel') or ''),
+                    premade_gid=p_blue.get('premadeGroupId'),
+                    archetype_tag=str(p_blue.get('archetypeTag') or ''),
+                    streak_tag=str(p_blue.get('streakTag') or ''),
+                    scale=s,
+                )
+                draw = ImageDraw.Draw(img)
 
         # --- RED SIDE (Exact Mirror: Center Axis -> Right) ---
         red_g: int | None = None
@@ -1031,7 +1377,7 @@ def render_tab_ranked_board(
                     stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
 
-            tier_rx = safe_r - px(36)
+            tier_rx = safe_r - px(34)
             if p_red.get('status') != 'ok':
                 hx.draw_mixed_text(
                     draw, tier_rx, cy, '隐藏', tier_sz, (148, 152, 158, 210),
@@ -1043,11 +1389,12 @@ def render_tab_ranked_board(
                     draw, tier_rx, cy, _format_tab_tier(p_red), tier_sz, tier_color(p_red),
                     bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
-                # 2. Winrate + (games) (mirrored, right-aligned to `safe_r - 112`)
+                # 2. Winrate + (games) (mirrored, right-aligned to `safe_r - 106`)
                 primary = p_red.get('primaryRank') or {}
                 wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_red.get('recentWinRate')
                 games_n = primary.get('games') or p_red.get('recentGames') or 0
-                wr_rx = safe_r - px(112)
+                wr_rx = safe_r - px(106)
+                wr_left_x = float(wr_rx - px(48))
                 if wr is not None:
                     g_adv = 0.0
                     if games_n > 0:
@@ -1055,10 +1402,11 @@ def render_tab_ranked_board(
                             draw, wr_rx, cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
                             bold=False, numeric_ascii=True, align='right',
                         ) + px(3)
-                    hx.draw_mixed_text(
+                    w_adv = hx.draw_mixed_text(
                         draw, wr_rx - g_adv, cy, f'{wr * 100:.0f}%', wr_sz, wr_color(wr),
                         bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                     )
+                    wr_left_x = wr_rx - g_adv - w_adv
                 else:
                     hx.draw_mixed_text(draw, wr_rx, cy, '—', tier_sz, HEX_MUTED, align='right')
 
@@ -1071,21 +1419,31 @@ def render_tab_ranked_board(
                     meta_parts.append(f'{kda:.1f}')
                 if champ_g > 0 and isinstance(champ_wr, (int, float)):
                     meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
+                meta_rx = safe_r - px(184)
+                meta_left_x = wr_left_x
                 if meta_parts:
-                    hx.draw_mixed_text(
-                        draw, safe_r - px(198), cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
+                    meta_w = hx.draw_mixed_text(
+                        draw, meta_rx, cy, ' · '.join(meta_parts), kda_sz, hx.TEXT_SECONDARY,
                         bold=False, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                     )
+                    meta_left_x = meta_rx - meta_w
 
-                # 4. Streak Tag (left-aligned outward from gold bar)
-                streak = str(p_red.get('streakTag') or '').strip()
-                if streak:
-                    s_col = hx.SEM_TEAL if '连胜' in streak else hx.SEM_NEG
-                    hx.draw_mixed_text(
-                        draw, axis_r + px(118), cy, streak, streak_sz, s_col,
-                        bold=True, numeric_ascii=True, align='left',
-                        stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-                    )
+                # 4. Tag Channel: Premade Pill + 2-char Archetype Micro-tag + Streak (mirrored, collision-guarded)
+                tag_anchor_x = (axis_r + px(110)) if has_gold else (mid_x + px(14))
+                avail_tag_w = max(0.0, (meta_left_x - px(7)) - tag_anchor_x)
+                _draw_tab_tag_channel(
+                    img,
+                    anchor_x=tag_anchor_x,
+                    cy=cy,
+                    avail_width=avail_tag_w,
+                    align_right=False,
+                    premade_label=str(p_red.get('premadeLabel') or ''),
+                    premade_gid=p_red.get('premadeGroupId'),
+                    archetype_tag=str(p_red.get('archetypeTag') or ''),
+                    streak_tag=str(p_red.get('streakTag') or ''),
+                    scale=s,
+                )
+                draw = ImageDraw.Draw(img)
 
         # --- CENTER AXIS: Per-Lane Equipment Gold Diff (`◀ +1.2k` / `+0.4k ▶` / `—`) ---
         if has_gold and blue_g is not None and red_g is not None:
