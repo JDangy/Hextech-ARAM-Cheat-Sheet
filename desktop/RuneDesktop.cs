@@ -449,7 +449,7 @@ internal sealed class AssistantWindow : Form {
     DateTime nextRankedSyncPoll = DateTime.MinValue;
     bool previewWasActive;
     bool rankedSnapshotStale;
-    string rankedSnapshotQuickLabel;
+    string rankedSnapshotPatch;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
     readonly ToolTip tips;
@@ -534,10 +534,7 @@ internal sealed class AssistantWindow : Form {
             ShowChoiceSettings(ReadShortcutSettings());
         };
         skin.NavRankedPreview.Click += async delegate {
-            await RefreshRankedDataStatus(false);
-        };
-        skin.RankedRefreshStatus.Click += async delegate {
-            await RefreshRankedDataStatus(true);
+            await RefreshRankedDataStatus();
         };
         skin.RankedClearLedger.Click += async delegate {
             await ClearRankedLedger();
@@ -546,13 +543,13 @@ internal sealed class AssistantWindow : Form {
             await ToggleRankedSync();
         };
         skin.PreviewRankedBp.Click += delegate {
-            TriggerRankedPreview("bp", "BP 四面外侧（含下拉/符文/天敌 Ban）");
+            TriggerRankedPreview("bp", "选人界面");
         };
         skin.PreviewRankedLoading.Click += delegate {
-            TriggerRankedPreview("loading", "10 人加载页（原生头像左侧无框）");
+            TriggerRankedPreview("loading", "加载界面");
         };
         skin.PreviewRankedIngame.Click += delegate {
-            TriggerRankedPreview("ingame", "Tab 战绩横幅 + ~ 对线速查卡");
+            TriggerRankedPreview("ingame", "局内界面");
         };
         skin.PreviewRankedStop.Click += delegate {
             TriggerRankedPreview("none", null);
@@ -640,8 +637,7 @@ internal sealed class AssistantWindow : Form {
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
         rankedLedgerEnabled = ReadShortcutSettings().rankedLedger;
-        rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
-        skin.SetRankedLiveMonitor("等待服务就绪", "检测中…", rankedSnapshotQuickLabel, "未开启", false, rankedSnapshotStale);
+        rankedSnapshotPatch = QuickRankedSnapshotPatch();
     }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
@@ -901,8 +897,6 @@ internal sealed class AssistantWindow : Form {
             confirmedQueueId=null;
             skin.SetHero(null);
             skin.SetRankedRuntimeDetail(null);
-            skin.SetRankedLiveMonitor(title.Text, clientPresent ? "客户端已打开" : "未检测到联盟客户端",
-                rankedSnapshotQuickLabel ?? "检测中…", "未开启", false, rankedSnapshotStale);
         }
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
@@ -1125,15 +1119,15 @@ internal sealed class AssistantWindow : Form {
         return full.Length <= 60 ? full : full.Substring(0, 59) + "…";
     }
     internal static string RankedQueuePrefix(int? queueId) {
-        if (queueId == 420) return "排位单双排 (420)";
-        if (queueId == 440) return "排位灵活组排 (440)";
+        if (queueId == 420) return "单双排";
+        if (queueId == 440) return "灵活排位";
         return null;
     }
     internal static string RankedPreviewLabel(string scene) {
         switch (scene) {
-            case "bp": return "BP 四面外侧";
-            case "loading": return "10 人加载页";
-            case "ingame": return "Tab 横幅 + ~ 对线卡";
+            case "bp": return "选人界面";
+            case "loading": return "加载界面";
+            case "ingame": return "局内界面";
             default: return null;
         }
     }
@@ -1147,17 +1141,17 @@ internal sealed class AssistantWindow : Form {
         string ranked = RankedQueuePrefix(queueId);
         if (ranked != null && (fresh || game)) {
             if (!game && (lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats"))
-                return rankedLedgerEnabled ? (ranked + " · 结算中（准备更新黑账本）") : (ranked + " · 结算中");
+                return ranked + " · 结算中";
             if (game && fresh && (state == "in_game" || state == "death"))
-                return ranked + " · 对局中（零截屏休眠 · 按 Tab/~ 查看）";
+                return ranked + " · 对局中（按 Tab 看战绩，~ 看对线）";
             if (game || (fresh && (state == "loading" || state == "waiting")))
-                return ranked + " · 加载中（正在读取 10 人战绩）";
+                return ranked + " · 加载中";
             if (fresh && state == "champ_select")
-                return draftAnonymous ? ranked + " · 选人阶段（匿名保护）" : ranked + " · 选人阶段";
+                return draftAnonymous ? ranked + " · 选人中（匿名局）" : ranked + " · 选人中";
             if (client && (lcuPhase == "Matchmaking" || lcuPhase == "ReadyCheck"))
                 return ranked + " · 匹配队列中";
             if (client && lcuPhase == "Lobby")
-                return ranked + " · 房间大厅";
+                return ranked + " · 排位房间中";
         }
         return ConnectionLabel(state, fresh, client, game);
     }
@@ -1227,7 +1221,7 @@ internal sealed class AssistantWindow : Form {
         }
         return null;
     }
-    static string QuickRankedSnapshotSummary() {
+    static string QuickRankedSnapshotPatch() {
         try {
             string hotDir = Path.Combine(Program.Profile, "ranked-data");
             string hotC = Path.Combine(hotDir, "ranked-counters-dual.json");
@@ -1238,29 +1232,35 @@ internal sealed class AssistantWindow : Form {
             if (ok) {
                 cPath = hotC;
             } else {
-                if (String.IsNullOrWhiteSpace(Program.Bundle)) return "排位快照待检测";
+                if (String.IsNullOrWhiteSpace(Program.Bundle)) return null;
                 string dataDir = Path.Combine(Program.Bundle, @"mvp\data");
                 cPath = Path.Combine(dataDir, "ranked-counters-dual.json");
                 string rPath = Path.Combine(dataDir, "ranked-runes-dual.json");
                 string iPath = Path.Combine(dataDir, "ranked-insights-dual.json");
                 ok = File.Exists(cPath) && File.Exists(rPath) && File.Exists(iPath);
             }
-            if (!ok) return "排位快照不完整";
+            if (!ok) return null;
             string head = "";
             using (var reader = new StreamReader(cPath, Encoding.UTF8)) {
                 char[] buf = new char[4096];
                 int n = reader.Read(buf, 0, buf.Length);
                 head = new string(buf, 0, n);
             }
-            string patch = ExtractTopLevelSnapshotPatch(head) ?? "未知";
-            return patch + " 快照就绪（Counter / 符文 / 洞察）";
-        } catch (Exception) { return "排位快照待检测"; }
+            return ExtractTopLevelSnapshotPatch(head);
+        } catch (Exception) { return null; }
     }
-    internal static string LcuConnectionSummary(bool client, bool fresh, string lcuPhase, string source = null) {
-        if (!client) return "未检测到联盟客户端";
-        if (fresh && source == "client-log-champ-select") return "客户端日志兜底（只读）";
-        if (fresh && !String.IsNullOrWhiteSpace(lcuPhase)) return "已连接（只读 · " + lcuPhase + "）";
-        return "客户端已打开（等待 LCU 阶段）";
+    internal static string RankedRuntimeDetailText(string previewScene, int? queueId, string state, bool fresh, bool game, string lcuPhase, string snapshotPatch, bool snapshotStale) {
+        string previewTag = RankedPreviewLabel(previewScene);
+        if (previewTag != null) return "正在预览" + previewTag + "（按 Esc 关闭）";
+        if (RankedQueuePrefix(queueId) == null) return null;
+        bool inRankedActivity = game
+            || (fresh && (state == "champ_select" || state == "loading" || state == "waiting" || state == "in_game" || state == "death"))
+            || lcuPhase == "Matchmaking" || lcuPhase == "ReadyCheck"
+            || lcuPhase == "EndOfGame" || lcuPhase == "PreEndOfGame" || lcuPhase == "WaitingForStats";
+        if (!inRankedActivity) return null;
+        if (snapshotStale) return "排位数据待更新，可前往「排位模式」刷新";
+        if (!String.IsNullOrWhiteSpace(snapshotPatch)) return "排位数据 " + snapshotPatch + " 已就绪";
+        return null;
     }
     internal static bool BlocksDataUpdate(string state, bool fresh, bool game) {
         return game || (fresh && (state=="champ_select" || state=="loading" || state=="waiting"
@@ -1319,32 +1319,16 @@ internal sealed class AssistantWindow : Form {
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
         skin.SetHero(showHero ? HeroLabel(state.hero) : null);
-        string snapSummary = rankedSnapshotQuickLabel ?? QuickRankedSnapshotSummary();
-        rankedSnapshotQuickLabel = snapSummary;
+        if (String.IsNullOrWhiteSpace(rankedSnapshotPatch)) rankedSnapshotPatch = QuickRankedSnapshotPatch();
         string activePreview = effGame || (fresh && raw == "champ_select") ? null : ReadActivePreviewScene(Program.Profile, now);
         if (activePreview != null) {
             previewWasActive = true;
         } else if (previewWasActive) {
             previewWasActive = false;
-            skin.SetRankedPreviewStatus("实屏预览已自动收起（按 Esc、超时或进入实战）。", false, false);
+            skin.SetRankedPreviewStatus("预览已关闭。", false, false);
         }
-        string previewTag = RankedPreviewLabel(activePreview);
-        string lcuSummary = LcuConnectionSummary(clientPresent, fresh, lcuPhase, fresh ? state.source : null);
-        if (previewTag != null) {
-            skin.SetRankedRuntimeDetail("实屏预览中 · " + previewTag + "（按 Esc 或点「收起预览」关闭）  ·  " + snapSummary);
-        } else if (RankedQueuePrefix(qid) != null) {
-            skin.SetRankedRuntimeDetail("LCU " + lcuSummary + "  ·  " + snapSummary);
-        } else {
-            skin.SetRankedRuntimeDetail(null);
-        }
-        skin.SetRankedLiveMonitor(
-            headline,
-            lcuSummary,
-            snapSummary,
-            previewTag != null ? ("预览中 · " + previewTag + "（按 Esc 收起）") : "未开启",
-            previewTag != null,
-            rankedSnapshotStale
-        );
+        skin.SetRankedRuntimeDetail(RankedRuntimeDetailText(
+            activePreview, qid, effState, effFresh, effGame, lcuPhase, rankedSnapshotPatch, rankedSnapshotStale));
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy,true);
     }
@@ -1577,37 +1561,35 @@ internal sealed class AssistantWindow : Form {
             if (scene == "none") {
                 previewWasActive = false;
                 WriteRankedPreviewFile(Program.Profile, "none");
-                skin.SetRankedPreviewStatus("已收起实屏预览。", false, false);
+                skin.SetRankedPreviewStatus("已关闭预览。", false, false);
                 return;
             }
             if (paused) {
-                skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行状态」取消暂停后再开启实屏预览。", false, true);
+                skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行状态」继续运行。", false, true);
                 return;
             }
             if (!running || screen != "ready") {
-                skin.SetRankedPreviewStatus("浮层服务尚未就绪，请稍候（或先在「运行状态」确认助手已运行）再试。", false, true);
+                skin.SetRankedPreviewStatus("助手正在准备中，请稍候再试。", false, true);
                 return;
             }
             if (gamePresent || dataUpdateBlocked) {
                 previewWasActive = false;
                 WriteRankedPreviewFile(Program.Profile, "none");
-                skin.SetRankedPreviewStatus("当前正在对局或选人中，为避免干扰实战已自动禁用实屏预览。", false, true);
+                skin.SetRankedPreviewStatus("正在对局中，暂不可开启预览。", false, true);
                 return;
             }
             WriteRankedPreviewFile(Program.Profile, scene, 60);
             previewWasActive = true;
-            skin.SetRankedPreviewStatus("已开启「" + label + "」实屏预览（60 秒自动收起，按 Esc 或点「收起预览」可随时关闭）。", true, false);
+            skin.SetRankedPreviewStatus("正在预览" + label + "，按 Esc 或点「关闭预览」退出。", true, false);
         } catch (Exception error) {
             Program.Log("ranked preview: " + error.Message);
-            skin.SetRankedPreviewStatus("实屏预览写入失败：" + error.Message, false, true);
+            skin.SetRankedPreviewStatus("暂时无法开启预览，请稍后重试。", false, true);
         }
     }
-    async Task RefreshRankedDataStatus(bool manual) {
+    async Task RefreshRankedDataStatus(bool keepLedgerNote = false) {
         if (preview || closing || rankedStatusBusy) return;
         rankedStatusBusy = true;
-        skin.RankedRefreshStatus.IsEnabled = false;
         skin.RankedClearLedger.IsEnabled = false;
-        if (manual) skin.SetRankedLedgerFeedback("", false);
         string report = Path.Combine(Program.Output, "ranked-status-" + Guid.NewGuid().ToString("N") + ".json");
         try {
             Directory.CreateDirectory(Program.Output);
@@ -1619,29 +1601,23 @@ internal sealed class AssistantWindow : Form {
             });
             if (!closing && !IsDisposed) {
                 rankedSnapshotStale = status != null && status.ready && status.stale;
-                skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null);
+                skin.ShowRankedDataStatus(status, status != null && !status.ready ? status.error : null, keepLedgerNote);
                 if (status != null && status.ready) {
                     ApplyRankedSyncStatus(status.sync, status.snapshotPatch);
+                    if (status.counter != null && status.counter.exists) {
+                        string patch = !String.IsNullOrWhiteSpace(status.snapshotPatch) ? status.snapshotPatch
+                            : (!String.IsNullOrWhiteSpace(status.counter.patch) ? status.counter.patch : null);
+                        if (!String.IsNullOrWhiteSpace(patch)) rankedSnapshotPatch = patch;
+                    }
                 }
-                if (status != null && status.ready && status.counter != null && status.counter.exists) {
-                    string patch = !String.IsNullOrWhiteSpace(status.snapshotPatch) ? status.snapshotPatch
-                        : (!String.IsNullOrWhiteSpace(status.counter.patch) ? status.counter.patch : "未知");
-                    rankedSnapshotQuickLabel = rankedSnapshotStale
-                        ? (patch + " 快照待更新")
-                        : (patch + " 快照就绪（Counter / 符文 / 洞察）");
-                    var liveSnap = skin.View.FindName("RankedLiveSnapshot") as System.Windows.Controls.TextBlock;
-                    if (liveSnap != null) liveSnap.Text = rankedSnapshotQuickLabel;
-                }
-                if (manual) skin.SetRankedLedgerFeedback("已刷新快照与本地账本状态。", false);
             }
         } catch (Exception error) {
             Program.Log("ranked status: " + error.Message);
-            if (!closing && !IsDisposed) skin.ShowRankedDataStatus(null, error.Message);
+            if (!closing && !IsDisposed) skin.ShowRankedDataStatus(null, error.Message, keepLedgerNote);
         } finally {
             try { File.Delete(report); } catch (Exception) { }
             rankedStatusBusy = false;
             if (!closing && !IsDisposed) {
-                skin.RankedRefreshStatus.IsEnabled = true;
                 skin.RankedClearLedger.IsEnabled = true;
             }
         }
@@ -1649,9 +1625,8 @@ internal sealed class AssistantWindow : Form {
     async Task ClearRankedLedger() {
         if (preview || closing || rankedStatusBusy) return;
         rankedStatusBusy = true;
-        skin.RankedRefreshStatus.IsEnabled = false;
         skin.RankedClearLedger.IsEnabled = false;
-        skin.SetRankedLedgerFeedback("正在清空本地黑账本…", false);
+        skin.SetRankedLedgerFeedback("正在清空对线记录…", false);
         string report = Path.Combine(Program.Output, "ranked-clear-" + Guid.NewGuid().ToString("N") + ".json");
         try {
             Directory.CreateDirectory(Program.Output);
@@ -1663,62 +1638,60 @@ internal sealed class AssistantWindow : Form {
             });
             if (!closing && !IsDisposed) {
                 if (result != null && result.ready) {
-                    string msg = !result.existed ? "本地黑账本当前为空，无需清理。"
-                        : result.cleared > 0 ? ("已清空 " + result.cleared + " 场本地对位记录。")
-                        : "本地黑账本已清空（当前 0 场记录）。";
+                    string msg = result.cleared > 0 ? "已清空对线记录。" : "当前暂无可清空的对线记录。";
                     skin.SetRankedLedgerFeedback(msg, false);
                 } else {
-                    skin.SetRankedLedgerFeedback("清空失败：" + (result == null ? "未知错误" : result.error), true);
+                    skin.SetRankedLedgerFeedback("清空失败，请稍后重试。", true);
                 }
             }
         } catch (Exception error) {
             Program.Log("ranked ledger clear: " + error.Message);
-            if (!closing && !IsDisposed) skin.SetRankedLedgerFeedback("清空失败：" + error.Message, true);
+            if (!closing && !IsDisposed) skin.SetRankedLedgerFeedback("清空失败，请稍后重试。", true);
         } finally {
             try { File.Delete(report); } catch (Exception) { }
             rankedStatusBusy = false;
             if (!closing && !IsDisposed) {
-                skin.RankedRefreshStatus.IsEnabled = true;
                 skin.RankedClearLedger.IsEnabled = true;
             }
         }
-        await RefreshRankedDataStatus(false);
+        await RefreshRankedDataStatus(true);
     }
     internal static string FormatRankedSyncSummary(RankedSyncStatus sync, string fallbackPatch) {
         if (sync == null || String.IsNullOrWhiteSpace(sync.state) || sync.state == "idle") {
             return String.IsNullOrWhiteSpace(fallbackPatch)
-                ? "空闲时自动检查排位数据版本"
-                : ("已是最新 (" + fallbackPatch + ")");
+                ? "空闲时自动保持最新"
+                : "已是最新排位数据";
         }
-        string patch = !String.IsNullOrWhiteSpace(sync.patch) ? sync.patch : (fallbackPatch ?? "");
-        string srcLabel = !String.IsNullOrWhiteSpace(sync.degradedSource) ? "国服 101 单源"
-            : (sync.sources != null && sync.sources.Length >= 2 ? "双源交叉" : "");
-        string updatedPart = !String.IsNullOrWhiteSpace(sync.updatedAt) ? (" · 最近同步 " + DataTime(sync.updatedAt)) : "";
-        string srcPart = !String.IsNullOrWhiteSpace(srcLabel) ? (" (" + srcLabel + ")") : "";
         if (sync.state == "checking") {
-            return String.IsNullOrWhiteSpace(sync.message) ? "正在检测排位数据版本…" : sync.message;
+            return "正在检查排位数据更新…";
         }
         if (sync.state == "running") {
-            if (!String.IsNullOrWhiteSpace(sync.message)) return sync.message;
-            string tp = !String.IsNullOrWhiteSpace(sync.targetPatch) ? (" " + sync.targetPatch) : "";
-            string prog = sync.total > 0 ? (" (" + sync.completed + "/" + sync.total + ")") : "";
-            return "检测到新版本" + tp + "，空闲自动更新中" + prog;
+            if (sync.total > 0) {
+                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(sync.completed * 100.0 / sync.total)));
+                return "正在更新排位数据（" + pct + "%）…";
+            }
+            return "正在更新排位数据…";
         }
         if (sync.state == "paused") {
-            if (!String.IsNullOrWhiteSpace(sync.message)) return sync.message;
-            return sync.reason == "in_match" ? "对局中已暂停，空闲后续传" : "已暂停更新";
+            return sync.reason == "in_match" ? "更新已暂停，空闲时继续" : "已暂停更新";
         }
-        if (sync.state == "updated" || sync.state == "up_to_date") {
-            string head = String.IsNullOrWhiteSpace(patch) ? "已是最新" : ("已是最新 (" + patch + ")");
-            return head + updatedPart + srcPart;
+        if (sync.state == "updated") {
+            return !String.IsNullOrWhiteSpace(sync.updatedAt)
+                ? ("已更新至最新排位数据 · " + DataTime(sync.updatedAt, "MM-dd HH:mm"))
+                : "已更新至最新排位数据";
+        }
+        if (sync.state == "up_to_date") {
+            if (sync.reason == "remote_unreachable") return "暂时连不上服务器，继续使用当前数据";
+            if (sync.reason == "waiting_remote_patch") return "新版排位数据整理中，稍后自动更新";
+            return "已是最新排位数据";
         }
         if (sync.state == "skipped_degraded") {
-            return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("OP.GG 暂不可达，已保留双源快照 (" + patch + ")");
+            return "暂时无法连接数据源，继续使用现有数据";
         }
         if (sync.state == "error") {
-            return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("更新失败，已保留原快照：" + (sync.error ?? ""));
+            return "暂时连不上服务器，继续使用当前数据";
         }
-        return !String.IsNullOrWhiteSpace(sync.message) ? sync.message : ("已是最新 (" + patch + ")");
+        return "已是最新排位数据";
     }
     void ApplyRankedSyncStatus(RankedSyncStatus sync, string fallbackPatch) {
         string state = sync == null ? "" : (sync.state ?? "");
@@ -1762,8 +1735,8 @@ internal sealed class AssistantWindow : Form {
             rankedSyncLastState = sync.state;
             ApplyRankedSyncStatus(sync, null);
             if ((prev == "running" || prev == "checking") && (sync.state == "updated" || sync.state == "up_to_date" || sync.state == "skipped_degraded")) {
-                rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
-                await RefreshRankedDataStatus(false);
+                rankedSnapshotPatch = QuickRankedSnapshotPatch();
+                await RefreshRankedDataStatus();
             }
         } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (SerializationException) { }
     }
@@ -1773,11 +1746,11 @@ internal sealed class AssistantWindow : Form {
             if (rankedSyncActive) {
                 WriteRankedSyncCommand(Program.Profile, "pause", false);
                 rankedSyncActive = false;
-                skin.SetRankedSyncState("正在暂停排位数据更新…", false, false, true);
+                skin.SetRankedSyncState("正在暂停更新…", false, false, true);
                 return;
             }
             if (gamePresent || dataUpdateBlocked) {
-                skin.SetRankedSyncState("当前正在对局或选人中，为避免干扰实战请退回空闲后再更新。", false, false, true);
+                skin.SetRankedSyncState("正在对局中，请在对局结束后再检查更新。", false, false, true);
                 return;
             }
             if (running && screen == "ready") {
@@ -1785,7 +1758,7 @@ internal sealed class AssistantWindow : Form {
                 rankedSyncActive = true;
                 rankedSyncLastState = "checking";
                 nextRankedSyncPoll = DateTime.MinValue;
-                skin.SetRankedSyncState("已触发后台排位数据更新，正在检测版本…", true, false, false);
+                skin.SetRankedSyncState("正在检查排位数据更新…", true, false, false);
                 return;
             }
             if (rankedSyncManualBusy) return;
@@ -1794,7 +1767,7 @@ internal sealed class AssistantWindow : Form {
             rankedSyncLastState = "checking";
             nextRankedSyncPoll = DateTime.MinValue;
             WriteRankedSyncCommand(Program.Profile, "start", true);
-            skin.SetRankedSyncState("正在后台同步最新排位数据…", true, false, false);
+            skin.SetRankedSyncState("正在更新排位数据…", true, false, false);
             string report = Path.Combine(Program.Output, "ranked-sync-" + Guid.NewGuid().ToString("N") + ".json");
             try {
                 Directory.CreateDirectory(Program.Output);
@@ -1809,13 +1782,13 @@ internal sealed class AssistantWindow : Form {
                 rankedSyncActive = false;
             }
             if (!closing && !IsDisposed) {
-                rankedSnapshotQuickLabel = QuickRankedSnapshotSummary();
-                await RefreshRankedDataStatus(false);
+                rankedSnapshotPatch = QuickRankedSnapshotPatch();
+                await RefreshRankedDataStatus();
             }
         } catch (Exception error) {
             Program.Log("ranked sync: " + error.Message);
             rankedSyncActive = false;
-            if (!closing && !IsDisposed) skin.SetRankedSyncState("触发排位数据更新失败：" + error.Message, false, true, false);
+            if (!closing && !IsDisposed) skin.SetRankedSyncState("检查更新失败，请稍后重试。", false, true, false);
         }
     }
     void SetUpCardLayouts() {

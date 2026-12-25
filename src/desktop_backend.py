@@ -241,16 +241,15 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None, p
     if not any(item.get('exists') for item in snap_items):
         stale = True
         stale_reason = 'missing'
-        stale_message = '未找到内置排位离线快照，请重新同步最新快照。'
+        stale_message = '排位数据尚未就绪，请点击「检查更新」获取最新数据。'
     elif installed_tuple and oldest_snap_tuple and oldest_snap_tuple < installed_tuple:
         stale = True
         stale_reason = 'behind_client'
-        stale_message = f'排位快照 ({snapshot_patch}) 落后于本机客户端版本 ({installed_patch})，建议同步最新快照。'
+        stale_message = f'游戏已更新至 {installed_patch}，当前排位数据仍为 {snapshot_patch}，建议检查更新。'
     elif snapshot_age_days is not None and snapshot_age_days > SNAPSHOT_MAX_AGE_DAYS:
         stale = True
         stale_reason = 'expired_age'
-        patch_hint = f' ({snapshot_patch})' if snapshot_patch else ''
-        stale_message = f'排位快照{patch_hint}已超过 {SNAPSHOT_MAX_AGE_DAYS} 天未更新（已过 {snapshot_age_days} 天），建议同步最新快照。'
+        stale_message = f'排位数据已超过 {SNAPSHOT_MAX_AGE_DAYS} 天未更新，建议检查更新。'
 
     target_db = Path(db_path) if db_path is not None else default_ledger_db_path()
     store = RankedLedgerStore(target_db)
@@ -294,7 +293,7 @@ def pause_ranked_data_sync(*, probe_dir=None):
     import ranked_data_updater as rdu
 
     rdu.write_sync_command('pause', probe_dir=probe_dir)
-    return {'ready': True, 'state': 'paused', 'message': '已请求暂停排位数据更新'}
+    return {'ready': True, 'state': 'paused', 'message': '已暂停更新'}
 
 
 def clear_ranked_ledger(db_path=None):

@@ -67,11 +67,13 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         ranked_settings_names = _named_descendants(ranked_settings_node)
         expected_ranked_controls = {
             'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
-            'RankedCounterSourceDesc', 'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard',
+            'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard',
             'RankedLedger', 'RankedAutoUpdate', 'ResetRanked',
         }
         self.assertTrue(expected_ranked_controls <= ranked_settings_names,
                         f'Missing in RankedSettingsView: {expected_ranked_controls - ranked_settings_names}')
+        # Redundant counter description line must be gone
+        self.assertNotIn('RankedCounterSourceDesc', ranked_settings_names)
 
         # DraftGroup must be purely ARAM settings (no ranked controls left behind)
         draft_group = _find_by_name(root, 'DraftGroup')
@@ -80,7 +82,7 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         leaked = expected_ranked_controls & draft_names
         self.assertEqual(leaked, set(), f'Ranked controls leaked in DraftGroup: {leaked}')
 
-        # All status & live-screen preview controls must live inside RankedPreviewView
+        # All preview & data controls must live inside RankedPreviewView (no redundant tech cards or DB path)
         status_view = _find_by_name(root, 'StatusView')
         self.assertIsNotNone(status_view)
         self.assertIn('RankedRuntimeDetail', _named_descendants(status_view))
@@ -89,18 +91,35 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertIsNotNone(ranked_preview_node)
         preview_names = _named_descendants(ranked_preview_node)
         expected_preview_controls = {
-            'RankedLiveStage', 'RankedLiveLcu', 'RankedLiveSnapshot', 'RankedLivePreview',
-            'RankedRefreshStatus',
-            'RankedCounterPatch', 'RankedCounterDetail',
-            'RankedRunesPatch', 'RankedRunesDetail',
-            'RankedInsightsPatch', 'RankedInsightsDetail',
-            'RankedSyncStatus', 'RankedSyncNow',
-            'RankedLedgerCount', 'RankedLedgerPath', 'RankedLedgerFeedback', 'RankedClearLedger',
             'PreviewRankedBp', 'PreviewRankedLoading', 'PreviewRankedIngame', 'PreviewRankedStop',
             'RankedPreviewStatus',
+            'RankedDataSummary', 'RankedSyncStatus', 'RankedSyncNow', 'RankedSnapshotStaleWarning',
+            'RankedLedgerCount', 'RankedLedgerNote', 'RankedClearLedger',
         }
         self.assertTrue(expected_preview_controls <= preview_names,
                         f'Missing in RankedPreviewView: {expected_preview_controls - preview_names}')
+        removed_tech_controls = {
+            'RankedLiveStage', 'RankedLiveLcu', 'RankedLiveSnapshot', 'RankedLivePreview',
+            'RankedRefreshStatus',
+            'RankedCounterPatch', 'RankedRunesPatch', 'RankedInsightsPatch',
+            'RankedLedgerPath',
+        }
+        self.assertEqual(removed_tech_controls & preview_names, set(),
+                         f'Legacy technical controls still present: {removed_tech_controls & preview_names}')
+
+        # Player-facing ranked console XAML must be completely free of developer jargon
+        ranked_bar_node = _find_by_name(root, 'RankedBar')
+        self.assertIsNotNone(ranked_bar_node)
+        ranked_xml_text = '\n'.join(
+            ET.tostring(node, encoding='unicode')
+            for node in (ranked_bar_node, ranked_settings_node, ranked_preview_node)
+        )
+        for forbidden in (
+            'LCU', 'OCR', 'Win32', '%LOCALAPPDATA%', 'ranked_ledger.db',
+            '黑账本', '热加载', '双源交叉', '快照', 'SQLite', '实屏预览',
+        ):
+            self.assertNotIn(forbidden, ranked_xml_text,
+                             f'Developer jargon leaked into Ranked XAML: {forbidden!r}')
 
     def test_wpf_xaml_reader_load_instantiation_and_findname(self):
         """Instantiate desktop/RuneSkin.xaml with real WPF XamlReader.Load in an STA PowerShell process."""
@@ -128,20 +147,17 @@ $checks = @{
     'CounterSrcDual' = 'System.Windows.Controls.Button'
     'CounterSrcQq101' = 'System.Windows.Controls.Button'
     'CounterSrcOpgg' = 'System.Windows.Controls.Button'
-    'RankedCounterSourceDesc' = 'System.Windows.Controls.TextBlock'
     'RankedBpRunes' = 'System.Windows.Controls.CheckBox'
     'RankedBpComp' = 'System.Windows.Controls.CheckBox'
     'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
     'RankedAutoUpdate' = 'System.Windows.Controls.CheckBox'
     'RankedRuntimeDetail' = 'System.Windows.Controls.TextBlock'
-    'RankedLiveStage' = 'System.Windows.Controls.TextBlock'
-    'RankedLiveLcu' = 'System.Windows.Controls.TextBlock'
-    'RankedLiveSnapshot' = 'System.Windows.Controls.TextBlock'
-    'RankedLivePreview' = 'System.Windows.Controls.TextBlock'
-    'RankedRefreshStatus' = 'System.Windows.Controls.Button'
+    'RankedDataSummary' = 'System.Windows.Controls.TextBlock'
     'RankedSyncStatus' = 'System.Windows.Controls.TextBlock'
     'RankedSyncNow' = 'System.Windows.Controls.Button'
+    'RankedLedgerCount' = 'System.Windows.Controls.TextBlock'
+    'RankedLedgerNote' = 'System.Windows.Controls.TextBlock'
     'RankedClearLedger' = 'System.Windows.Controls.Button'
     'RankedSnapshotStaleWarning' = 'System.Windows.Controls.TextBlock'
     'PreviewRankedBp' = 'System.Windows.Controls.Button'
@@ -251,12 +267,13 @@ if ($null -eq $m7) { throw 'ConnectionLabel(7) not found' }
 $m8 = $win.GetMethod('ConnectionLabel', $flags, $null, @([string],[bool],[bool],[bool],[Nullable[int]],[string],[bool],[bool]), $null)
 if ($null -eq $m8) { throw 'ConnectionLabel(8) not found' }
 $cases6 = @(
-    @('champ_select', $true, $true, $false, 420, 'ChampSelect', '排位单双排 (420) · 选人阶段'),
-    @('champ_select', $true, $true, $false, 440, 'ChampSelect', '排位灵活组排 (440) · 选人阶段'),
-    @('loading', $true, $true, $true, 420, 'GameStart', '排位单双排 (420) · 加载中（正在读取 10 人战绩）'),
-    @('in_game', $true, $true, $true, 420, 'InProgress', '排位单双排 (420) · 对局中（零截屏休眠 · 按 Tab/~ 查看）'),
-    @('offline', $true, $true, $false, 420, 'EndOfGame', '排位单双排 (420) · 结算中（准备更新黑账本）'),
-    @('offline', $true, $true, $false, 440, 'Lobby', '排位灵活组排 (440) · 房间大厅'),
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', '单双排 · 选人中'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', '灵活排位 · 选人中'),
+    @('loading', $true, $true, $true, 420, 'GameStart', '单双排 · 加载中'),
+    @('in_game', $true, $true, $true, 420, 'InProgress', '单双排 · 对局中（按 Tab 看战绩，~ 看对线）'),
+    @('offline', $true, $true, $false, 420, 'EndOfGame', '单双排 · 结算中'),
+    @('offline', $true, $true, $false, 440, 'Lobby', '灵活排位 · 排位房间中'),
+    @('offline', $true, $true, $false, 420, 'Matchmaking', '单双排 · 匹配队列中'),
     @('champ_select', $true, $true, $false, $null, 'ChampSelect', '英雄选择中'),
     @('in_game', $true, $true, $true, 450, 'InProgress', '对局中'),
     @('offline', $true, $true, $false, $null, 'Lobby', '客户端已打开，未进入对局'),
@@ -268,26 +285,46 @@ foreach ($c in $cases6) {
     if ($actual -ne $c[6]) { throw "Mismatch(6): expected '$($c[6])' got '$actual'" }
 }
 $cases7 = @(
-    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $false, '排位单双排 (420) · 选人阶段'),
-    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $true, '排位单双排 (420) · 选人阶段（匿名保护）'),
-    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $false, '排位灵活组排 (440) · 选人阶段'),
-    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $true, '排位灵活组排 (440) · 选人阶段（匿名保护）')
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $false, '单双排 · 选人中'),
+    @('champ_select', $true, $true, $false, 420, 'ChampSelect', $true, '单双排 · 选人中（匿名局）'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $false, '灵活排位 · 选人中'),
+    @('champ_select', $true, $true, $false, 440, 'ChampSelect', $true, '灵活排位 · 选人中（匿名局）')
 )
 foreach ($c in $cases7) {
     $q = [Nullable[int]][int]$c[4]
     $actual = $m7.Invoke($null, @($c[0], $c[1], $c[2], $c[3], $q, $c[5], $c[6]))
     if ($actual -ne $c[7]) { throw "Mismatch(7): expected '$($c[7])' got '$actual'" }
 }
-# P2-3: EndOfGame respects rankedLedgerEnabled toggle
 $endOff = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]420, 'EndOfGame', $false, $false))
-if ($endOff -ne '排位单双排 (420) · 结算中') { throw "Mismatch(8 ledger off): got '$endOff'" }
+if ($endOff -ne '单双排 · 结算中') { throw "Mismatch(8 ledger off): got '$endOff'" }
 $endOn = $m8.Invoke($null, @('offline', $true, $true, $false, [Nullable[int]]420, 'EndOfGame', $false, $true))
-if ($endOn -ne '排位单双排 (420) · 结算中（准备更新黑账本）') { throw "Mismatch(8 ledger on): got '$endOn'" }
-# P2-3: LcuConnectionSummary distinguishes client-log-champ-select fallback
-$lcuSum = $win.GetMethod('LcuConnectionSummary', $flags, $null, @([bool],[bool],[string],[string]), $null)
-if ($null -eq $lcuSum) { throw 'LcuConnectionSummary not found' }
-$fallbackLabel = $lcuSum.Invoke($null, @($true, $true, 'ChampSelect', 'client-log-champ-select'))
-if ($fallbackLabel -ne '客户端日志兜底（只读）') { throw "Unexpected fallback label: '$fallbackLabel'" }
+if ($endOn -ne '单双排 · 结算中') { throw "Mismatch(8 ledger on): got '$endOn'" }
+# RankedRuntimeDetailText: clean player-facing status without LCU/snapshot jargon; silent in lobby or non-ranked
+$rtDetail = $win.GetMethod('RankedRuntimeDetailText', $flags, $null, @([string],[Nullable[int]],[string],[bool],[bool],[string],[string],[bool]), $null)
+if ($null -eq $rtDetail) { throw 'RankedRuntimeDetailText not found' }
+$dPv = $rtDetail.Invoke($null, @('bp', $null, 'offline', $true, $false, 'Lobby', '16.24', $false))
+if ($dPv -ne '正在预览选人界面（按 Esc 关闭）') { throw "Unexpected preview detail: '$dPv'" }
+$dLive = $rtDetail.Invoke($null, @($null, [Nullable[int]]420, 'champ_select', $true, $false, 'ChampSelect', '16.24', $false))
+if ($dLive -ne '排位数据 16.24 已就绪') { throw "Unexpected live detail: '$dLive'" }
+$dStale = $rtDetail.Invoke($null, @($null, [Nullable[int]]420, 'in_game', $true, $true, 'InProgress', '16.24', $true))
+if ($dStale -ne '排位数据待更新，可前往「排位模式」刷新') { throw "Unexpected stale detail: '$dStale'" }
+$dLobby = $rtDetail.Invoke($null, @($null, [Nullable[int]]420, 'offline', $true, $false, 'Lobby', '16.24', $false))
+if ($null -ne $dLobby) { throw "Lobby detail should be null, got '$dLobby'" }
+$dAram = $rtDetail.Invoke($null, @($null, [Nullable[int]]450, 'in_game', $true, $true, 'InProgress', '16.24', $false))
+if ($null -ne $dAram) { throw "Non-ranked detail should be null, got '$dAram'" }
+# FormatRankedSyncSummary: clean player-facing wording without developer jargon
+$syncType = $asm.GetType('RankedSyncStatus', $true)
+$fmtSync = $win.GetMethod('FormatRankedSyncSummary', $flags, $null, @($syncType, [string]), $null)
+if ($null -eq $fmtSync) { throw 'FormatRankedSyncSummary not found' }
+$instFlags = [System.Reflection.BindingFlags]'Instance,NonPublic,Public'
+$sRun = [Activator]::CreateInstance($syncType, $instFlags, $null, @(), $null)
+$sRun.state = 'running'; $sRun.completed = 45; $sRun.total = 100
+$gotRun = $fmtSync.Invoke($null, @($sRun, '16.24'))
+if ($gotRun -ne '正在更新排位数据（45%）…') { throw "Unexpected running sync text: '$gotRun'" }
+$sDeg = [Activator]::CreateInstance($syncType, $instFlags, $null, @(), $null)
+$sDeg.state = 'skipped_degraded'
+$gotDeg = $fmtSync.Invoke($null, @($sDeg, '16.24'))
+if ($gotDeg -ne '暂时无法连接数据源，继续使用现有数据') { throw "Unexpected degraded sync text: '$gotDeg'" }
 # P2-5: ExtractTopLevelSnapshotPatch skips nested sources.qq101.patch and extracts top-level patch
 $extPatch = $win.GetMethod('ExtractTopLevelSnapshotPatch', $flags, $null, @([string]), $null)
 if ($null -eq $extPatch) { throw 'ExtractTopLevelSnapshotPatch not found' }

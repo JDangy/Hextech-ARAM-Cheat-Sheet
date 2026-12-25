@@ -576,47 +576,47 @@ def probe_remote_version(
 
     needs_update = False
     reason = 'up_to_date'
-    message = f'已是最新 ({local_patch or remote_patch or "未知"})，无需重复拉取'
+    message = '已是最新排位数据'
 
     if force:
         needs_update = True
         reason = 'manual'
-        message = f'手动触发更新 ({remote_patch or local_patch or "最新"})'
+        message = '开始检查排位数据更新'
     elif not local.get('hasValidBundle'):
         needs_update = True
         reason = 'missing_snapshot'
-        message = '本机排位快照缺失，准备后台拉取'
+        message = '排位数据尚未就绪，准备后台更新'
     elif not qq122_text and not opgg_reachable:
         needs_update = False
         reason = 'remote_unreachable'
-        message = '远端数据源暂不可达，保留当前快照'
+        message = '暂时无法连接数据源，继续使用现有数据'
     elif remote_tuple and local_tuple and remote_tuple > local_tuple:
         needs_update = True
         reason = 'new_patch'
-        message = f'检测到新版本 {remote_patch}（当前 {local_patch}）'
+        message = f'检测到新版本 {remote_patch}，准备更新排位数据'
     elif installed_tuple and local_tuple and installed_tuple > local_tuple:
         # Installed game upgraded; sync if remote has reached installed patch or updated stat date
         if (remote_tuple and remote_tuple >= installed_tuple) or (qq_date and qq_date != local_qq_date):
             needs_update = True
             reason = 'client_upgraded'
-            message = f'客户端已升级至 {installed_patch}，同步最新排位数据'
+            message = f'游戏已更新至 {installed_patch}，正在更新排位数据'
         else:
             needs_update = False
             reason = 'waiting_remote_patch'
-            message = f'客户端已升级至 {installed_patch}，等待远端统计更新'
+            message = f'游戏已更新至 {installed_patch}，新版排位数据整理中'
     elif age_days is not None and age_days >= AUTO_REFRESH_DAYS:
         if (qq_date and qq_date != local_qq_date) or not local_qq_date or opgg_reachable:
             needs_update = True
             reason = 'stale_7d'
-            message = f'距上次更新已满 {int(age_days)} 天，执行周期刷新'
+            message = '正在刷新排位数据'
         else:
             needs_update = False
             reason = 'up_to_date'
-            message = f'已是最新 ({local_patch})，无需重复拉取'
+            message = '已是最新排位数据'
     else:
         needs_update = False
         reason = 'up_to_date'
-        message = f'已是最新 ({local_patch or remote_patch})，无需重复拉取'
+        message = '已是最新排位数据'
 
     return {
         'remotePatch': remote_patch,
@@ -984,7 +984,7 @@ def read_sync_status(probe_dir: Path | None = None) -> dict[str, Any]:
             'updatedAt': str(mf.get('updatedAt') or ''),
             'sources': list(mf.get('sources') or []),
             'degradedSource': mf.get('degradedSource'),
-            'message': f'已是最新 ({mf.get("patch") or ""})',
+            'message': '已是最新排位数据',
         }
     return {
         'state': 'idle',
@@ -1218,7 +1218,7 @@ def _sync_ranked_data_locked(
         'updatedAt': local_meta.get('generatedAt') or '',
         'sources': local_meta.get('sources') or [],
         'degradedSource': local_meta.get('degradedSource'),
-        'message': '正在检测排位数据版本…',
+        'message': '正在检查排位数据更新…',
     }
     _emit(progress_state)
 
@@ -1239,7 +1239,7 @@ def _sync_ranked_data_locked(
             progress_state,
             state='paused',
             reason=paused.reason,
-            message='对局中已暂停，空闲后续传' if paused.reason == 'in_match' else '已暂停排位数据更新',
+            message='更新已暂停，空闲时继续' if paused.reason == 'in_match' else '已暂停更新',
         )
         _emit(res)
         return res
@@ -1280,7 +1280,7 @@ def _sync_ranked_data_locked(
             'degradedSource': None,
             'completed': 0,
             'total': 0,
-            'message': f'OP.GG 暂不可达，已保留同版本 ({local_meta.get("patch")}) 双源快照',
+            'message': '暂时无法连接数据源，继续使用现有数据',
         }
         _emit(res)
         return res
@@ -1359,7 +1359,7 @@ def _sync_ranked_data_locked(
             raise ValueError('Unable to discover champion roster from any source')
 
         total_units = len(target_ids)
-        _report_progress(f'正在同步 {target_patch or "最新"} 排位数据 (0/{total_units})', force_emit=True)
+        _report_progress('正在更新排位数据（0%）…', force_emit=True)
 
         # 3. Single-pass QQ 101 fetch: AT MOST 1 request per champion -> feeds Counters + Runes + Insights!
         qq_counters_parsed: dict[int, dict[str, Any]] = {}
@@ -1404,9 +1404,8 @@ def _sync_ranked_data_locked(
                     with contextlib.suppress(ValueError, KeyError, TypeError):
                         qq_insights_parsed[cid] = ri.parse_qq101_insights(cid, doc, min_games=min_solo_games)
                 completed_units += 1
-                _report_progress(
-                    f'检测到新版本 {target_patch or "最新"}，空闲自动更新中 ({completed_units}/{total_units})'
-                )
+                pct = max(0, min(100, round(completed_units * 100 / max(1, total_units))))
+                _report_progress(f'正在更新排位数据（{pct}%）…')
 
         # 4. Single-pass OP.GG fetch per active (cid, lane): detail (runes+curve) + counters + 5-lane synergies.
         op_counters_by_cl: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -1527,7 +1526,7 @@ def _sync_ranked_data_locked(
                 'degradedSource': None,
                 'completed': completed_units,
                 'total': total_units,
-                'message': f'OP.GG 暂不可达，已保留同版本 ({local_meta.get("patch")}) 双源快照',
+                'message': '暂时无法连接数据源，继续使用现有数据',
             }
             _emit(res)
             return res
@@ -1770,7 +1769,6 @@ def _sync_ranked_data_locked(
         _cleanup_cache_buckets(cache_root, keep_bucket=None)
         invalidate_ranked_caches()
 
-        src_label = '国服 101 降级单源' if degraded_source else '双源交叉'
         final_status = {
             'state': 'updated',
             'reason': probe_res['reason'],
@@ -1784,18 +1782,14 @@ def _sync_ranked_data_locked(
             'counts': counts,
             'completed': total_units,
             'total': total_units,
-            'message': f'已更新至 {target_patch}（{src_label}）',
+            'message': f'已更新至 {target_patch} 排位数据' if target_patch else '已更新至最新排位数据',
         }
         _emit(final_status)
         return final_status
 
     except SyncPausedError as paused:
         # Preserve bucket_dir checkpoints intact for seamless resumption!
-        msg = (
-            f'对局中已暂停，空闲后续传 ({completed_units}/{total_units})'
-            if paused.reason == 'in_match'
-            else f'已暂停更新 ({completed_units}/{total_units})'
-        )
+        msg = '更新已暂停，空闲时继续' if paused.reason == 'in_match' else '已暂停更新'
         res = {
             'state': 'paused',
             'reason': paused.reason,
@@ -1826,7 +1820,7 @@ def _sync_ranked_data_locked(
             'completed': completed_units,
             'total': total_units,
             'error': err_text,
-            'message': f'更新未完成，已保留原快照：{err_text}',
+            'message': '暂时连不上服务器，继续使用当前数据',
         }
         _emit(res)
         return res
@@ -1988,7 +1982,7 @@ class RankedAutoUpdateScheduler:
                     else:
                         cur = read_sync_status(self.probe_dir)
                         if cur.get('state') == 'running':
-                            write_sync_status(self.probe_dir, dict(cur, state='paused', reason='user_paused', message='已暂停排位数据更新'))
+                            write_sync_status(self.probe_dir, dict(cur, state='paused', reason='user_paused', message='已暂停更新'))
                 elif action == 'start':
                     self._start_worker(force=bool(cmd.get('force', True)), now=ts)
                     return

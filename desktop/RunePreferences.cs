@@ -7,7 +7,7 @@ using System.Windows.Media.Imaging;
 
 internal sealed partial class LeagueSkin {
     internal Button NavLibrary, NavSettings, NavRanked, NavRankedSettings, NavRankedPreview, ButtonForData;
-    internal Button RankedRefreshStatus, RankedClearLedger, RankedSyncNow;
+    internal Button RankedClearLedger, RankedSyncNow;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
     internal Action<Action<ShortcutSettings>> ChangePreference;
     RuneLibrary library;
@@ -28,21 +28,10 @@ internal sealed partial class LeagueSkin {
         Text("RankedRuntimeDetail").Text=detail??"";
         VisibleIf("RankedRuntimeDetail",!String.IsNullOrWhiteSpace(detail));
     }
-    internal void SetRankedLiveMonitor(string stage, string lcu, string snapshot, string previewText, bool previewActive, bool snapshotStale=false) {
-        Text("RankedLiveStage").Text=String.IsNullOrWhiteSpace(stage)?"等待检测…":stage;
-        Text("RankedLiveLcu").Text=String.IsNullOrWhiteSpace(lcu)?"未连接":lcu;
-        var snap=Text("RankedLiveSnapshot");
-        snap.Text=String.IsNullOrWhiteSpace(snapshot)?"检测中…":snapshot;
-        snap.View.Foreground=Brush(snapshotStale?"#DFC07A":"#F0E6D2");
-        var pv=Text("RankedLivePreview");
-        pv.Text=String.IsNullOrWhiteSpace(previewText)?"未开启":previewText;
-        pv.View.Foreground=Brush(previewActive?"#0AC8B9":"#F0E6D2");
-    }
     void InitialisePages() {
         NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
         NavRanked=Button("NavRanked"); NavRankedSettings=Button("NavRankedSettings"); NavRankedPreview=Button("NavRankedPreview");
-        RankedRefreshStatus=Button("RankedRefreshStatus"); RankedClearLedger=Button("RankedClearLedger");
-        RankedSyncNow=Button("RankedSyncNow");
+        RankedClearLedger=Button("RankedClearLedger"); RankedSyncNow=Button("RankedSyncNow");
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
@@ -161,11 +150,7 @@ internal sealed partial class LeagueSkin {
         SelectTag(Button("CounterSrcDual"),s.rankedCounterSource=="dual");
         SelectTag(Button("CounterSrcQq101"),s.rankedCounterSource=="qq101");
         SelectTag(Button("CounterSrcOpgg"),s.rankedCounterSource=="opgg");
-        Text("RankedCounterSourceDesc").Text=s.rankedCounterSource=="qq101"
-            ?"当前：仅国服 101（国服 101 对位胜率与分路样本）"
-            :s.rankedCounterSource=="opgg"
-            ?"当前：仅 OP.GG 韩服翡翠+（韩服高分段对位样本）"
-            :"当前：双源交叉校验（国服 101 × OP.GG 韩服，推荐）";
+        Button("CounterSrcDual").IsEnabled=Button("CounterSrcQq101").IsEnabled=Button("CounterSrcOpgg").IsEnabled=s.rankedBpCounter;
         SelectTag(Button("FxFull"),s.effect=="full");SelectTag(Button("FxOff"),s.effect=="off");SelectTag(Button("FxStatic"),s.effect=="static");
         Volume.Value=s.volume;
         Volume.IsEnabled=Button("PlaySound").IsEnabled=s.recommendationSound;
@@ -228,58 +213,65 @@ internal sealed partial class LeagueSkin {
             p.Children.Add(r);
         }
     }
-    internal void ShowRankedDataStatus(RankedDataStatus status, string error=null) {
+    internal void ShowRankedDataStatus(RankedDataStatus status, string error=null, bool keepLedgerNote=false) {
+        var summary=Text("RankedDataSummary");
         var staleBanner=Text("RankedSnapshotStaleWarning");
         if(status==null || !String.IsNullOrEmpty(error)) {
-            Text("RankedCounterPatch").Text="读取失败";
-            Text("RankedCounterDetail").Text=String.IsNullOrEmpty(error)?"请点击「刷新状态」重试":error;
-            Text("RankedRunesPatch").Text="读取失败";
-            Text("RankedRunesDetail").Text="—";
-            Text("RankedInsightsPatch").Text="读取失败";
-            Text("RankedInsightsDetail").Text="—";
-            Text("RankedLedgerCount").Text="本地账本状态读取失败";
+            summary.Text="排位数据暂时无法读取";
+            summary.View.Foreground=Brush("#E4AE9B");
+            Text("RankedLedgerCount").Text="暂无对线记录";
             staleBanner.Text="";
             VisibleIf("RankedSnapshotStaleWarning",false);
             return;
         }
-        var c=status.counter;
-        Text("RankedCounterPatch").Text=(c!=null && c.exists && !String.IsNullOrWhiteSpace(c.patch))?"版本 "+c.patch:"未找到快照";
-        Text("RankedCounterDetail").Text=(c!=null && c.exists)?(c.champions+" 英雄 · "+c.consensus+" 双源共识"):"—";
-        var r=status.runes;
-        Text("RankedRunesPatch").Text=(r!=null && r.exists && !String.IsNullOrWhiteSpace(r.patch))?"版本 "+r.patch:"未找到快照";
-        Text("RankedRunesDetail").Text=(r!=null && r.exists)?(r.champions+" 英雄 · "+r.pages+" 方案 · "+r.icons+" 图标"):"—";
-        var ins=status.insights;
-        Text("RankedInsightsPatch").Text=(ins!=null && ins.exists && !String.IsNullOrWhiteSpace(ins.patch))?"版本 "+ins.patch:"未找到快照";
-        Text("RankedInsightsDetail").Text=(ins!=null && ins.exists)?(ins.soloKills+" 单杀 · "+ins.itemPrices+" 装备价"):"—";
+        bool ready=status.counter!=null && status.counter.exists && status.runes!=null && status.runes.exists && status.insights!=null && status.insights.exists;
+        string patch=!String.IsNullOrWhiteSpace(status.snapshotPatch)?status.snapshotPatch
+            :(status.counter!=null && !String.IsNullOrWhiteSpace(status.counter.patch)?status.counter.patch:"");
+        if(!ready) {
+            summary.Text="排位数据尚未就绪";
+            summary.View.Foreground=Brush("#E4AE9B");
+        } else if(status.stale) {
+            if(status.staleReason=="behind_client" && !String.IsNullOrWhiteSpace(patch))
+                summary.Text="当前为 "+patch+" 数据，检测到游戏已更新";
+            else if(!String.IsNullOrWhiteSpace(patch))
+                summary.Text="当前为 "+patch+" 数据，建议检查更新";
+            else
+                summary.Text="排位数据待更新";
+            summary.View.Foreground=Brush("#DFC07A");
+        } else {
+            summary.Text=String.IsNullOrWhiteSpace(patch)?"排位数据已就绪":(patch+" 版本数据已就绪");
+            summary.View.Foreground=Brush("#F0E6D2");
+        }
         bool showStale=status.stale && !String.IsNullOrWhiteSpace(status.staleMessage);
         staleBanner.Text=showStale?status.staleMessage:"";
         VisibleIf("RankedSnapshotStaleWarning",showStale);
-        Text("RankedLiveSnapshot").View.Foreground=Brush(status.stale?"#DFC07A":"#F0E6D2");
         var l=status.ledger;
         int games=l==null?0:l.games;
-        Text("RankedLedgerCount").Text=games>0?("已记录 "+games+" 场排位前 14 分钟对位"):"已记录 0 场排位对位（空闲大厅与排位结算后自动积累）";
-        if(l!=null && !String.IsNullOrWhiteSpace(l.dbPath)) {
-            Text("RankedLedgerPath").Text=l.dbPath;
-            Text("RankedLedgerPath").View.ToolTip=l.dbPath;
-        }
+        Text("RankedLedgerCount").Text=games>0?("已记录 "+games+" 场排位对线"):"暂无对线记录";
+        if(!keepLedgerNote) SetRankedLedgerFeedback(null,false);
     }
     internal void SetRankedLedgerFeedback(string text, bool error=false) {
-        var label=Text("RankedLedgerFeedback");
-        label.Text=text??"";
+        var label=Text("RankedLedgerNote");
+        if(String.IsNullOrWhiteSpace(text)) {
+            label.Text="仅保存在本机，打完排位后自动更新。";
+            label.View.Foreground=Brush("#A09B8C");
+            return;
+        }
+        label.Text=text;
         label.View.Foreground=Brush(error?"#E4AE9B":"#0AC8B9");
-        VisibleIf("RankedLedgerFeedback",!String.IsNullOrWhiteSpace(text));
     }
     internal void SetRankedSyncState(string text, bool isSyncing, bool isError=false, bool isWarning=false) {
         var label=Text("RankedSyncStatus");
-        label.Text=String.IsNullOrWhiteSpace(text)?"等待检查排位数据更新状态…":text;
+        label.Text=String.IsNullOrWhiteSpace(text)?"空闲时自动保持最新":text;
         label.View.Foreground=Brush(isError?"#E4AE9B":isSyncing?"#0AC8B9":isWarning?"#DFC07A":"#A09B8C");
-        string caption=isSyncing?"暂停更新":"立即更新排位数据";
+        string caption=isSyncing?"暂停更新":"检查更新";
         RankedSyncNow.Content=caption;
-        System.Windows.Automation.AutomationProperties.SetName(RankedSyncNow, caption);
+        System.Windows.Automation.AutomationProperties.SetName(RankedSyncNow, isSyncing?"暂停排位数据更新":"检查排位数据更新");
     }
     internal void SetRankedPreviewStatus(string text, bool highlight=false, bool error=false) {
         var label=Text("RankedPreviewStatus");
         label.Text=text??"";
         label.View.Foreground=Brush(error?"#E4AE9B":highlight?"#0AC8B9":"#A09B8C");
+        VisibleIf("RankedPreviewStatus",!String.IsNullOrWhiteSpace(text));
     }
 }
