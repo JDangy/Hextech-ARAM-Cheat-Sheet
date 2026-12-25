@@ -87,9 +87,15 @@ _NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW：客户端没开时不要�
 NEG_TTL = 20.0
 LCU_RUNNING_NEG_TTL = 2.0
 LCU_WMI_COOLDOWN = 10.0
+LCU_ELEVATED_WMI_COOLDOWN = 60.0
+LCU_UX_LOG_COOLDOWN = 10.0
 LCU_PROCESS_PROBE_INTERVAL = 1.0
 LCU_REFUSED_REDISCOVER_INTERVAL = 5.0
+SESSION_META_OFFLINE_GRACE_S = 45.0
 _LOCKFILE_TOKEN_RE = re.compile(r'^[\w-]+$', re.ASCII)
+_UX_LOG_PORT_RE = re.compile(r'--app-port=(\d+)', re.ASCII)
+_UX_LOG_TOKEN_RE = re.compile(r'--remoting-auth-token=([\w-]+)', re.ASCII)
+_UX_LOG_CHUNK_BYTES = 64 * 1024
 # One local poll per 400 ms state tick during a queue/selection. A live game
 # still gets the normal 2 s phase cache and 1.2 s read timeout.
 _DRAFT_POLL = .35
@@ -435,26 +441,190 @@ def _is_lockfile_live(pid, port, *, active_pids=None, from_env=False):
     return False
 
 
-def _lcu_port_token_from_lockfile(ux_pids=None):
-    """Discover `(port, token)` from LeagueClient's `lockfile` with zero PowerShell overhead."""
+def _inspect_lockfile_candidates(ux_pids=None):
+    """Discover `(port, token)` from LeagueClient's `lockfile` and report observed file bytes."""
     client_pids = _pt_cache.get('league_client_pids')
     if ux_pids is not None or client_pids is not None:
         active_pids = set(ux_pids or ()) | set(client_pids or ())
     else:
         active_pids = None
+    observed_bytes = None
     for path, from_env in _lcu_lockfile_candidates(client_pids=client_pids, ux_pids=ux_pids):
         try:
             if not path.is_file():
                 continue
+            fsize = path.stat().st_size
         except OSError:
             continue
         raw = _read_lockfile_shared(path)
+        if fsize == 0 or not raw.strip():
+            observed_bytes = 0
+            continue
+        if observed_bytes is None:
+            observed_bytes = fsize
         parsed = parse_lockfile_content(raw)
         if not parsed:
             continue
         if _is_lockfile_live(parsed['pid'], parsed['port'], active_pids=active_pids, from_env=from_env):
-            return (str(parsed['port']), parsed['password'])
+            return (str(parsed['port']), parsed['password']), fsize
+    return None, observed_bytes
+
+
+def _lcu_port_token_from_lockfile(ux_pids=None):
+    """Discover `(port, token)` from LeagueClient's `lockfile` with zero PowerShell overhead."""
+    discovered, _ = _inspect_lockfile_candidates(ux_pids=ux_pids)
+    return discovered
+
+
+def _ux_log_directories(client_pids=None, ux_pids=None):
+    """Yield deduplicated directories that may contain `*_LeagueClientUx.log` files."""
+    seen = set()
+
+    def _emit_dir(path):
+        try:
+            p = Path(path)
+            if not p.is_dir():
+                return None
+            key = os.path.normcase(os.path.abspath(str(p)))
+        except (OSError, ValueError):
+            return None
+        if key in seen:
+            return None
+        seen.add(key)
+        return p
+
+    env_dir = os.environ.get('LOL_UX_LOG_DIR')
+    if env_dir:
+        d = _emit_dir(env_dir)
+        if d:
+            yield d
+
+    roots = []
+    for path, _ in _lcu_lockfile_candidates(client_pids=client_pids, ux_pids=ux_pids):
+        parent = path.parent
+        roots.append(parent)
+        roots.append(parent.parent)
+    try:
+        from game_cfg import CANDIDATES
+        for cfg in CANDIDATES:
+            root = Path(cfg).parent.parent
+            roots.append(root)
+            roots.append(root.parent)
+    except Exception:
+        pass
+    for root in roots:
+        for sub in (
+            root / 'Logs' / 'LeagueClient Logs',
+            root / 'Logs' / 'LeagueClientUx Logs',
+            root / 'LeagueClient' / 'Logs' / 'LeagueClient Logs',
+            root / 'LeagueClient' / 'Logs' / 'LeagueClientUx Logs',
+        ):
+            d = _emit_dir(sub)
+            if d:
+                yield d
+
+
+def _verify_lcu_endpoint(port, token, timeout=0.4):
+    """Confirm a candidate `(port, token)` responds to local HTTPS LCU without 401/403."""
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= port_num <= 65535) or not token or not _LOCKFILE_TOKEN_RE.fullmatch(token):
+        return False
+    if not _tcp_port_open(port_num, timeout=min(0.15, timeout)):
+        return False
+    auth = base64.b64encode(f'riot:{token}'.encode('utf-8')).decode('ascii')
+    req = urllib.request.Request(
+        f'https://127.0.0.1:{port_num}/lol-gameflow/v1/gameflow-phase',
+        headers={'Authorization': 'Basic ' + auth},
+    )
+    try:
+        with _OPENER.open(_local(req), timeout=timeout) as resp:
+            status = getattr(resp, 'status', 200) or 200
+            return 200 <= int(status) < 300
+    except urllib.error.HTTPError as err:
+        # 404 means HTTPS + Basic auth succeeded on a live LCU without gameflow ready yet; 401/403 is invalid token.
+        return int(getattr(err, 'code', 0) or 0) == 404
+    except (OSError, http.client.HTTPException, ValueError, TypeError):
+        return False
+
+
+def _extract_port_token_from_ux_log_file(path):
+    """Read bounded head+tail bytes from one `LeagueClientUx.log` and extract `(port, token)`."""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        with path.open('rb') as f:
+            head = f.read(_UX_LOG_CHUNK_BYTES)
+            tail = b''
+            if size > _UX_LOG_CHUNK_BYTES:
+                f.seek(max(0, size - _UX_LOG_CHUNK_BYTES))
+                tail = f.read(_UX_LOG_CHUNK_BYTES)
+    except OSError:
+        return None
+    for chunk in (head, tail):
+        if not chunk:
+            continue
+        text = chunk.decode('utf-8', errors='ignore')
+        ports = _UX_LOG_PORT_RE.findall(text)
+        tokens = _UX_LOG_TOKEN_RE.findall(text)
+        if not ports or not tokens:
+            continue
+        port_s, tok_s = ports[-1], tokens[-1]
+        try:
+            port_n = int(port_s)
+        except ValueError:
+            continue
+        if 1 <= port_n <= 65535 and _LOCKFILE_TOKEN_RE.fullmatch(tok_s):
+            return (str(port_n), tok_s)
     return None
+
+
+def _lcu_port_token_from_ux_log(ux_pids=None, *, verify_endpoint=True):
+    """Fallback zero-elevation discovery from `*_LeagueClientUx.log` (never logs credentials)."""
+    client_pids = _pt_cache.get('league_client_pids')
+    ux_pid_set = {int(p) for p in (ux_pids or ()) if isinstance(p, int) and p > 0}
+    now = time.time()
+    candidates = []
+    for log_dir in _ux_log_directories(client_pids=client_pids, ux_pids=ux_pids):
+        try:
+            for item in log_dir.glob('*_LeagueClientUx.log'):
+                try:
+                    st = item.stat()
+                except OSError:
+                    continue
+                pid_match = False
+                parts = item.name.split('_')
+                if len(parts) >= 3 and parts[-2].isdigit():
+                    pid_match = int(parts[-2]) in ux_pid_set
+                if not pid_match and (now - st.st_mtime) > 86400:
+                    continue
+                candidates.append((1 if pid_match else 0, st.st_mtime, item))
+        except OSError:
+            continue
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    for _, _, path in candidates[:3]:
+        pt = _extract_port_token_from_ux_log_file(path)
+        if not pt:
+            continue
+        if not verify_endpoint or _verify_lcu_endpoint(pt[0], pt[1]):
+            return pt
+    return None
+
+
+def lcu_blocked_reason():
+    """Return structured sanitized LCU block reason (e.g. `'elevated_lockfile_empty'`) or `None`."""
+    return _pt_cache.get('lcu_blocked_reason')
+
+
+def is_lcu_blocked_elevated(now=None):
+    """True when elevated WeGame/0-byte lockfile backoff is active and WMI is in 60s cooldown."""
+    if _pt_cache.get('lcu_blocked_reason') != 'elevated_lockfile_empty':
+        return False
+    ts = time.time() if now is None else float(now)
+    return (ts - _pt_cache.get('wmi_at', float('-inf'))) < LCU_ELEVATED_WMI_COOLDOWN
 
 
 def _lcu_client_presence(now, *, force=False):
@@ -472,26 +642,41 @@ def _lcu_client_presence(now, *, force=False):
         if ids and ids != previous:
             _pt_cache['neg_at'] = 0.0
             _pt_cache['wmi_at'] = 0.0
+            _pt_cache['ux_log_at'] = 0.0
+            _pt_cache['wmi_empty_streak'] = 0
+            _pt_cache['lcu_blocked_reason'] = None
+        elif not ids and not _pt_cache.get('league_client_pids'):
+            _pt_cache['wmi_empty_streak'] = 0
+            _pt_cache['lcu_blocked_reason'] = None
         _pt_cache['process_last_ids'] = ids
     return ids
 
 
 def lcu_port_token(force=False):
     """优先从 LeagueClient `lockfile` 取 (port, token)（零 PowerShell / 兼容 WeGame 提权），
-    仅在 `lockfile` 不可用时回退 WMI 命令行。凭据只在本进程内存里，不打印不落盘。"""
+    仅在 `lockfile` 不可用时回退 WMI 命令行及 `LeagueClientUx.log`。凭据只在本进程内存里，不打印不落盘。"""
     with _pt_lock:
         now = time.time()
         if not force and _pt_cache['pt'] and now - _pt_cache['at'] < 600:
             return _pt_cache['pt']
         clients = _lcu_client_presence(now, force=force)
         has_client = bool(clients) or bool(_pt_cache.get('league_client_pids'))
+        if not has_client:
+            _pt_cache['lcu_blocked_reason'] = None
+            _pt_cache['wmi_empty_streak'] = 0
         retry_after = LCU_RUNNING_NEG_TTL if has_client else NEG_TTL
         if not force and now - _pt_cache['neg_at'] < retry_after:
             return None                  # 客户端存在时较快重试，缺失或未知时维持低开销
 
-        discovered = _lcu_port_token_from_lockfile(clients)
+        discovered, lockfile_bytes = _inspect_lockfile_candidates(clients)
+        wmi_ran_empty = False
         if discovered is None:
-            wmi_ready = force or (now - _pt_cache.get('wmi_at', float('-inf')) >= LCU_WMI_COOLDOWN)
+            wmi_cooldown = (
+                LCU_ELEVATED_WMI_COOLDOWN
+                if _pt_cache.get('lcu_blocked_reason') == 'elevated_lockfile_empty'
+                else LCU_WMI_COOLDOWN
+            )
+            wmi_ready = force or (now - _pt_cache.get('wmi_at', float('-inf')) >= wmi_cooldown)
             if wmi_ready:
                 _pt_cache['wmi_at'] = now
                 try:
@@ -512,13 +697,43 @@ def lcu_port_token(force=False):
                 n = re.search(r'--remoting-auth-token=([\w-]+)', out)
                 if m and n:
                     discovered = (m.group(1), n.group(1))
+                else:
+                    wmi_ran_empty = True
+
+        if discovered is None and has_client:
+            ux_ready = force or wmi_ran_empty or (now - _pt_cache.get('ux_log_at', float('-inf')) >= LCU_UX_LOG_COOLDOWN)
+            if ux_ready:
+                _pt_cache['ux_log_at'] = now
+                discovered = _lcu_port_token_from_ux_log(clients)
 
         if not discovered:
+            if has_client and wmi_ran_empty:
+                streak = int(_pt_cache.get('wmi_empty_streak') or 0) + 1
+                _pt_cache['wmi_empty_streak'] = streak
+                # Wait for 2 consecutive empty WMI probes (initial + 10s retry) before declaring
+                # elevated_lockfile_empty and escalating to 60s backoff, avoiding false positives during client boot.
+                if streak >= 2:
+                    _pt_cache['lcu_blocked_reason'] = 'elevated_lockfile_empty'
+                    log_key = (
+                        tuple(sorted(clients or ())),
+                        tuple(sorted(_pt_cache.get('league_client_pids') or ())),
+                        lockfile_bytes,
+                    )
+                    if _pt_cache.get('lcu_blocked_logged_key') != log_key:
+                        _pt_cache['lcu_blocked_logged_key'] = log_key
+                        lf_desc = str(lockfile_bytes) if lockfile_bytes is not None else 'missing'
+                        print(
+                            f'LCU 连接受限: reason=elevated_lockfile_empty lockfile_bytes={lf_desc} '
+                            f'(WMI 探测已退避至 {int(LCU_ELEVATED_WMI_COOLDOWN)}s，改用本地日志与 2999 兜底)',
+                            flush=True,
+                        )
             _pt_cache['neg_at'] = now
             if force:
                 _pt_cache['pt'] = None
                 _pt_cache['at'] = 0.0
             return None
+        _pt_cache['lcu_blocked_reason'] = None
+        _pt_cache['wmi_empty_streak'] = 0
         if discovered != _pt_cache['pt']:
             _forget_draft()
         _pt_cache['pt'] = discovered
@@ -601,6 +816,28 @@ def lcu_lobby_info(min_gap=2.0, timeout=0.8):
     return _lobby['data']
 
 
+def _log_queue_info():
+    """Return local LeagueClient.log queue/mode metadata when LCU HTTP is unavailable."""
+    from ranked_counter import RANKED_QUEUES, is_ranked_test_metadata
+    qid = _client_log.queue_id
+    gmode = _client_log.game_mode
+    is_custom = _client_log.is_custom_game
+    mid = _client_log.map_id
+    if qid is None and not gmode and is_custom is None and mid is None:
+        return {}
+    info = {
+        'queueId': qid,
+        'gameMode': gmode,
+        'isCustomGame': is_custom if isinstance(is_custom, bool) else None,
+        'mapId': mid if (type(mid) is int and mid > 0) else None,
+        'isRanked': qid in RANKED_QUEUES,
+        'isRankedTest': is_ranked_test_metadata(
+            queue_id=qid, game_mode=gmode, is_custom_game=is_custom, map_id=mid,
+        ),
+    }
+    return info
+
+
 def lcu_queue_info(min_gap=1.5, timeout=1.0):
     """Return normalized queue/mode metadata from local read-only gameflow (+ lobby fallback)."""
     from ranked_counter import queue_metadata
@@ -616,6 +853,11 @@ def lcu_queue_info(min_gap=1.5, timeout=1.0):
         lobby = lcu_lobby_info(min_gap=max(min_gap, 2.0) if min_gap > 0 else 0.0, timeout=min(timeout, 0.8))
         if lobby is not None:
             info = queue_metadata(session, lobby_session=lobby)
+    if (info.get('queueId') is None and not info.get('gameMode')
+            and info.get('isCustomGame') is None and phase is None):
+        log_info = _log_queue_info()
+        if log_info:
+            return log_info
     return info
 
 
@@ -1521,9 +1763,21 @@ _DISALLOWED_TEST_MODES_GS = frozenset((
 ))
 
 
-def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fetch_queue_info):
+def resolve_session_metadata_for_state(
+    sm_state,
+    lcu_phase_value,
+    last_meta,
+    fetch_queue_info,
+    *,
+    now=None,
+    offline_since=None,
+    offline_grace_s=SESSION_META_OFFLINE_GRACE_S,
+):
     """Resolve active session metadata (`queueId`, `gameMode`, `isCustomGame`, `mapId`, `isRankedTest`)
     with zero extra in-game polling and continuity across 2999 live & EndOfGame phases.
+
+    Distinguishes Python `None` (LCU unavailable / transient gap -> grace-preserved) from
+    explicit `'None'` / `'TerminatedInError'` (confirmed idle lobby -> immediately cleared).
 
     Returns (active_meta_dict, updated_last_meta_dict_or_none).
     """
@@ -1613,8 +1867,17 @@ def resolve_session_metadata_for_state(sm_state, lcu_phase_value, last_meta, fet
             ):
                 active['isRankedTest'] = True
         next_last = dict(active) if has_live_signal else None
+    elif lcu_phase_value is None and sm_state == OFFLINE and prev:
+        # LCU unavailable or transient handoff between ChampSelect and 2999:
+        # keep last_meta within the grace window instead of wiping queueId=420/440.
+        within_grace = (
+            offline_since is None
+            or now is None
+            or (float(now) - float(offline_since)) <= float(offline_grace_s)
+        )
+        next_last = dict(prev) if within_grace else None
     else:
-        # Phase is None / 'None' / TerminatedInError -> clear sticky session metadata.
+        # Explicit 'None' / 'TerminatedInError' / expired offline grace -> clear sticky session metadata.
         next_last = None
 
     return active, next_last
@@ -1681,20 +1944,25 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     last_custom = None
     last_map_id = None
     last_ranked_test = None
+    last_lcu_blocked = None
     last_session_meta = None
+    offline_meta_since = None
     next_roster_poll = 0.0
     print(f'状态识别已启动 -> {out_path}', flush=True)
 
     def emit(payload, confirmed_lobby=False):
         nonlocal last_write, last_state, last_mode, last_roster, last_inventory
-        nonlocal last_lcu_phase, last_queue_id, last_custom, last_map_id, last_ranked_test
+        nonlocal last_lcu_phase, last_queue_id, last_custom, last_map_id, last_ranked_test, last_lcu_blocked
         if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
             payload = dict(payload, draftUnavailable=True)
         if confirmed_lobby:
             payload = dict(payload, lobbyConfirmed=True)
-        lcu_ph = _pt_cache.get('phase')
-        if lcu_ph and 'lcuPhase' not in payload:
-            payload = dict(payload, lcuPhase=lcu_ph)
+        eff_ph = _pt_cache.get('phase') or _pt_cache.get('log_phase')
+        if eff_ph and 'lcuPhase' not in payload:
+            payload = dict(payload, lcuPhase=eff_ph)
+        blocked_reason = lcu_blocked_reason()
+        if blocked_reason and 'lcuBlockedReason' not in payload:
+            payload = dict(payload, lcuBlockedReason=blocked_reason)
         with open(out_path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(payload, ensure_ascii=False) + '\n')
         last_write, last_state = payload.get('wall') or time.time(), payload.get('state')
@@ -1706,6 +1974,7 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         last_custom = payload.get('isCustomGame')
         last_map_id = payload.get('mapId')
         last_ranked_test = payload.get('isRankedTest')
+        last_lcu_blocked = payload.get('lcuBlockedReason')
 
     while True:
         metrics.flush()
@@ -1729,6 +1998,7 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             }
             if any(v is not None for v in cs_meta.values()):
                 last_session_meta = cs_meta
+            offline_meta_since = None
             emit(cs)
             sm.state = cs['state']
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
@@ -1768,21 +2038,29 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         # while idle rules out an active match, so do not block that worker
         # on port 2999. Unknown phases still probe for mid-game startup.
         ph = _pt_cache.get('phase')
+        effective_phase = ph or _pt_cache.get('log_phase')
         idle = sm.state in (OFFLINE, CHAMP_SELECT)
-        if idle and ph in _PREGAME:
+        if idle and effective_phase in _PREGAME:
             metrics.count('pregame_skipped_game_api')
             s = None
         else:
             with metrics.span('game_api'):
-                quick = idle and ph in (None, 'None')
+                quick = idle and effective_phase in (None, 'None')
                 s = sample_of(fetch(timeout=_IDLE_GAME_TIMEOUT) if quick else fetch())
         confirmed_lobby = False
         if s is None:
-            lobby_phase = ph or _pt_cache.get('log_phase')
-            confirmed_lobby = lobby_phase in _PREGAME or lobby_phase in ('EndOfGame', 'PreEndOfGame', 'WaitingForStats')
-            sm.phase = LOADING if ph == 'GameStart' else (WAITING if ph == 'InProgress' else None)
-            sm.known_hero = lcu_champion() if sm.phase else (None, None)
-            sm.draft = lcu_draft() if sm.phase else None
+            confirmed_lobby = effective_phase in _PREGAME or effective_phase in ('EndOfGame', 'PreEndOfGame', 'WaitingForStats')
+            sm.phase = LOADING if effective_phase == 'GameStart' else (WAITING if effective_phase == 'InProgress' else None)
+            if sm.phase:
+                lcu_hero = lcu_champion()
+                if lcu_hero != (None, None) or not (sm.known_hero and sm.known_hero != (None, None)):
+                    sm.known_hero = lcu_hero
+                lcu_d = lcu_draft()
+                if lcu_d is not None:
+                    sm.draft = lcu_d
+            else:
+                sm.known_hero = (None, None)
+                sm.draft = None
             if not sm.phase:
                 sm.loading_roster, next_roster_poll = None, 0.0
             elif now >= next_roster_poll and sm.loading_roster is None:
@@ -1793,18 +2071,28 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             if not isinstance(s.get('t'), (int,float)) or s['t'] >= 1:
                 sm.loading_roster, next_roster_poll = None, 0.0
         evs = sm.feed(s)
+        if sm.state == OFFLINE and effective_phase is None and last_session_meta:
+            if offline_meta_since is None:
+                offline_meta_since = now
+        else:
+            offline_meta_since = None
         wrote = False
         active_meta, last_session_meta = resolve_session_metadata_for_state(
-            sm.state, ph, last_session_meta,
+            sm.state, effective_phase, last_session_meta,
             lambda: lcu_queue_info(min_gap=5.0, timeout=0.6),
+            now=now,
+            offline_since=offline_meta_since,
         )
+        if last_session_meta is None:
+            offline_meta_since = None
         phase_or_queue_changed = (
-            (ph != last_lcu_phase)
+            (effective_phase != last_lcu_phase)
             or (active_meta.get('queueId') != last_queue_id)
             or (active_meta.get('isCustomGame') != last_custom)
             or (active_meta.get('mapId') != last_map_id)
             or (active_meta.get('gameMode') and active_meta.get('gameMode') != last_mode)
             or ((True if active_meta.get('isRankedTest') is True else None) != last_ranked_test)
+            or (lcu_blocked_reason() != last_lcu_blocked)
         )
         for kind, payload in evs:
             fresh = (now - last_write) >= heartbeat

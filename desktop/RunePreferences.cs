@@ -10,6 +10,7 @@ internal sealed partial class LeagueSkin {
     internal Button QuickRankedSettings, QuickRankedPreview, QuickAramDatabase, QuickAramSettings;
     internal Button RankedClearLedger, RankedSyncNow;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
+    internal Button RestartAsAdmin, RankedRestartAsAdmin;
     internal Action<Action<ShortcutSettings>> ChangePreference;
     RuneLibrary library;
     MediaPlayer audition;
@@ -31,6 +32,31 @@ internal sealed partial class LeagueSkin {
         VisibleIf("RankedRuntimeDetail",!String.IsNullOrWhiteSpace(detail));
         RefreshIdleSubtitle();
     }
+    internal void SetRuntimePrivilege(bool isAdmin) {
+        var label = Text("RuntimePrivilegeValue");
+        label.Text = isAdmin ? "管理员（兼容 WeGame 提权客户端）" : "标准权限";
+        label.View.Foreground = Brush(isAdmin ? "#4CD8C8" : "#9E988C");
+        if (isAdmin) SetWeGameElevationHint(false);
+    }
+    internal void SetWeGameElevationHint(bool visible) {
+        VisibleIf("WeGameElevationBanner", visible);
+        VisibleIf("RankedElevationBanner", visible);
+        if (!visible) SetWeGameElevationFeedback(null, false);
+    }
+    internal void SetWeGameElevationFeedback(string text, bool isError) {
+        string color = isError ? "#E49D8A" : "#C8AA6E";
+        bool show = !String.IsNullOrWhiteSpace(text);
+        foreach (string name in new[] { "WeGameElevationFeedback", "RankedElevationFeedback" }) {
+            var label = Text(name);
+            label.Text = text ?? "";
+            label.View.Foreground = Brush(color);
+            VisibleIf(name, show);
+        }
+    }
+    internal void SetElevatedRestartBusy(bool busy) {
+        RestartAsAdmin.IsEnabled = !busy;
+        RankedRestartAsAdmin.IsEnabled = !busy;
+    }
     void InitialisePages() {
         NavSettings=Button("NavSettings"); NavDatabase=NavLibrary=Button("NavDatabase"); ButtonForData=Button("NavData");
         NavRanked=NavRankedSettings=Button("NavRanked"); NavRankedPreview=Button("NavRankedPreview");
@@ -40,6 +66,7 @@ internal sealed partial class LeagueSkin {
         RankedClearLedger=Button("RankedClearLedger"); RankedSyncNow=Button("RankedSyncNow");
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
+        RestartAsAdmin=Button("RestartAsAdmin"); RankedRestartAsAdmin=Button("RankedRestartAsAdmin");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
         NavSettings.Click+=delegate{ ShowPage("draft"); };
         NavRanked.Click+=delegate{ ShowPage("ranked-settings"); };

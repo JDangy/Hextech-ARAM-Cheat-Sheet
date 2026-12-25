@@ -1064,9 +1064,27 @@ class Panel:
             # Focus can change while a bitmap is painted. Revalidate immediately
             # before showing it behind the user's active application.
             self.visible = True
-            if (not self._passive_game_visible() or not self._retain_background(self.game)
+            if not self._passive_game_visible():
+                self.hide()
+                return False
+            if (not self._retain_background(self.game)
                     or not u32.SetWindowPos(self.hwnd, None, 0, 0, 0, 0,
                                            LAYER_FLAGS | SWP_NOZORDER | SWP_SHOWWINDOW)):
+                if persistent and getattr(self, 'view_kind', None) in RANKED_BP_PERSISTENT_VIEWS:
+                    # UIPI can reject non-elevated Z-ordering against an elevated client while unfocused.
+                    # Keep the persistent panel pending so focus return immediately promotes it via HWND_TOPMOST.
+                    u32.ShowWindow(self.hwnd, 0)
+                    self.visible = False
+                    self.backgrounded = False
+                    self.hidden_by_focus = True
+                    self.persistent = True
+                    self._fg = fg_before
+                    self.desired = True
+                    now = time.time()
+                    self.shown_at, self.last_top = now, now
+                    self.last_check = now + 0.8
+                    self.watch.reset()
+                    return True
                 self.hide()
                 return False
             self.hidden_by_focus = False
@@ -1191,6 +1209,7 @@ class Panel:
             self.ranked_matchup_hotkeys_pending = []
         demoted = not owner_on_top and _topmost(self.hwnd)
         if demoted and not u32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, LAYER_FLAGS | SWP_HIDEWINDOW):
+            self.backgrounded = False
             return False
 
         # Other retained panels may sit between this one and the game. Leave a settled
@@ -1202,6 +1221,7 @@ class Panel:
             if candidate == self.hwnd:
                 if demoted:
                     if not u32.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, LAYER_FLAGS | SWP_NOZORDER | SWP_SHOWWINDOW):
+                        self.backgrounded = False
                         return False
                 if entering and self._controls and self._background_draft_controls():
                     self._position_controls()
@@ -1215,11 +1235,15 @@ class Panel:
         else:
             after = first if first and not _topmost(first) else None
         if not u32.SetWindowPos(self.hwnd, after, 0, 0, 0, 0, LAYER_FLAGS | (SWP_SHOWWINDOW if demoted else 0)):
+            self.backgrounded = False
             return False
         settled = bool(_topmost(self.hwnd)) == owner_on_top
-        if settled and self._controls and self._background_draft_controls():
+        if not settled:
+            self.backgrounded = False
+            return False
+        if self._controls and self._background_draft_controls():
             self._position_controls()
-        return settled
+        return True
 
     def update_retained_image(self, image):
         """Swap pixels in the existing passive window without raising it or enabling its controls."""

@@ -60,16 +60,47 @@ _QUEUE_ID_RE = re.compile(rb'(?:"queueId"\s*:\s*|\bqueueId\s*[=:]\s*)(\d+)')
 _QUEUE_OBJ_RE = re.compile(rb'"queue"\s*:\s*\{')
 _DIRECT_ID_RE = re.compile(rb'"id"\s*:\s*(\d+)')
 _QUEUE_TYPE_RE = re.compile(rb'"(?:queueType|type)"\s*:\s*"(RANKED_SOLO_5x5|RANKED_FLEX_SR)"')
+_GAME_MODE_RE = re.compile(rb'"gameMode"\s*:\s*"([A-Za-z0-9_]+)"')
+_IS_CUSTOM_RE = re.compile(rb'"isCustomGame"\s*:\s*(true|false)')
+_MAP_ID_RE = re.compile(rb'"mapId"\s*:\s*(\d+)')
+_MAP_OBJ_ID_RE = re.compile(rb'"map"\s*:\s*\{[^{}]{0,240}"id"\s*:\s*(\d+)')
+_CATALOG_MARKERS = (
+    b'"queues"',
+    b'"availablequeues"',
+    b'"queueids"',
+    b'/lol-game-queues/',
+    b'game-queues',
+    b'queue-config',
+    b'eligibility',
+    b'telemetry',
+)
 _QUEUE_CLEAR_PHASES = frozenset(('None', 'TerminatedInError', 'EndOfGame', 'WaitingForStats'))
+_ACTIVE_SESSION_PHASES = frozenset(('Lobby', 'Matchmaking', 'ReadyCheck', 'ChampSelect', 'GameStart', 'InProgress'))
 _SESSION = b'rcp-be-lol-champ-select| /lol-champ-select/v1/session: '
 _DELETE = b'rcp-be-lol-champ-select| Deleting champ select session.'
 _TAIL = 512 * 1024
 _QUEUE_LOOKBACK = 4 * 1024 * 1024
 
 
+def _is_catalog_or_telemetry_line(body):
+    low = body.lower()
+    if any(marker in low for marker in _CATALOG_MARKERS):
+        return True
+    # Reject top-level JSON array payloads (e.g. list of all game queues).
+    pipe_idx = body.find(b'|')
+    after = body[pipe_idx + 1:].lstrip() if pipe_idx >= 0 else body.lstrip()
+    if after.startswith(b'['):
+        return True
+    colon_idx = after.find(b':')
+    if 0 <= colon_idx < 80 and after[colon_idx + 1:].lstrip().startswith(b'['):
+        return True
+    return False
+
+
 def _extract_queue_id_from_queue_obj(body):
     """Extract top-level `id` or `type` from a JSON `"queue": {...}` object, skipping nested objects like `gameTypeConfig`."""
     fallback_type = None
+    found_ids = set()
     for match in _QUEUE_OBJ_RE.finditer(body):
         start = match.end()
         limit = min(len(body), start + 4096)
@@ -111,33 +142,67 @@ def _extract_queue_id_from_queue_obj(body):
             try:
                 qid = int(idm.group(1))
                 if qid > 0:
-                    return qid
+                    found_ids.add(qid)
             except ValueError:
                 pass
         if fallback_type is None:
             tm = _QUEUE_TYPE_RE.search(top_level)
             if tm:
                 fallback_type = 420 if tm.group(1) == b'RANKED_SOLO_5x5' else 440
+    if len(found_ids) == 1:
+        return next(iter(found_ids))
+    if len(found_ids) > 1:
+        return None
     return fallback_type
 
 
 def _extract_queue_id(body):
-    """Extract positive queueId from JSON/kv gameflow, lobby, or matchmaking log lines."""
-    qm = _QUEUE_ID_RE.search(body)
-    if qm:
+    """Extract positive queueId from active room/matchmaking/gameflow lines, ignoring catalog/telemetry lists."""
+    if _is_catalog_or_telemetry_line(body):
+        return None
+    qids = set()
+    for raw in _QUEUE_ID_RE.findall(body):
         try:
-            qid = int(qm.group(1))
+            qid = int(raw)
             if qid > 0:
-                return qid
+                qids.add(qid)
         except ValueError:
             pass
+    if len(qids) == 1:
+        return next(iter(qids))
+    if len(qids) > 1:
+        return None
     obj_qid = _extract_queue_id_from_queue_obj(body)
     if obj_qid:
         return obj_qid
-    tm = _QUEUE_TYPE_RE.search(body)
-    if tm:
-        return 420 if tm.group(1) == b'RANKED_SOLO_5x5' else 440
+    types = set(_QUEUE_TYPE_RE.findall(body))
+    if len(types) == 1:
+        return 420 if next(iter(types)) == b'RANKED_SOLO_5x5' else 440
     return None
+
+
+def _extract_session_meta_fields(body):
+    """Extract optional `(gameMode, isCustomGame, mapId)` from active session/lobby/gameflow log lines."""
+    if _is_catalog_or_telemetry_line(body):
+        return None, None, None
+    gmode = None
+    is_custom = None
+    map_id = None
+    gm = _GAME_MODE_RE.search(body)
+    if gm:
+        gmode = gm.group(1).decode('ascii', 'ignore').strip() or None
+    cm = _IS_CUSTOM_RE.search(body)
+    if cm:
+        is_custom = cm.group(1) == b'true'
+    mm = _MAP_ID_RE.search(body) or _MAP_OBJ_ID_RE.search(body)
+    if mm:
+        try:
+            mid = int(mm.group(1))
+            if mid > 0:
+                map_id = mid
+        except ValueError:
+            pass
+    return gmode, is_custom, map_id
 
 
 class DraftLog:
@@ -151,6 +216,9 @@ class DraftLog:
         self.phase = self.draft = None
         self.last_session = None
         self.queue_id = None
+        self.game_mode = None
+        self.is_custom_game = None
+        self.map_id = None
 
     def clear_draft(self):
         """Clear transient draft/phase during pregame (Lobby/Matchmaking/ReadyCheck) without dropping queue_id."""
@@ -172,11 +240,21 @@ class DraftLog:
             self.last_session = None
             if self.phase in _QUEUE_CLEAR_PHASES:
                 self.queue_id = None
+                self.game_mode = None
+                self.is_custom_game = None
+                self.map_id = None
                 return True
         elif body.startswith(_QUEUE_PREFIXES):
             qid = _extract_queue_id(body)
             if qid:
                 self.queue_id = qid
+            gmode, is_custom, map_id = _extract_session_meta_fields(body)
+            if gmode:
+                self.game_mode = gmode
+            if is_custom is not None:
+                self.is_custom_game = is_custom
+            if map_id is not None:
+                self.map_id = map_id
         elif body.startswith(_DELETE):
             if self.phase == 'ChampSelect':
                 self.phase = None
@@ -209,20 +287,49 @@ class DraftLog:
         return False
 
     def _attach_queue_bp(self, data, session):
-        if self.queue_id:
+        if self.queue_id is not None:
             data['queueId'] = self.queue_id
-        if self.queue_id in (420, 440):
-            from ranked_counter import parse_bp_session
-            bp = parse_bp_session(session, queue_id=self.queue_id)
+        if self.game_mode:
+            data['gameMode'] = self.game_mode
+        if isinstance(self.is_custom_game, bool):
+            data['isCustomGame'] = self.is_custom_game
+        if type(self.map_id) is int and self.map_id > 0:
+            data['mapId'] = self.map_id
+        from ranked_counter import RANKED_QUEUES, is_ranked_test_metadata, parse_bp_session
+        if self.queue_id in RANKED_QUEUES:
+            bp = parse_bp_session(
+                session,
+                queue_id=self.queue_id,
+                game_mode=self.game_mode,
+                is_custom_game=self.is_custom_game,
+                map_id=self.map_id,
+            )
+            if bp is not None:
+                data['bp'] = bp
+        elif is_ranked_test_metadata(
+            queue_id=self.queue_id,
+            game_mode=self.game_mode,
+            is_custom_game=self.is_custom_game,
+            map_id=self.map_id,
+        ):
+            data['isRankedTest'] = True
+            bp = parse_bp_session(
+                session,
+                queue_id=self.queue_id,
+                is_ranked_test=True,
+                game_mode=self.game_mode,
+                is_custom_game=self.is_custom_game,
+                map_id=self.map_id,
+            )
             if bp is not None:
                 data['bp'] = bp
 
-    def _backscan_queue_id(self, path, tail_start):
-        """Scan up to 4MB before the 512KB tail to recover the latest queue_id on large logs."""
+    def _backscan_session_meta(self, path, tail_start):
+        """Scan up to 4MB before the 512KB tail to recover the latest queue/mode metadata on large logs."""
         scan_start = max(0, tail_start - _QUEUE_LOOKBACK)
         length = tail_start - scan_start
         if length <= 0:
-            return None
+            return None, None, None, None
         with path.open('rb') as file:
             file.seek(scan_start)
             chunk = file.read(length)
@@ -230,6 +337,9 @@ class DraftLog:
         if scan_start > 0 and lines:
             lines = lines[1:]
         found_qid = None
+        found_mode = None
+        found_custom = None
+        found_map = None
         for line in lines:
             prefix = line.split(b'|', 2)
             if len(prefix) != 3 or not prefix[0].replace(b'.', b'', 1).isdigit():
@@ -239,12 +349,24 @@ class DraftLog:
             if match:
                 phase = match[1].split(b'::')[-1].decode('ascii', 'ignore')
                 if phase in _QUEUE_CLEAR_PHASES:
-                    found_qid = None
+                    found_qid = found_mode = found_custom = found_map = None
             elif body.startswith(_QUEUE_PREFIXES):
                 qid = _extract_queue_id(body)
                 if qid:
                     found_qid = qid
-        return found_qid
+                gmode, is_custom, map_id = _extract_session_meta_fields(body)
+                if gmode:
+                    found_mode = gmode
+                if is_custom is not None:
+                    found_custom = is_custom
+                if map_id is not None:
+                    found_map = map_id
+        return found_qid, found_mode, found_custom, found_map
+
+    def _backscan_queue_id(self, path, tail_start):
+        """Scan up to 4MB before the 512KB tail to recover the latest queue_id on large logs."""
+        qid, _, _, _ = self._backscan_session_meta(path, tail_start)
+        return qid
 
     def read(self, path, now):
         info = path.stat()
@@ -267,14 +389,23 @@ class DraftLog:
             block = file.read(_TAIL)
         # A log append may end halfway through a UTF-8 character or JSON value.
         complete = block.rfind(b'\n')+1
-        saw_clear = False
+        cleared_at_end = False
         for line in block[:complete].splitlines():
             if self._consume(line):
-                saw_clear = True
-        if jumped and self.queue_id is None and not saw_clear and tail_start > 0:
-            recovered = self._backscan_queue_id(path, tail_start)
-            if recovered:
-                self.queue_id = recovered
+                cleared_at_end = True
+            elif self.phase in _ACTIVE_SESSION_PHASES:
+                cleared_at_end = False
+        if jumped and self.queue_id is None and not cleared_at_end and tail_start > 0:
+            rec_qid, rec_mode, rec_custom, rec_map = self._backscan_session_meta(path, tail_start)
+            if rec_qid is not None or rec_mode is not None or rec_custom is not None:
+                if self.queue_id is None and rec_qid is not None:
+                    self.queue_id = rec_qid
+                if self.game_mode is None and rec_mode is not None:
+                    self.game_mode = rec_mode
+                if self.is_custom_game is None and rec_custom is not None:
+                    self.is_custom_game = rec_custom
+                if self.map_id is None and rec_map is not None:
+                    self.map_id = rec_map
                 if self.phase == 'ChampSelect' and self.draft is not None and self.last_session is not None:
                     self._attach_queue_bp(self.draft, self.last_session)
         self.offset += complete

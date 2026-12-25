@@ -805,6 +805,25 @@ SOFTWARE.
         </StackPanel>
        </Border>
 
+       <!-- WeGame Elevation Notice (visible ONLY when !isAdmin && lcuBlockedReason == elevated_lockfile_empty) -->
+       <Border x:Name="WeGameElevationBanner" Visibility="Collapsed" Margin="0,12,0,0" Background="#11100D" BorderBrush="#4A3C23" BorderThickness="1" CornerRadius="10" Padding="18,13">
+        <Grid>
+         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+         </Grid.ColumnDefinitions>
+         <StackPanel Grid.Column="0" Margin="0,0,18,0" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+           <Ellipse Width="7" Height="7" Fill="#D9B468" Margin="0,1,8,0" UseLayoutRounding="False" SnapsToDevicePixels="False"/>
+           <TextBlock Text="检测到游戏以管理员启动，战绩与段位暂不可读" FontSize="13.5" FontWeight="SemiBold" Foreground="#E8D3A1" LineHeight="19" TextWrapping="Wrap"/>
+          </StackPanel>
+          <TextBlock Text="选人克制、局内装备经济差与 Alt+~ 对线卡仍可正常使用；&#x0a;如需 10 人战绩、对线记录与原生单键 Tab/~，可点右侧以管理员重启。" FontSize="12" Foreground="#A8A296" LineHeight="18" TextWrapping="Wrap" Margin="15,4,0,0"/>
+          <TextBlock x:Name="WeGameElevationFeedback" Visibility="Collapsed" FontSize="11.5" Foreground="#C8AA6E" LineHeight="17" TextWrapping="Wrap" Margin="15,4,0,0" AutomationProperties.LiveSetting="Polite"/>
+         </StackPanel>
+         <Button x:Name="RestartAsAdmin" Grid.Column="1" Content="以管理员重启" Style="{StaticResource Action}" MinWidth="112" Padding="14,6" VerticalAlignment="Center" AutomationProperties.Name="以管理员重启海克斯助手"/>
+        </Grid>
+       </Border>
+
        <!-- 3-Column Environment Health Strip -->
        <Grid Margin="0,14,0,0">
         <Grid.ColumnDefinitions>
@@ -1089,11 +1108,13 @@ SOFTWARE.
           <TextBlock x:Name="AutoLaunchDetail" Style="{StaticResource SettingsCopy}" TextWrapping="Wrap"/>
           <Grid Margin="0,12,0,0">
            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
            <TextBlock Text="中文识别" Style="{StaticResource SettingsValue}" Margin="0,0,18,0"/>
            <TextBlock Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Text="{Binding Text, ElementName=OcrValue}"/>
            <TextBlock Grid.Row="1" Text="启动绑定" Style="{StaticResource SettingsValue}" Margin="0,6,18,0"/>
            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="AutoLaunchBinding" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0"/>
+           <TextBlock Grid.Row="2" Text="运行权限" Style="{StaticResource SettingsValue}" Margin="0,6,18,0"/>
+           <TextBlock Grid.Row="2" Grid.Column="1" x:Name="RuntimePrivilegeValue" Text="标准权限" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0"/>
           </Grid>
          </StackPanel>
          <Button x:Name="AutoLaunchDetect" Grid.Column="1" Style="{StaticResource SectionAction}" Content="重新检测" VerticalAlignment="Top" AutomationProperties.Name="重新检测客户端、中文识别和启动绑定"/>
@@ -1300,6 +1321,25 @@ SOFTWARE.
         <TextBlock Text="排位设置" Style="{StaticResource SettingsTitle}" VerticalAlignment="Center"/>
         <Button x:Name="ResetRanked" Content="恢复默认" Style="{StaticResource SectionAction}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="恢复排位默认设置"/>
        </Grid>
+
+       <!-- WeGame Elevation Notice in Ranked Settings (same gated visibility) -->
+       <Border x:Name="RankedElevationBanner" Visibility="Collapsed" Margin="0,0,0,8" Background="#11100D" BorderBrush="#4A3C23" BorderThickness="1" CornerRadius="10" Padding="16,10">
+        <Grid>
+         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+         </Grid.ColumnDefinitions>
+         <StackPanel Grid.Column="0" Margin="0,0,16,0" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+           <Ellipse Width="7" Height="7" Fill="#D9B468" Margin="0,1,8,0" UseLayoutRounding="False" SnapsToDevicePixels="False"/>
+           <TextBlock Text="检测到游戏以管理员启动，战绩与段位暂不可读" FontSize="13" FontWeight="SemiBold" Foreground="#E8D3A1" LineHeight="18" TextWrapping="Wrap"/>
+          </StackPanel>
+          <TextBlock Text="选人克制、局内装备经济差与 Alt+~ 对线卡仍可正常使用；&#x0a;如需 10 人战绩、对线记录与原生单键 Tab/~，可点右侧以管理员重启。" FontSize="11.5" Foreground="#A8A296" LineHeight="17" TextWrapping="Wrap" Margin="15,3,0,0"/>
+          <TextBlock x:Name="RankedElevationFeedback" Visibility="Collapsed" FontSize="11.5" Foreground="#C8AA6E" LineHeight="16" TextWrapping="Wrap" Margin="15,3,0,0" AutomationProperties.LiveSetting="Polite"/>
+         </StackPanel>
+         <Button x:Name="RankedRestartAsAdmin" Grid.Column="1" Content="以管理员重启" Style="{StaticResource Action}" MinWidth="108" Padding="12,5" VerticalAlignment="Center" AutomationProperties.Name="以管理员重启海克斯助手"/>
+        </Grid>
+       </Border>
 
        <!-- Card 1: 选人 -->
        <Border Style="{StaticResource HextechCard}" Padding="18,8" Margin="0,0,0,7">

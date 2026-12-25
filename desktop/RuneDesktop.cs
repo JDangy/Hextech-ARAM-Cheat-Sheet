@@ -56,19 +56,45 @@ internal static class Program {
         if (args.Length > 0 && args[0] == LeagueAutoStart.SetupArgument) return 0;
         // Stale login entries must never turn into a desktop or a background worker.
         if (args.Length > 0 && (args[0] == LeagueAutoStart.WatchArgument || args[0] == LeagueAutoStart.StartArgument)) return 0;
+        bool takeoverElevated = args.Length > 0 && args[0] == TakeoverElevatedArgument;
         if (args.Length==0) {
             try { if (LeagueAutoStart.OpenInstalled()) return 0; }
             catch (Exception error) { Log("league local copy: "+error.Message); }
         }
-        return RunDesktop(null);
+        return RunDesktop(null, takeoverElevated);
     }
-    static int RunDesktop(LeagueAutoStart.ClientLifetime client) {
+    internal const string TakeoverElevatedArgument = "--takeover-elevated";
+    internal static bool IsRunningAsAdministrator() {
+        try {
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent()) {
+                return identity != null && new System.Security.Principal.WindowsPrincipal(identity)
+                    .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+        } catch (Exception) { return false; }
+    }
+    static void TrySignalExistingWindow() {
+        try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
+        catch (WaitHandleCannotBeOpenedException) { }
+        catch (UnauthorizedAccessException) {
+            Log("desktop show signal denied (existing instance is likely elevated)");
+        }
+    }
+    static int RunDesktop(LeagueAutoStart.ClientLifetime client, bool takeoverElevated = false) {
         bool automatic = client != null;
         ConfigureDpi();
         System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
         bool first;
-        using (var mutex = new Mutex(true, @"Local\LOLHextechAssistant.Desktop.v1", out first)) {
+        Mutex mutex = null;
+        try {
+            mutex = new Mutex(true, @"Local\LOLHextechAssistant.Desktop.v1", out first);
+        } catch (UnauthorizedAccessException) {
+            // An elevated administrator instance already holds Desktop.v1 with a stricter DACL.
+            Log("desktop mutex access denied: an elevated instance is already running");
+            if (!automatic) TrySignalExistingWindow();
+            return 0;
+        }
+        using (mutex) {
             if (!first && automatic) {
                 if (!LeagueAutoStart.TakeOverClosingDesktop(mutex, client)) return 0;
                 first = true;
@@ -77,9 +103,13 @@ internal static class Program {
                 if (automatic) return 0;
                 string currentVer = CurrentAppVersion();
                 string runningVer = DetectRunningDesktopVersion();
-                if (IsNewerVersion(currentVer, runningVer)) {
-                    if (TryTakeOverOlderInstance(mutex, runningVer, currentVer)) {
+                bool allowTakeover = takeoverElevated || IsNewerVersion(currentVer, runningVer);
+                if (allowTakeover) {
+                    if (TryTakeOverOlderInstance(mutex, runningVer, currentVer, takeoverElevated)) {
                         first = true;
+                    } else if (takeoverElevated) {
+                        Log("desktop elevated takeover timed out");
+                        return 0;
                     } else {
                         string oldLabel = String.IsNullOrWhiteSpace(runningVer) ? "旧版" : ("v" + runningVer);
                         string newLabel = String.IsNullOrWhiteSpace(currentVer) ? "新版" : ("v" + currentVer);
@@ -93,8 +123,7 @@ internal static class Program {
                 if (!first) {
                     try { LeagueAutoStart.SyncLink(null,LeagueAutoStart.ClientImage()); }
                     catch (Exception ex) { Log("league link update: "+ex.Message); }
-                    try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
-                    catch (WaitHandleCannotBeOpenedException) { }
+                    TrySignalExistingWindow();
                     return 0;
                 }
             }
@@ -222,14 +251,18 @@ internal static class Program {
         } catch (Exception) { }
         return null;
     }
-    static bool TryTakeOverOlderInstance(Mutex mutex, string runningVer, string currentVer) {
-        Log("desktop upgrade takeover: current=" + currentVer + " replacing running=" + runningVer);
+    static bool TryTakeOverOlderInstance(Mutex mutex, string runningVer, string currentVer, bool elevatedTakeover = false) {
+        Log((elevatedTakeover ? "desktop elevated takeover: " : "desktop upgrade takeover: ")
+            + "current=" + currentVer + " replacing running=" + (runningVer ?? "unknown"));
         try {
             using (var exitEvent = EventWaitHandle.OpenExisting(UpgradeExitEvent)) exitEvent.Set();
         } catch (WaitHandleCannotBeOpenedException) {
             return false;
+        } catch (UnauthorizedAccessException ex) {
+            Log("desktop takeover signal denied: " + ex.Message);
+            return false;
         } catch (Exception ex) {
-            Log("desktop upgrade signal failed: " + ex.Message);
+            Log("desktop takeover signal failed: " + ex.Message);
             return false;
         }
         try { return mutex.WaitOne(12000); }
@@ -298,6 +331,7 @@ internal static class Program {
     [DataMember] public bool? isRankedTest;
     [DataMember] public string lcuPhase;
     [DataMember] public bool? draftAnonymous;
+    [DataMember] public string lcuBlockedReason;
     [DataMember] public string source;
 }
 [DataContract] internal sealed class DataUpdateStatus {
@@ -459,6 +493,8 @@ internal sealed class AssistantWindow : Form {
     bool previewWasActive;
     bool rankedSnapshotStale;
     string rankedSnapshotPatch;
+    readonly bool isAdmin = Program.IsRunningAsAdministrator();
+    bool elevatingRestart;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
     readonly ToolTip tips;
@@ -560,6 +596,9 @@ internal sealed class AssistantWindow : Form {
         skin.PreviewRankedStop.Click += delegate {
             TriggerRankedPreview("none", null);
         };
+        skin.SetRuntimePrivilege(isAdmin);
+        skin.RestartAsAdmin.Click += delegate { RequestElevatedRestart(); };
+        skin.RankedRestartAsAdmin.Click += delegate { RequestElevatedRestart(); };
         skin.ChangePreference = SavePreference;
         skin.NavChoiceLight.Click += delegate { ShowChoiceSettings(ReadShortcutSettings()); };
         skin.NavGameBadge.Click += delegate { ShowChoiceSettings(ReadShortcutSettings()); };
@@ -909,6 +948,7 @@ internal sealed class AssistantWindow : Form {
             confirmedIsRankedTest=null;
             skin.SetHero(null);
             skin.SetRankedRuntimeDetail(null);
+            skin.SetWeGameElevationHint(false);
         }
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
@@ -1407,6 +1447,9 @@ internal sealed class AssistantWindow : Form {
         }
         skin.SetRankedRuntimeDetail(RankedRuntimeDetailText(
             activePreview, qid, effState, effFresh, effGame, lcuPhase, rankedSnapshotPatch, rankedSnapshotStale));
+        bool showElevationHint = !isAdmin && clientPresent && fresh
+            && String.Equals(state.lcuBlockedReason, "elevated_lockfile_empty", StringComparison.Ordinal);
+        skin.SetWeGameElevationHint(showElevationHint);
         tray.Text = TrayCaption(title.Text);
         trayMenu.SetState(title.Text,paused,!busy,true);
     }
@@ -1552,6 +1595,35 @@ internal sealed class AssistantWindow : Form {
             job.Terminate();
             if (supervisor != null) { supervisor.Dispose(); supervisor = null; }
         }
+        }
+    }
+    void RequestElevatedRestart() {
+        if (preview || closing || isAdmin || elevatingRestart) return;
+        elevatingRestart = true;
+        skin.SetElevatedRestartBusy(true);
+        try {
+            var info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, Program.TakeoverElevatedArgument) {
+                UseShellExecute = true,
+                Verb = "runas",
+            };
+            Process.Start(info);
+            Program.Log("desktop elevated restart requested by user");
+            skin.SetWeGameElevationFeedback("正在以管理员权限重启，请稍候…", false);
+        } catch (Win32Exception ex) {
+            elevatingRestart = false;
+            skin.SetElevatedRestartBusy(false);
+            if (ex.NativeErrorCode == 1223) {
+                Program.Log("desktop elevated restart cancelled by user");
+                skin.SetWeGameElevationFeedback("已取消管理员重启，助手继续以当前权限运行。", false);
+            } else {
+                Program.Log("desktop elevated restart failed: " + ex.Message);
+                skin.SetWeGameElevationFeedback("未能启动管理员实例，请手动右键程序选择「以管理员身份运行」。", true);
+            }
+        } catch (Exception ex) {
+            elevatingRestart = false;
+            skin.SetElevatedRestartBusy(false);
+            Program.Log("desktop elevated restart error: " + ex.Message);
+            skin.SetWeGameElevationFeedback("未能启动管理员实例，请手动右键程序选择「以管理员身份运行」。", true);
         }
     }
     void HideToTray() {

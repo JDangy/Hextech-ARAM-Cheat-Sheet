@@ -1963,6 +1963,36 @@ class Shower:
         self._refresh_ranked_bp_top_edge(target, mon, bp, counters.get('myTeam') or [],
                                          counters.get('theirTeam') or [],
                                          force=force, focused=focused, analysis=comp_analysis)
+        bp_shown = []
+        for label, attr in (
+            ('left', 'ranked_bp_left'),
+            ('right', 'ranked_bp_right'),
+            ('runes', 'ranked_bp_runes'),
+            ('picks', 'ranked_bp_picks'),
+            ('comp', 'ranked_bp_comp'),
+            ('ban', 'ranked_bp_ban'),
+        ):
+            pnl = getattr(self, attr, None)
+            if pnl is not None and getattr(pnl, 'desired', False):
+                raw_pos = getattr(pnl, 'pos', None)
+                raw_sz = getattr(pnl, 'size', None)
+                pos = tuple(raw_pos) if isinstance(raw_pos, (tuple, list)) and len(raw_pos) == 2 else None
+                sz = tuple(raw_sz) if isinstance(raw_sz, (tuple, list)) and len(raw_sz) == 2 else None
+                vis = bool(getattr(pnl, 'visible', False))
+                bp_shown.append((label, pos, sz, vis))
+        diag_sig = (bp.get('queueId'), tuple(target[1]), bool(strips_ok), tuple(bp_shown))
+        if diag_sig != getattr(self, '_ranked_bp_diag_sig', None):
+            self._ranked_bp_diag_sig = diag_sig
+            if bp_shown:
+                desc = ', '.join(
+                    f'{lbl}({pos[0]},{pos[1]} {sz[0]}x{sz[1]}{"" if vis else " pending"})'
+                    if pos and sz else lbl
+                    for lbl, pos, sz, vis in bp_shown
+                )
+                log(f'排位BP已刷新：queueId={bp.get("queueId")} rect={tuple(target[1])} strips_ok={strips_ok} 面板=[{desc}]')
+            else:
+                reason = 'BP克制开关关闭' if not bp_enabled else ('尚无已锁英雄且无队友战绩' if not allies_stats else '无可显示内容')
+                log(f'排位BP未贴出：queueId={bp.get("queueId")} rect={tuple(target[1])} 原因={reason}')
 
     def _resolve_match_lanes(self, state, match_snap, live_pl):
         from ranked_insights import resolve_authoritative_match_lanes
@@ -2006,6 +2036,12 @@ class Shower:
         )
         teams = (team_one, team_two)
         if not any(teams):
+            return
+        all_rows = [row for side in teams for row in side if isinstance(row, dict)]
+        if (ev.get('lcuBlockedReason') == 'elevated_lockfile_empty'
+                and all_rows
+                and all(row.get('status') == 'hidden' for row in all_rows)):
+            self.clear_ranked_loading()
             return
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
@@ -2538,7 +2574,7 @@ class Shower:
                 return True
         elif is_non_kiwi:
             self.clear_loading()
-            return True
+            return False
         elif not self.settings.loading_stats_enabled:
             self.clear_loading()
             return True
@@ -3107,18 +3143,38 @@ def main():
                 if sh.draft_choice:
                     sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)
                 state_kind = policy.state.get('state')
+                confirmed_idle_phase = event.get('lobbyConfirmed') is True or event.get('lcuPhase') in (
+                    'Lobby', 'Matchmaking', 'ReadyCheck', 'EndOfGame', 'PreEndOfGame',
+                    'WaitingForStats', 'None', 'TerminatedInError',
+                )
+                if state_kind == 'offline' and not confirmed_idle_phase:
+                    if getattr(sh, '_ranked_offline_since', None) is None:
+                        sh._ranked_offline_since = now
+                else:
+                    sh._ranked_offline_since = None
+                offline_expired = (
+                    state_kind == 'offline'
+                    and (
+                        confirmed_idle_phase
+                        or (getattr(sh, '_ranked_offline_since', None) is not None
+                            and now - sh._ranked_offline_since > 45.0)
+                    )
+                )
                 if state_kind != last_state:
                     if {state_kind, last_state} != {'loading', 'waiting'}:
                         state_visit += 1
-                    if state_kind in ('offline', 'champ_select'):
+                    if state_kind == 'champ_select' or offline_expired:
                         sh.reset_ranked_stats()
-                    if state_kind == 'offline':
+                    if offline_expired:
                         sh.ranked_bp_final_lanes = None
                     if last_state == 'champ_select' and sh.mode == 'draft':
                         sh.hide()
                     last_state = state_kind
+                elif offline_expired and getattr(sh, 'ranked_bp_final_lanes', None) is not None:
+                    sh.reset_ranked_stats()
+                    sh.ranked_bp_final_lanes = None
             front = foreground_target()
-            in_match = policy.state.get('state') in ('loading', 'in_game', 'death')
+            in_match = policy.state.get('state') in ('loading', 'waiting', 'in_game', 'death')
             if policy.state.get('state') == 'champ_select' and now-policy.state_at <= policy.STATE_TTL:
                 target = draft_window.resolve(front, tick_started)
             else:

@@ -1113,6 +1113,8 @@ class LocalRankedClient:
                     pass
                 return self._port_token_fn()
             import game_states
+            if not force and game_states.is_lcu_blocked_elevated():
+                return None
             return game_states.lcu_port_token(force=force)
 
     def _rediscover_credentials(self, failed_creds: tuple[str, str] | None) -> tuple[str, str] | None:
@@ -1241,6 +1243,10 @@ class LocalRankedClient:
         return None
 
     def fetch_gameflow_session(self) -> dict[str, Any] | None:
+        if self._port_token_fn is None:
+            import game_states
+            if game_states.is_lcu_blocked_elevated():
+                return None
         status, data = self._local_get_json('/lol-gameflow/v1/session')
         return data if status == 200 and isinstance(data, dict) else None
 
