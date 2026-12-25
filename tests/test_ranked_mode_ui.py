@@ -71,17 +71,21 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertEqual(cap_sub.attrib.get('Text'), '加入光荣的进化吧')
         self.assertNotIn('海斗小抄', xaml_path.read_text(encoding='utf-8'))
 
-        # All 7 ranked controls must live cleanly inside RankedSettingsView
+        # All 8 ranked controls must live cleanly inside RankedSettingsView
         ranked_settings_node = _find_by_name(root, 'RankedSettingsView')
         self.assertIsNotNone(ranked_settings_node)
         ranked_settings_names = _named_descendants(ranked_settings_node)
         expected_ranked_controls = {
             'RankedStats', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
-            'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard',
+            'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard', 'RankedSpellStopwatch',
             'RankedLedger', 'RankedAutoUpdate', 'ResetRanked',
         }
         self.assertTrue(expected_ranked_controls <= ranked_settings_names,
                         f'Missing in RankedSettingsView: {expected_ranked_controls - ranked_settings_names}')
+        # RankedSpellStopwatch must strictly default to unchecked in XAML
+        sw_node = _find_by_name(ranked_settings_node, 'RankedSpellStopwatch')
+        self.assertIsNotNone(sw_node)
+        self.assertNotEqual(sw_node.attrib.get('IsChecked'), 'True')
         # Redundant counter description line must be gone
         self.assertNotIn('RankedCounterSourceDesc', ranked_settings_names)
 
@@ -168,6 +172,7 @@ $checks = @{
     'RankedBpRunes' = 'System.Windows.Controls.CheckBox'
     'RankedBpComp' = 'System.Windows.Controls.CheckBox'
     'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
+    'RankedSpellStopwatch' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
     'RankedAutoUpdate' = 'System.Windows.Controls.CheckBox'
     'IdleSubtitle' = 'System.Windows.Controls.TextBlock'
@@ -215,21 +220,22 @@ Write-Output 'XAML_LOAD_OK'
         self.assertNotIn('ranked', reset_draft_line.lower())
         for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
             self.assertIn(aram_field, reset_draft_line)
-        # ResetRanked must reset all 8 ranked fields and never touch ARAM fields
+        # ResetRanked must reset all 9 ranked fields (including rankedSpellStopwatch=false) and never touch ARAM fields
         for ranked_field in (
             'rankedStats', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
-            'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedCounterSource',
+            'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedSpellStopwatch', 'rankedCounterSource',
         ):
             self.assertIn(ranked_field, reset_ranked_line)
+        self.assertIn('s.rankedSpellStopwatch=false', reset_ranked_line)
         for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
             self.assertNotIn(aram_field, reset_ranked_line)
 
-        # Verify all 8 JSON keys remain 100% intact in RuneDesktop.cs
+        # Verify all 9 JSON keys remain 100% intact in RuneDesktop.cs
         desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
         for key in (
             'ranked_stats_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
             'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
-            'ranked_auto_update_enabled', 'ranked_counter_source',
+            'ranked_auto_update_enabled', 'ranked_spell_stopwatch_enabled', 'ranked_counter_source',
         ):
             self.assertIn(f'"{key}"', desktop_src)
 
@@ -403,6 +409,24 @@ $showPage.Invoke($skin, @('data'))
 $showPage.Invoke($skin, @('performance'))
 $showPage.Invoke($skin, @('status'))
 if ($view.FindName('NavStatus').Tag -ne 'selected') { throw 'NavStatus should be selected on return' }
+# ShortcutSettings serialization/deserialization roundtrip for ranked_spell_stopwatch_enabled (default false!)
+$settingsType = $asm.GetType('ShortcutSettings', $true)
+$loadMethod = $settingsType.GetMethod('Load', $flags)
+$saveMethod = $settingsType.GetMethod('Save', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$swField = $settingsType.GetField('rankedSpellStopwatch', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$tmpSettings = [string](Join-Path ([System.IO.Path]::GetDirectoryName($env:HEXTECH_TEST_EXE)) 'settings-roundtrip.json')
+$defObj = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
+if ($swField.GetValue($defObj) -ne $false) { throw 'ShortcutSettings.rankedSpellStopwatch must default to false' }
+$swField.SetValue($defObj, $true)
+$saveMethod.Invoke($defObj, [object[]]@($tmpSettings))
+$rawJson = [System.IO.File]::ReadAllText($tmpSettings, [System.Text.Encoding]::UTF8)
+if ($rawJson -notlike '*"ranked_spell_stopwatch_enabled":true*') { throw "Missing true key in saved JSON: $rawJson" }
+$reloaded = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
+if ($swField.GetValue($reloaded) -ne $true) { throw 'Reloaded rankedSpellStopwatch should be true' }
+$swField.SetValue($reloaded, $false)
+$saveMethod.Invoke($reloaded, [object[]]@($tmpSettings))
+$reloadedOff = $loadMethod.Invoke($null, [object[]]@($tmpSettings))
+if ($swField.GetValue($reloadedOff) -ne $false) { throw 'Reloaded rankedSpellStopwatch should be false after reset' }
 Write-Output 'CONN_LABELS_OK'
 """
             vproc = subprocess.run(

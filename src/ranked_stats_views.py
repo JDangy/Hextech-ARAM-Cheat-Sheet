@@ -1028,6 +1028,41 @@ def _draw_team_gold_progress_bar(
     draw.line((mid_x, y0 - 2, mid_x, y0 + h + 1), fill=(*hx.GOLD_BRIGHT, 240), width=1)
 
 
+def tab_ranked_board_geometry(width: int, height: int) -> dict[str, Any] | None:
+    """Shared exact layout geometry for the Ranked Tab banner and its optional enemy stopwatch companion strip."""
+    if width < 800 or height < 600:
+        return None
+    scale = max(0.6, min(height / 1080.0, width / 1920.0, 2.2))
+    logical_w = 1220
+    logical_h = 208
+    pw = min(width - 16, round(logical_w * scale))
+    ph = min(round(height * 0.215), round(logical_h * scale))
+    s = min(pw / logical_w, ph / logical_h)
+    img_w = round(logical_w * s)
+    img_h = round(logical_h * s)
+    wing_fade = max(24, round(54 * s))
+    safe_l = wing_fade + round(6 * s)
+    safe_r = img_w - wing_fade - round(6 * s)
+    top_h = round(46 * s)
+    y0 = top_h + round(2 * s)
+    row_h = round(31 * s)
+    anchor_x = (width - img_w) // 2
+    anchor_y = max(4, round(height * 0.010))
+    return {
+        'scale': s,
+        'width': img_w,
+        'height': img_h,
+        'wingFade': wing_fade,
+        'safeLeft': safe_l,
+        'safeRight': safe_r,
+        'topHeight': top_h,
+        'rowStartY': y0,
+        'rowHeight': row_h,
+        'anchorX': anchor_x,
+        'anchorY': anchor_y,
+    }
+
+
 def render_tab_ranked_board(
     team_one: list[dict[str, Any]],
     team_two: list[dict[str, Any]],
@@ -1046,7 +1081,8 @@ def render_tab_ranked_board(
       - Strictly mirrored 5-row layout converging on a dedicated center axis that shows oversized
         19px Beaufort personal equipment values + normalized horizontal gold bars + per-lane diffs.
     """
-    if width < 800 or height < 600 or (not team_one and not team_two):
+    geo = tab_ranked_board_geometry(width, height)
+    if geo is None or (not team_one and not team_two):
         return None
     from ranked_insights import format_gold_compact
 
@@ -1054,19 +1090,14 @@ def render_tab_ranked_board(
         isinstance(item_gold, dict)
         and (item_gold.get('byChampionId') or item_gold.get('orderTotal') or item_gold.get('chaosTotal'))
     )
-    scale = max(0.6, min(height / 1080.0, width / 1920.0, 2.2))
-    logical_w = 1220
-    logical_h = 208
-    pw = min(width - 16, round(logical_w * scale))
-    ph = min(round(height * 0.215), round(logical_h * scale))
-    s = min(pw / logical_w, ph / logical_h)
-    img_w = round(logical_w * s)
-    img_h = round(logical_h * s)
+    s = float(geo['scale'])
+    img_w = int(geo['width'])
+    img_h = int(geo['height'])
 
     def px(v: float) -> int:
         return round(v * s)
 
-    wing_fade = max(24, px(54))
+    wing_fade = int(geo['wingFade'])
     img = hx.render_feathered_banner(
         img_w,
         img_h,
@@ -1076,15 +1107,15 @@ def render_tab_ranked_board(
     )
     draw = ImageDraw.Draw(img)
 
-    safe_l = wing_fade + px(6)
-    safe_r = img_w - wing_fade - px(6)
+    safe_l = int(geo['safeLeft'])
+    safe_r = int(geo['safeRight'])
     mid_x = img_w // 2
     axis_half = px(44)
     axis_l = mid_x - axis_half
     axis_r = mid_x + axis_half
 
     # --- Top Bar: Golden C-Position Team Equipment Gold Clash + Quiet Column Hints ---
-    top_h = px(46)
+    top_h = int(geo['topHeight'])
     team_num_sz = max(14, px(21.0))
     team_lbl_sz = max(10, px(12.8))
     diff_badge_sz = max(11, px(14.5))
@@ -1475,6 +1506,278 @@ def render_tab_ranked_board(
             else:
                 hx.draw_mixed_text(draw, mid_x, cy, '—', axis_diff_sz, (132, 136, 140, 175), align='center')
 
-    anchor_x = (width - img_w) // 2
-    anchor_y = max(4, round(height * 0.010))
+    anchor_x = int(geo['anchorX'])
+    anchor_y = int(geo['anchorY'])
     return img, (anchor_x, anchor_y)
+
+
+def _render_stopwatch_backdrop(
+    width: int,
+    height: int,
+    *,
+    dock_side: str,
+    fade_outer: int,
+    fade_top: int,
+    rule_y_offset: int,
+) -> Image.Image:
+    """Deep obsidian feathered companion backdrop harmonized with the v5/v6 Tab banner."""
+    w = max(24, int(width))
+    h = max(32, int(height))
+    y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    x = np.arange(w, dtype=np.float32)[None, :]
+
+    top_rgb = np.array((8.0, 17.0, 30.0), dtype=np.float32)
+    bot_rgb = np.array((4.0, 10.0, 19.0), dtype=np.float32)
+    rgb = top_rgb[None, None, :] + (bot_rgb - top_rgb)[None, None, :] * y[:, :, None]
+
+    # Soft horizontal feather on the outer edge away from the Tab banner; crisp inner seam.
+    fo = max(6.0, float(fade_outer))
+    if dock_side == 'left':
+        u_out = np.clip(x / fo, 0.0, 1.0)
+        u_in = np.clip(((w - 1) - x) / 3.0, 0.0, 1.0)
+    else:
+        u_out = np.clip(((w - 1) - x) / fo, 0.0, 1.0)
+        u_in = np.clip(x / 3.0, 0.0, 1.0)
+    fade_x = (u_out * u_out * (3.0 - 2.0 * u_out)) * (0.86 + 0.14 * u_in)
+
+    ft = max(3.0, float(fade_top))
+    y_px = np.arange(h, dtype=np.float32)[:, None]
+    u_top = np.clip(y_px / ft, 0.0, 1.0)
+    fade_v = 0.50 + 0.50 * (u_top * u_top * (3.0 - 2.0 * u_top))
+    u_bot = np.clip(((h - 1) - y_px) / max(3.0, float(rule_y_offset)), 0.0, 1.0)
+    fade_b = 0.72 + 0.28 * u_bot
+
+    alpha = fade_x * fade_v * fade_b * 230.0
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
+    rgba[:, :, 3] = np.rint(np.clip(alpha, 0, 255)).astype(np.uint8)
+    img = Image.fromarray(rgba, mode='RGBA')
+
+    # Matching top & bottom ultra-fine antique-gold rules aligned with Tab banner
+    rule_y_top = max(1, min(h - 3, int(rule_y_offset)))
+    rule_y_bot = max(rule_y_top + 4, h - max(2, int(rule_y_offset)))
+    feather_h = max(6, int(fade_outer))
+    hx.draw_arch_hline(img, 2, w - 3, rule_y_top, color=hx.GOLD_ANTIQUE, alpha=125, feather=feather_h)
+    hx.draw_arch_hline(img, 2, w - 3, rule_y_bot, color=hx.GOLD_ANTIQUE, alpha=165, feather=feather_h)
+
+    # Subtle inner vertical antique-gold hairline separating enemy avatars from [D][F][R] strip
+    seam_x = (w - 2) if dock_side == 'left' else 1
+    hx.draw_arch_vline(img, seam_x, rule_y_top + 2, rule_y_bot - 2, color=hx.GOLD_ANTIQUE, alpha=95, feather=10)
+    return img
+
+
+def _render_r_badge(size: int, *, active: bool = True, urgent: bool = False, hovered: bool = False) -> Image.Image:
+    """Render a crisp Hextech dark-gold geometric 'R' emblem (far cleaner than shrunk 25px skill art)."""
+    sz = max(14, int(size))
+    tile = Image.new('RGBA', (sz, sz), (0, 0, 0, 0))
+    y = np.linspace(0.0, 1.0, sz, dtype=np.float32)[:, None]
+    top_rgb = np.array((24.0, 30.0, 40.0) if active else (10.0, 15.0, 24.0), dtype=np.float32)
+    bot_rgb = np.array((10.0, 14.0, 22.0) if active else (6.0, 10.0, 16.0), dtype=np.float32)
+    rgb = top_rgb[None, None, :] + (bot_rgb - top_rgb)[None, None, :] * y[:, :, None]
+    arr = np.empty((sz, sz, 4), dtype=np.uint8)
+    arr[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
+    arr[:, :, 3] = 244 if active else 175
+    tile = Image.fromarray(arr, mode='RGBA')
+
+    draw = ImageDraw.Draw(tile)
+    # Subtle inner metallic corner ticks for Hextech medallion feel
+    if active and sz >= 18:
+        tick_col = (224, 192, 120, 115) if hovered else (164, 132, 72, 92)
+        draw.line((2, 2, 5, 2), fill=tick_col, width=1)
+        draw.line((2, 2, 2, 5), fill=tick_col, width=1)
+        draw.line((sz - 6, sz - 3, sz - 3, sz - 3), fill=tick_col, width=1)
+        draw.line((sz - 3, sz - 6, sz - 3, sz - 3), fill=tick_col, width=1)
+
+    if active:
+        r_col = (248, 228, 168, 255) if hovered else ((255, 206, 98, 255) if urgent else (228, 198, 128, 255))
+        r_sz = max(10, round(sz * 0.56))
+        hx.draw_mixed_text(
+            draw, sz / 2.0, sz / 2.0, 'R', r_sz, r_col,
+            bold=True, numeric_ascii=True, align='center',
+            stroke_width=1, stroke_fill=(4, 8, 14, 235),
+        )
+    return tile
+
+
+def render_tab_stopwatch_strip(
+    enemy_rows: list[dict[str, Any]],
+    width: int,
+    height: int,
+    *,
+    dock_side: str = 'right',
+    hover_action: str | None = None,
+) -> tuple[Image.Image, tuple[int, int], dict[str, tuple[int, int, int, int]]] | None:
+    """Render the narrow non-activating enemy `[D][F][R]` manual stopwatch companion strip.
+
+    Aligns 1:1 with the 5 enemy rows of `render_tab_ranked_board`, docking immediately outside
+    the enemy side (`right` when local player is Blue, `left` when local player is Red).
+    Returns `(image, (anchor_x, anchor_y), hotspots)` where `hotspots` contains ONLY clickable buttons.
+    """
+    from ranked_spell_stopwatch import SLOTS, load_spell_icon
+
+    geo = tab_ranked_board_geometry(width, height)
+    if geo is None or not enemy_rows:
+        return None
+
+    s = float(geo['scale'])
+    img_h = int(geo['height'])
+    top_h = int(geo['topHeight'])
+    y0 = int(geo['rowStartY'])
+    row_h = int(geo['rowHeight'])
+
+    def px(v: float) -> int:
+        return round(v * s)
+
+    side = 'left' if dock_side == 'left' else 'right'
+    logical_strip_w = 104
+    panel_w = max(76, px(logical_strip_w))
+    btn_sz = max(16, px(25))
+    btn_gap = max(2, px(4))
+    group_w = 3 * btn_sz + 2 * btn_gap
+    if panel_w < group_w + px(16):
+        panel_w = group_w + px(16)
+
+    img = _render_stopwatch_backdrop(
+        panel_w,
+        img_h,
+        dock_side=side,
+        fade_outer=max(6, px(9)),
+        fade_top=max(5, px(8)),
+        rule_y_offset=max(3, px(4)),
+    )
+    draw = ImageDraw.Draw(img)
+
+    # Top column hint aligned with Tab column headers (`hint_y = px(34)`)
+    hint_sz = max(9, px(10.5))
+    hint_y = px(34)
+    # Center the 3 buttons closer to the inner Tab seam so outer feather stays outside all buttons
+    inner_pad = max(5, px(8))
+    if side == 'left':
+        x_start = max(4, panel_w - inner_pad - group_w)
+    else:
+        x_start = inner_pad
+    group_cx = x_start + group_w / 2.0
+    hx.draw_mixed_text(
+        draw, group_cx, hint_y, '手点计时', hint_sz, (*hx.GOLD_ANTIQUE, 212),
+        bold=False, align='center', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    hx.draw_arch_hline(img, 4, panel_w - 5, top_h, color=hx.GOLD_ANTIQUE, alpha=105, feather=max(6, px(10)))
+    draw = ImageDraw.Draw(img)
+
+    hotspots: dict[str, tuple[int, int, int, int]] = {}
+    cd_font_sz = max(10, px(12.2))
+    cd_small_sz = max(9, px(10.6))
+    dim_font_sz = max(8, px(9.5))
+
+    for idx in range(5):
+        ry = y0 + idx * row_h
+        if idx > 0:
+            hx.draw_arch_hline(img, 6, panel_w - 7, ry, color=(132, 120, 94), alpha=40, feather=max(4, px(8)))
+            draw = ImageDraw.Draw(img)
+
+        row = enemy_rows[idx] if idx < len(enemy_rows) else None
+        slots_map = (row.get('slots') or {}) if isinstance(row, dict) else {}
+        by = ry + (row_h - btn_sz) // 2
+
+        for s_idx, slot_name in enumerate(SLOTS):
+            bx = x_start + s_idx * (btn_sz + btn_gap)
+            spec = slots_map.get(slot_name) if isinstance(slots_map, dict) else None
+            if not isinstance(spec, dict):
+                spec = {'slot': slot_name, 'clickable': False, 'status': 'empty', 'disabledLabel': ''}
+
+            action_name = f'timer:{idx}:{slot_name}'
+            clickable = bool(spec.get('clickable'))
+            running = bool(spec.get('running')) and clickable
+            urgent = bool(spec.get('urgent')) and running
+            hovered = clickable and (hover_action == action_name)
+
+            if clickable:
+                hotspots[action_name] = (bx, by, bx + btn_sz, by + btn_sz)
+
+            inner_sz = max(8, btn_sz - 2)
+            if not clickable:
+                # Disabled pre-6 or form-swap R / empty slot: low-contrast, non-clickable
+                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1),
+                               fill=(8, 14, 24, 214), outline=(74, 78, 86, 165), width=1)
+                lbl = str(spec.get('disabledLabel') or '—')
+                if lbl:
+                    hx.draw_mixed_text(
+                        draw, bx + btn_sz / 2.0, by + btn_sz / 2.0, lbl, dim_font_sz,
+                        (142, 146, 154, 210), bold=False, align='center',
+                    )
+                continue
+
+            # Base button face: official 64x64 spell icon for D/F, geometric Hextech 'R' badge for R.
+            if slot_name in ('D', 'F'):
+                spell_id = spec.get('spellId')
+                icon = load_spell_icon(spell_id, inner_sz)
+                if icon is not None:
+                    draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), fill=(5, 10, 18, 242))
+                    img.alpha_composite(icon, (bx + 1, by + 1))
+                else:
+                    draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), fill=(16, 26, 40, 242))
+                    hx.draw_mixed_text(
+                        ImageDraw.Draw(img), bx + btn_sz / 2.0, by + btn_sz / 2.0, slot_name,
+                        max(10, px(12)), (222, 198, 138, 245), bold=True, numeric_ascii=True, align='center',
+                    )
+            else:
+                r_tile = _render_r_badge(inner_sz, active=True, urgent=urgent, hovered=hovered)
+                img.alpha_composite(r_tile, (bx + 1, by + 1))
+
+            # Running countdown state: darken base icon + centered bold remaining seconds + 2px bottom progress bar
+            if running:
+                veil = Image.new('RGBA', (inner_sz, inner_sz), (4, 8, 14, 182))
+                img.alpha_composite(veil, (bx + 1, by + 1))
+                draw = ImageDraw.Draw(img)
+
+                disp_sec = max(1, int(spec.get('displaySec') or 1))
+                sec_text = str(disp_sec)
+                # Slightly tighten 3-digit numbers so they sit cleanly inside 25px without touching borders.
+                num_sz = cd_small_sz if len(sec_text) >= 3 else cd_font_sz
+                num_col = (255, 206, 92, 255) if urgent else (246, 238, 222, 255)
+                hx.draw_mixed_text(
+                    draw, bx + btn_sz / 2.0, by + btn_sz / 2.0 - 1.0, sec_text, num_sz, num_col,
+                    bold=True, numeric_ascii=True, align='center',
+                    stroke_width=1, stroke_fill=(2, 5, 10, 248),
+                )
+
+                # 2px dynamic progress bar along bottom edge of button
+                bar_h = max(2, px(2.0))
+                bar_y0 = by + btn_sz - 1 - bar_h
+                bar_y1 = by + btn_sz - 2
+                draw.rectangle((bx + 1, bar_y0, bx + btn_sz - 2, bar_y1), fill=(14, 20, 30, 225))
+                prog = max(0.0, min(1.0, float(spec.get('progress') or 0.0)))
+                fill_w = max(1, round(inner_sz * prog))
+                bar_col = (255, 196, 76, 250) if urgent else (216, 182, 104, 242)
+                draw.rectangle((bx + 1, bar_y0, bx + fill_w, bar_y1), fill=bar_col)
+            else:
+                draw = ImageDraw.Draw(img)
+
+            # Frame outline: warm gilded highlight on hover, amber glow on urgent, refined antique gold otherwise
+            if hovered:
+                border_col = (248, 222, 144, 255)
+                # Crisp 1px warm-gold frame + subtle inner top catchlight
+                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), outline=border_col, width=1)
+                glow_veil = Image.new('RGBA', (inner_sz, inner_sz), (242, 212, 132, 34))
+                img.alpha_composite(glow_veil, (bx + 1, by + 1))
+                draw = ImageDraw.Draw(img)
+            elif urgent:
+                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), outline=(238, 178, 70, 248), width=1)
+            elif running:
+                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), outline=(176, 144, 80, 238), width=1)
+            else:
+                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1), outline=(146, 118, 66, 222), width=1)
+
+    # Dock flush outside the enemy side of the Tab banner without overlapping enemy portraits
+    anchor_x = int(geo['anchorX'])
+    anchor_y = int(geo['anchorY'])
+    safe_l = int(geo['safeLeft'])
+    safe_r = int(geo['safeRight'])
+    gutter = px(10)
+    if side == 'left':
+        strip_x = anchor_x + safe_l - gutter - panel_w
+    else:
+        strip_x = anchor_x + safe_r + gutter
+    strip_x = max(4, min(width - panel_w - 4, strip_x))
+
+    return img, (strip_x, anchor_y), hotspots

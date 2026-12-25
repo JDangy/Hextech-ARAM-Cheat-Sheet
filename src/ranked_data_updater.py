@@ -64,6 +64,21 @@ CDRAGON_PERKSTYLES_URL = CDRAGON_BASE + 'v1/perkstyles.json'
 CDRAGON_ITEMS_URL = CDRAGON_BASE + 'v1/items.json'
 CDRAGON_CHAMPION_URL = CDRAGON_BASE + 'v1/champions/{id}.json'
 CDRAGON_CHAMPION_ICON_URL = CDRAGON_BASE + 'v1/champion-icons/{id}.png'
+DDRAGON_VERSIONS_URL = 'https://ddragon.leagueoflegends.com/api/versions.json'
+DDRAGON_CHAMPION_FULL_URL = 'https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/championFull.json'
+DDRAGON_SPELL_ICON_URL = 'https://ddragon.leagueoflegends.com/cdn/{version}/img/spell/{file}'
+
+STANDARD_SR_SPELL_FILES: dict[int, str] = {
+    1: 'SummonerBoost.png',
+    3: 'SummonerExhaust.png',
+    4: 'SummonerFlash.png',
+    6: 'SummonerHaste.png',
+    7: 'SummonerHeal.png',
+    11: 'SummonerSmite.png',
+    12: 'SummonerTeleport.png',
+    14: 'SummonerDot.png',
+    21: 'SummonerBarrier.png',
+}
 
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) HextechCheatSheet-RankedUpdater/1.0'
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
@@ -212,6 +227,9 @@ def invalidate_ranked_caches() -> None:
     with contextlib.suppress(Exception):
         import ranked_ui_style
         ranked_ui_style.clear_portrait_cache()
+    with contextlib.suppress(Exception):
+        import ranked_spell_stopwatch
+        ranked_spell_stopwatch.clear_spell_icon_cache()
 
 
 class SyncPausedError(Exception):
@@ -823,6 +841,100 @@ def _existing_hero_icon_dirs(probe_dir: Path | None = None, extra_dirs: list[Pat
     return out
 
 
+def _existing_spell_icon_dirs(probe_dir: Path | None = None, extra_dirs: list[Path] | None = None) -> list[Path]:
+    dirs: list[Path] = [ranked_assets_dir(probe_dir) / 'spells']
+    if extra_dirs:
+        dirs.extend(Path(d) for d in extra_dirs)
+    dirs.extend([
+        HERE.parent / 'assets' / 'spells',
+        HERE.parent / 'mvp-src' / 'assets' / 'spells',
+        ROOT / 'mvp' / 'assets' / 'spells',
+        ROOT / 'mvp-src' / 'assets' / 'spells',
+    ])
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _fetch_ddragon_latest_version(fetcher: PoliteFetcher) -> str:
+    raw = fetcher.get_text(DDRAGON_VERSIONS_URL, cache_key='ddragon_versions.json')
+    if not raw:
+        return ''
+    with contextlib.suppress(ValueError, TypeError):
+        vers = json.loads(raw)
+        if isinstance(vers, list) and vers and isinstance(vers[0], str):
+            return vers[0].strip()
+    return ''
+
+
+def _fetch_ddragon_ult_cooldowns(fetcher: PoliteFetcher, dd_version: str) -> dict[str, list[int | float]]:
+    if not dd_version:
+        return {}
+    url = DDRAGON_CHAMPION_FULL_URL.format(version=urllib.parse.quote(dd_version))
+    raw = fetcher.get_text(url, cache_key=f'ddragon_championFull_{dd_version}.json')
+    if not raw:
+        return {}
+    with contextlib.suppress(ValueError, TypeError):
+        return ri.extract_champion_ult_cooldowns(json.loads(raw))
+    return {}
+
+
+def sync_missing_spell_icons(
+    fetcher: PoliteFetcher,
+    *,
+    dd_version: str = '',
+    probe_dir: Path | None = None,
+    existing_dirs: list[Path] | None = None,
+    size: int = DEFAULT_PERK_ICON_SIZE,
+) -> dict[str, Any]:
+    """Download ONLY standard SR spell PNGs missing from both bundled assets and `PROBE/ranked-assets/spells`."""
+    out_dir = ranked_assets_dir(probe_dir) / 'spells'
+    search_dirs = _existing_spell_icon_dirs(probe_dir, existing_dirs)
+    skipped = 0
+    downloaded = 0
+    failed: list[int] = []
+
+    missing_ids = []
+    for sid in sorted(STANDARD_SR_SPELL_FILES):
+        fetcher.check_paused()
+        if any(_is_valid_png_file(d / f'{sid}.png') for d in search_dirs):
+            skipped += 1
+        else:
+            missing_ids.append(sid)
+
+    if not missing_ids:
+        return {'requested': len(STANDARD_SR_SPELL_FILES), 'downloaded': 0, 'skipped': skipped, 'failed': []}
+
+    ver = dd_version or _fetch_ddragon_latest_version(fetcher)
+    if not ver:
+        return {'requested': len(STANDARD_SR_SPELL_FILES), 'downloaded': 0, 'skipped': skipped, 'failed': missing_ids}
+
+    for sid in missing_ids:
+        fetcher.check_paused()
+        url = DDRAGON_SPELL_ICON_URL.format(version=urllib.parse.quote(ver), file=STANDARD_SR_SPELL_FILES[sid])
+        raw = fetcher.get_bytes(url)
+        if not raw or not raw.startswith(PNG_MAGIC):
+            failed.append(sid)
+            continue
+        try:
+            compact = resize_perk_png(raw, size=size)
+            atomic_write_bytes(out_dir / f'{sid}.png', compact)
+            downloaded += 1
+        except Exception:
+            failed.append(sid)
+
+    return {
+        'requested': len(STANDARD_SR_SPELL_FILES),
+        'downloaded': downloaded,
+        'skipped': skipped,
+        'failed': failed,
+    }
+
+
 def sync_missing_perk_icons(
     perk_ids: set[int],
     icon_urls: dict[int, str],
@@ -1339,11 +1451,24 @@ def _sync_ranked_data_locked(
         # 1. Fetch CommunityDragon perk catalog & items.json once (cached in bucket_dir).
         icon_urls, perk_to_style, active_perk_ids = _fetch_cdragon_perks_catalog(fetcher)
         items_text = fetcher.get_text(CDRAGON_ITEMS_URL, cache_key='cdragon_items.json')
-        item_prices = ri.extract_item_prices(json.loads(items_text)) if items_text else {}
+        items_doc = json.loads(items_text) if items_text else []
+        item_prices = ri.extract_item_prices(items_doc) if items_doc else {}
+        item_ah, item_uh, item_sh = ri.extract_item_haste_tables(items_doc) if items_doc else ({}, {}, {})
         if len(item_prices) < min_valid_item_prices:
             prev_prices = existing_insights.get('itemPrices') or {}
             if isinstance(prev_prices, dict) and len(prev_prices) > len(item_prices):
                 item_prices = {str(k): int(v) for k, v in prev_prices.items() if str(k).isdigit() and int(v) > 0}
+        if not item_ah and isinstance(existing_insights.get('itemAbilityHaste'), dict):
+            item_ah = dict(existing_insights['itemAbilityHaste'])
+        if not item_uh and isinstance(existing_insights.get('itemUltimateHaste'), dict):
+            item_uh = dict(existing_insights['itemUltimateHaste'])
+        if not item_sh and isinstance(existing_insights.get('itemSummonerHaste'), dict):
+            item_sh = dict(existing_insights['itemSummonerHaste'])
+
+        dd_version = _fetch_ddragon_latest_version(fetcher)
+        ult_cooldowns = _fetch_ddragon_ult_cooldowns(fetcher, dd_version)
+        if not ult_cooldowns and isinstance(existing_insights.get('ultCooldowns'), dict):
+            ult_cooldowns = dict(existing_insights['ultCooldowns'])
 
         # 2. Discover full champion roster.
         if champion_ids:
@@ -1701,6 +1826,10 @@ def _sync_ranked_data_locked(
             item_prices=item_prices,
             bot_synergies=bot_synergies,
             ally_synergies=ally_synergies,
+            ult_cooldowns=ult_cooldowns or None,
+            item_ability_haste=item_ah or None,
+            item_ultimate_haste=item_uh or None,
+            item_summoner_haste=item_sh or None,
             patch=target_patch,
             generated_at=gen_iso,
         )
@@ -1726,10 +1855,15 @@ def _sync_ranked_data_locked(
         hero_icon_stats = sync_missing_hero_icons(
             hero_ids_set, fetcher, probe_dir=probe, existing_dirs=existing_hero_dirs,
         )
+        spell_icon_stats = sync_missing_spell_icons(
+            fetcher, dd_version=dd_version, probe_dir=probe,
+        )
         counts['addedPerkIcons'] = perk_icon_stats['downloaded']
         counts['skippedPerkIcons'] = perk_icon_stats['skipped']
         counts['addedHeroIcons'] = hero_icon_stats['downloaded']
         counts['skippedHeroIcons'] = hero_icon_stats['skipped']
+        counts['addedSpellIcons'] = spell_icon_stats['downloaded']
+        counts['skippedSpellIcons'] = spell_icon_stats['skipped']
 
         # 9. Atomic commit into PROBE / 'ranked-data' + manifest.json + history (latest 20).
         c_bytes = atomic_write_json(data_dir / 'ranked-counters-dual.json', counters_doc, compact=True)

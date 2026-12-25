@@ -17,12 +17,16 @@ Features:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 if not any(Path(p).name == 'vision' for p in sys.path if p) and str(ROOT / 'src') not in sys.path:
@@ -50,6 +54,8 @@ from ranked_insights import (
     BOT_SYNERGY_MIN_GAMES,
     build_insights_snapshot,
     classify_champion_tags,
+    extract_champion_ult_cooldowns,
+    extract_item_haste_tables,
     extract_item_prices,
     fuse_time_curves,
     merge_ally_synergies,
@@ -65,6 +71,103 @@ OPGG_CHAMPION_SYNERGIES_URL = 'https://lol-api-champion.op.gg/api/{region}/champ
 CDRAGON_BASE = 'https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/'
 CDRAGON_CHAMPION_URL = CDRAGON_BASE + 'v1/champions/{id}.json'
 CDRAGON_ITEMS_URL = CDRAGON_BASE + 'v1/items.json'
+DDRAGON_VERSIONS_URL = 'https://ddragon.leagueoflegends.com/api/versions.json'
+DDRAGON_CHAMPION_FULL_URL = 'https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/championFull.json'
+DDRAGON_SPELL_ICON_URL = 'https://ddragon.leagueoflegends.com/cdn/{version}/img/spell/{file}'
+
+STANDARD_SR_SPELL_FILES: dict[int, str] = {
+    1: 'SummonerBoost.png',     # Cleanse / 净化
+    3: 'SummonerExhaust.png',   # Exhaust / 虚弱
+    4: 'SummonerFlash.png',     # Flash / 闪现
+    6: 'SummonerHaste.png',     # Ghost / 疾跑
+    7: 'SummonerHeal.png',      # Heal / 治疗
+    11: 'SummonerSmite.png',    # Smite / 惩戒
+    12: 'SummonerTeleport.png', # Teleport / 传送
+    14: 'SummonerDot.png',      # Ignite / 点燃
+    21: 'SummonerBarrier.png',  # Barrier / 屏障
+}
+SPELL_ICON_SIZE = 64
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+def _fetch_ddragon_latest_version(http: PoliteHttpFetcher) -> str:
+    raw = http.get_text(DDRAGON_VERSIONS_URL, cache_key='ddragon_versions.json')
+    if not raw:
+        return ''
+    try:
+        vers = json.loads(raw)
+        if isinstance(vers, list) and vers and isinstance(vers[0], str):
+            return vers[0].strip()
+    except ValueError:
+        pass
+    return ''
+
+
+def _fetch_ult_cooldowns(http: PoliteHttpFetcher, dd_version: str) -> dict[str, list[int | float]]:
+    if not dd_version:
+        return {}
+    url = DDRAGON_CHAMPION_FULL_URL.format(version=urllib.parse.quote(dd_version))
+    raw = http.get_text(url, cache_key=f'ddragon_championFull_{dd_version}.json')
+    if not raw:
+        return {}
+    try:
+        return extract_champion_ult_cooldowns(json.loads(raw))
+    except (ValueError, TypeError):
+        return {}
+
+
+def sync_standard_spell_icons(
+    out_dir: Path,
+    *,
+    dd_version: str = '',
+    http: PoliteHttpFetcher | None = None,
+    size: int = SPELL_ICON_SIZE,
+    force: bool = False,
+) -> dict[str, int]:
+    """Download and normalize the 9 standard Summoner's Rift spell icons to 64x64 RGBA PNGs."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fetcher = http or PoliteHttpFetcher(delay=0.04)
+    ver = dd_version or _fetch_ddragon_latest_version(fetcher)
+    if not ver:
+        return {'downloaded': 0, 'skipped': 0, 'failed': len(STANDARD_SR_SPELL_FILES)}
+
+    downloaded = 0
+    skipped = 0
+    failed = 0
+    for spell_id, filename in sorted(STANDARD_SR_SPELL_FILES.items()):
+        dest = out_dir / f'{spell_id}.png'
+        if not force and dest.is_file():
+            try:
+                if dest.read_bytes()[:8] == PNG_MAGIC:
+                    skipped += 1
+                    continue
+            except OSError:
+                pass
+        url = DDRAGON_SPELL_ICON_URL.format(version=urllib.parse.quote(ver), file=filename)
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) HextechAssistant/1.0'},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+            if not raw or not raw.startswith(PNG_MAGIC):
+                failed += 1
+                continue
+            with Image.open(io.BytesIO(raw)) as src:
+                rgba = src.convert('RGBA')
+                if rgba.size != (size, size):
+                    rgba = rgba.resize((size, size), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgba.save(buf, format='PNG', optimize=True)
+            tmp = dest.with_suffix('.tmp')
+            tmp.write_bytes(buf.getvalue())
+            tmp.replace(dest)
+            downloaded += 1
+        except Exception:
+            failed += 1
+    return {'downloaded': downloaded, 'skipped': skipped, 'failed': failed}
 
 
 def sync_ranked_insights(
@@ -95,7 +198,11 @@ def sync_ranked_insights(
         overview = parse_opgg_ranked_overview(overview_doc)
 
     items_text = http.get_text(CDRAGON_ITEMS_URL, cache_key='cdragon_items.json')
-    item_prices = extract_item_prices(json.loads(items_text)) if items_text else {}
+    items_doc = json.loads(items_text) if items_text else []
+    item_prices = extract_item_prices(items_doc) if items_doc else {}
+    item_ah, item_uh, item_sh = extract_item_haste_tables(items_doc) if items_doc else ({}, {}, {})
+    dd_ver = _fetch_ddragon_latest_version(http)
+    ult_cooldowns = _fetch_ult_cooldowns(http, dd_ver)
 
     # 2. Collect full 173-champion roster.
     counter_snap = load_counter_snapshot('dual')
@@ -319,8 +426,43 @@ def sync_ranked_insights(
         item_prices=item_prices,
         bot_synergies=bot_synergies,
         ally_synergies=ally_synergies,
+        ult_cooldowns=ult_cooldowns,
+        item_ability_haste=item_ah,
+        item_ultimate_haste=item_uh,
+        item_summoner_haste=item_sh,
         patch=patch or str(counter_snap.get('patch') or ''),
     )
+
+
+def refresh_stopwatch_tables_in_snapshot(
+    snapshot_path: Path,
+    *,
+    spells_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    force_icons: bool = False,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Refresh `ultCooldowns`, item haste tables, itemPrices, and the 9 spell PNGs in an existing snapshot."""
+    http = PoliteHttpFetcher(delay=0.04, cache_dir=cache_dir)
+    doc = json.loads(Path(snapshot_path).read_text(encoding='utf-8'))
+    items_text = http.get_text(CDRAGON_ITEMS_URL, cache_key='cdragon_items.json')
+    items_doc = json.loads(items_text) if items_text else []
+    if items_doc:
+        prices = extract_item_prices(items_doc)
+        if prices:
+            doc['itemPrices'] = prices
+        item_ah, item_uh, item_sh = extract_item_haste_tables(items_doc)
+        doc['itemAbilityHaste'] = item_ah
+        doc['itemUltimateHaste'] = item_uh
+        doc['itemSummonerHaste'] = item_sh
+    dd_ver = _fetch_ddragon_latest_version(http)
+    ult_cds = _fetch_ult_cooldowns(http, dd_ver)
+    if ult_cds:
+        doc['ultCooldowns'] = ult_cds
+    icon_stats = (
+        sync_standard_spell_icons(spells_dir, dd_version=dd_ver, http=http, force=force_icons)
+        if spells_dir is not None else {'downloaded': 0, 'skipped': 0, 'failed': 0}
+    )
+    return doc, icon_stats
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -336,7 +478,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--champions', default='', help='Optional comma-separated champion ID subset')
     parser.add_argument('--out', type=Path, default=ROOT / 'mvp-src/data/ranked-insights-dual.json',
                         help='Output compact JSON path')
+    parser.add_argument('--spells-dir', type=Path, default=ROOT / 'mvp-src/assets/spells',
+                        help='Output directory for the 9 standard SR summoner spell 64x64 RGBA PNGs')
+    parser.add_argument('--stopwatch-only', action='store_true',
+                        help='Only refresh ultCooldowns, item haste tables, itemPrices, and 9 spell icons in-place')
+    parser.add_argument('--force-icons', action='store_true', help='Re-download all 9 spell icons even if present')
     args = parser.parse_args(argv)
+
+    if args.stopwatch_only and args.out.is_file():
+        snapshot, icon_stats = refresh_stopwatch_tables_in_snapshot(
+            args.out,
+            spells_dir=args.spells_dir,
+            cache_dir=args.cache_dir,
+            force_icons=args.force_icons,
+        )
+        write_snapshot_atomic(args.out, snapshot)
+        print(
+            f"Refreshed stopwatch tables in {args.out}: "
+            f"{len(snapshot.get('ultCooldowns') or {})} ultCooldowns, "
+            f"{len(snapshot.get('itemAbilityHaste') or {})} AH items, "
+            f"{len(snapshot.get('itemUltimateHaste') or {})} UH items, "
+            f"{len(snapshot.get('itemSummonerHaste') or {})} SH items, "
+            f"icons={icon_stats}, {args.out.stat().st_size / 1024:.1f} KB",
+            flush=True,
+        )
+        return 0
 
     champ_ids = [int(p.strip()) for p in args.champions.split(',') if p.strip().isdigit()] or None
     snapshot = sync_ranked_insights(
@@ -350,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir=args.cache_dir,
     )
     write_snapshot_atomic(args.out, snapshot)
+    icon_stats = sync_standard_spell_icons(args.spells_dir, force=args.force_icons)
     champs = snapshot['champions']
     curve_lanes = sum(
         1 for c in champs.values() for l in (c.get('lanes') or {}).values() if l.get('curve')
@@ -363,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Wrote ranked insights snapshot: {len(champs)} champions, {curve_lanes} curves, "
         f"{solo_pairs} soloKill pairs, {bot_syn_count} botSynergies, {ally_syn_count} allySynergies, "
         f"{len(snapshot.get('itemPrices') or {})} item prices, "
+        f"{len(snapshot.get('ultCooldowns') or {})} ultCooldowns, "
+        f"spellIcons={icon_stats}, "
         f"{args.out.stat().st_size / 1024:.1f} KB -> {args.out}",
         flush=True,
     )

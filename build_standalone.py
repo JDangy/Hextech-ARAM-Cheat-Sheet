@@ -39,6 +39,7 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_ban_overlay.py',
     'mvp/vision/ranked_preview.py',
     'mvp/vision/ranked_data_updater.py',
+    'mvp/vision/ranked_spell_stopwatch.py',
     'mvp/data/ranked-counters-dual.json',
     'mvp/data/ranked-counters-qq101.json',
     'mvp/data/ranked-counters-opgg.json',
@@ -46,11 +47,16 @@ RANKED_ADDITIONS = frozenset({
     'mvp/data/ranked-insights-dual.json',
 })
 RANKED_PERK_ICON_PATTERN = re.compile(r'^mvp/assets/perks/[0-9]+\.png$')
+RANKED_SPELL_ICON_PATTERN = re.compile(r'^mvp/assets/spells/[0-9]+\.png$')
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 
 
 def is_ranked_addition(name):
-    return name in RANKED_ADDITIONS or bool(RANKED_PERK_ICON_PATTERN.fullmatch(name))
+    return (
+        name in RANKED_ADDITIONS
+        or bool(RANKED_PERK_ICON_PATTERN.fullmatch(name))
+        or bool(RANKED_SPELL_ICON_PATTERN.fullmatch(name))
+    )
 APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
 CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
@@ -70,6 +76,7 @@ def sources():
         ('mvp-src', 'mvp', ('.js', '.json')),
         ('mvp-src/data', 'mvp/data', ('.js', '.json')),
         ('mvp-src/assets/perks', 'mvp/assets/perks', ('.png',)),
+        ('mvp-src/assets/spells', 'mvp/assets/spells', ('.png',)),
     ):
         root_dir = ROOT / folder
         if not root_dir.is_dir():

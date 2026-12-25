@@ -1,0 +1,706 @@
+"""Pure-local manual enemy summoner-spell & ultimate stopwatch for Ranked Mode.
+
+Safety & performance contract:
+  - Strictly opt-in (`ranked_spell_stopwatch_enabled` defaults to False).
+  - 100% pure local manual timer: zero memory reads, zero injection, zero LCU writes,
+    zero screen capture / OCR, zero extra in-game HTTP requests.
+  - Consumes only already-fetched local `127.0.0.1:2999/liveclientdata` visible fields
+    (`summonerSpells`, `items`, `level`, `gameTime`) and offline `ranked-insights-dual.json`
+    tables (`ultCooldowns`, `itemAbilityHaste`, `itemUltimateHaste`, `itemSummonerHaste`).
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+import ranked_insights as ri
+from runtime_paths import HERE, PROBE, ROOT
+
+# Standard Summoner's Rift summoner spells (9 official spells).
+STANDARD_SUMMONER_SPELLS: dict[int, dict[str, Any]] = {
+    1: {'id': 1, 'key': 'SummonerBoost', 'en': 'Cleanse', 'zh': '净化', 'baseCd': 240},
+    3: {'id': 3, 'key': 'SummonerExhaust', 'en': 'Exhaust', 'zh': '虚弱', 'baseCd': 240},
+    4: {'id': 4, 'key': 'SummonerFlash', 'en': 'Flash', 'zh': '闪现', 'baseCd': 300},
+    6: {'id': 6, 'key': 'SummonerHaste', 'en': 'Ghost', 'zh': '疾跑', 'baseCd': 240},
+    7: {'id': 7, 'key': 'SummonerHeal', 'en': 'Heal', 'zh': '治疗', 'baseCd': 240},
+    11: {'id': 11, 'key': 'SummonerSmite', 'en': 'Smite', 'zh': '惩戒', 'baseCd': 90},
+    12: {'id': 12, 'key': 'SummonerTeleport', 'en': 'Teleport', 'zh': '传送', 'baseCd': 300, 'unleashedCd': 240},
+    14: {'id': 14, 'key': 'SummonerDot', 'en': 'Ignite', 'zh': '点燃', 'baseCd': 180},
+    21: {'id': 21, 'key': 'SummonerBarrier', 'en': 'Barrier', 'zh': '屏障', 'baseCd': 180},
+}
+
+UNLEASHED_TELEPORT_TIME_S = 600.0
+SHORT_ULT_THRESHOLD_S = 15.0
+# Champions whose R is a form-swap / level-1 resettable mantra / fury bar where a fixed timer is meaningless.
+SHORT_OR_RESET_ULT_CHAMPION_IDS: frozenset[int] = frozenset({
+    43,   # Karma (Mantra available Lv1, heavily reduced by passive)
+    102,  # Shyvana (Fury-based transformation, 0s CD in DDragon)
+})
+
+DOUBLE_CLICK_THROTTLE_S = 0.4
+ADJUST_STEP_S = 10.0
+URGENT_REMAINING_S = 30.0
+SLOTS: tuple[str, str, str] = ('D', 'F', 'R')
+
+_SPELL_MATCH_RULES: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (4, ('summonerflash', 'flash', '闪现', '閃現')),
+    (12, ('unleashedteleport', 'summonerteleport', 'teleportupgrade', 'teleport', '传送', '傳送')),
+    (1, ('summonerboost', 'cleanse', '净化', '淨化')),
+    (3, ('summonerexhaust', 'exhaust', '虚弱', '虛弱')),
+    (6, ('summonerhaste', 'ghost', '疾跑', '幽灵疾步', '幽靈疾步')),
+    (7, ('summonerheal', 'heal', '治疗', '治療')),
+    (11, ('summonersmite', 'smite', '惩戒', '懲戒')),
+    (14, ('summonerdot', 'ignite', '点燃', '引燃', '點燃')),
+    (21, ('summonerbarrier', 'barrier', '屏障')),
+)
+
+_INITIAL_PROBE = PROBE
+
+
+def _active_probe_dir() -> Path:
+    if PROBE != _INITIAL_PROBE:
+        return PROBE
+    env_probe = os.environ.get('LOL_PROBE')
+    return Path(env_probe) if env_probe else PROBE
+
+
+def spell_asset_search_dirs() -> list[Path]:
+    probe = _active_probe_dir()
+    dirs = [
+        probe / 'ranked-assets' / 'spells',
+        HERE.parent / 'assets' / 'spells',
+        HERE.parent / 'mvp-src' / 'assets' / 'spells',
+        ROOT / 'mvp' / 'assets' / 'spells',
+        ROOT / 'mvp-src' / 'assets' / 'spells',
+    ]
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+@lru_cache(maxsize=64)
+def _load_spell_icon_cached(spell_id: int, size: int, search_key: tuple[str, ...]) -> Image.Image | None:
+    if spell_id not in STANDARD_SUMMONER_SPELLS or size <= 0:
+        return None
+    for dir_str in search_key:
+        path = Path(dir_str) / f'{spell_id}.png'
+        if not path.is_file():
+            continue
+        try:
+            with Image.open(path) as img:
+                rgba = img.convert('RGBA')
+                if rgba.size != (size, size):
+                    rgba = rgba.resize((size, size), Image.Resampling.LANCZOS)
+                return rgba
+        except OSError:
+            continue
+    return None
+
+
+def load_spell_icon(spell_id: int | None, size: int) -> Image.Image | None:
+    if not isinstance(spell_id, int) or spell_id not in STANDARD_SUMMONER_SPELLS:
+        return None
+    dirs = tuple(str(d) for d in spell_asset_search_dirs())
+    return _load_spell_icon_cached(spell_id, max(8, int(size)), dirs)
+
+
+def clear_spell_icon_cache() -> None:
+    _load_spell_icon_cached.cache_clear()
+
+
+def _positive_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        num = int(val.strip())
+        return num if num > 0 else None
+    return None
+
+
+def parse_summoner_spell_id(raw: Any) -> int | None:
+    """Resolve a 2999 `summonerSpells` entry (dict, rawDisplayName, displayName, or int ID) to standard spell ID."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw in STANDARD_SUMMONER_SPELLS else None
+
+    candidates: list[str] = []
+    if isinstance(raw, dict):
+        sid = _positive_int(raw.get('id') if 'id' in raw else raw.get('spellId'))
+        if sid in STANDARD_SUMMONER_SPELLS:
+            return sid
+        for key in ('rawDisplayName', 'rawDescription', 'displayName', 'name'):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            sid = int(s)
+            return sid if sid in STANDARD_SUMMONER_SPELLS else None
+        if s:
+            candidates.append(s)
+
+    for text in candidates:
+        low = text.lower()
+        compact = re.sub(r'[\s_\-]+', '', low)
+        for spell_id, tokens in _SPELL_MATCH_RULES:
+            for tok in tokens:
+                if tok in low or tok in compact:
+                    return spell_id
+    return None
+
+
+def effective_cooldown(base_cd: float | int, haste: int = 0) -> int:
+    """Apply League's exact haste formula: `round(base_cd * 100 / (100 + haste))`."""
+    cd = float(base_cd)
+    if cd <= 0.0:
+        return 0
+    h = max(0, int(haste))
+    return max(1, int(round(cd * 100.0 / (100.0 + h))))
+
+
+def summoner_base_cooldown(spell_id: int | None, *, game_time: float | None = None) -> int | None:
+    """Return base cooldown for one of the 9 standard SR spells (Teleport -> 240s at >= 10:00)."""
+    if not isinstance(spell_id, int) or spell_id not in STANDARD_SUMMONER_SPELLS:
+        return None
+    spec = STANDARD_SUMMONER_SPELLS[spell_id]
+    if spell_id == 12 and isinstance(game_time, (int, float)) and not isinstance(game_time, bool):
+        if float(game_time) >= UNLEASHED_TELEPORT_TIME_S:
+            return int(spec['unleashedCd'])
+    return int(spec['baseCd'])
+
+
+def summoner_effective_cooldown(
+    spell_id: int | None,
+    *,
+    game_time: float | None = None,
+    summoner_haste: int = 0,
+) -> int | None:
+    base = summoner_base_cooldown(spell_id, game_time=game_time)
+    if base is None:
+        return None
+    return effective_cooldown(base, summoner_haste)
+
+
+def compute_player_item_haste(
+    items: Any,
+    *,
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """Compute visible `(abilityHaste, ultimateHaste, summonerHaste)` from a 2999 player's `items` list.
+
+    - General `abilityHaste` sums across equipped items.
+    - Unique-passive `ultimateHaste` and `summonerHaste` deduplicate by `itemID` to prevent double-counting.
+    """
+    if not isinstance(items, list) or not items:
+        return {'abilityHaste': 0, 'ultimateHaste': 0, 'summonerHaste': 0}
+
+    ah_map = ri.get_item_ability_haste(snapshot=snapshot)
+    uh_map = ri.get_item_ultimate_haste(snapshot=snapshot)
+    sh_map = ri.get_item_summoner_haste(snapshot=snapshot)
+
+    total_ah = 0
+    total_uh = 0
+    total_sh = 0
+    seen_uh: set[int] = set()
+    seen_sh: set[int] = set()
+
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        iid = _positive_int(row.get('itemID') if 'itemID' in row else row.get('itemId'))
+        if iid is None:
+            continue
+        if iid in ah_map:
+            total_ah += ah_map[iid]
+        if iid in uh_map and iid not in seen_uh:
+            seen_uh.add(iid)
+            total_uh += uh_map[iid]
+        if iid in sh_map and iid not in seen_sh:
+            seen_sh.add(iid)
+            total_sh += sh_map[iid]
+
+    return {
+        'abilityHaste': total_ah,
+        'ultimateHaste': total_uh,
+        'summonerHaste': total_sh,
+    }
+
+
+def ultimate_slot_spec(
+    champion_id: int | None,
+    level: int | None,
+    *,
+    ability_haste: int = 0,
+    ultimate_haste: int = 0,
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve enemy ultimate `R` slot state and effective cooldown.
+
+    Rules:
+      - Form-swap / ultra-short ult (rank-1 base CD < 15s, or Karma/Shyvana) -> `disabled_short_ult` (`—`).
+      - Enemy `level < 6` -> `locked_pre6` (`6级`), disabled.
+      - Rank mapping: `6..10` -> rank 1, `11..15` -> rank 2, `>= 16` -> rank 3.
+      - Effective CD applies `ability_haste + ultimate_haste`.
+    """
+    cid = _positive_int(champion_id)
+    if cid is None:
+        return {
+            'status': 'disabled_short_ult',
+            'clickable': False,
+            'rank': 0,
+            'baseCd': None,
+            'effectiveCd': None,
+            'disabledLabel': '—',
+        }
+
+    ult_table = ri.get_ult_cooldowns(snapshot=snapshot)
+    cds = ult_table.get(cid)
+    if cid in SHORT_OR_RESET_ULT_CHAMPION_IDS or not cds:
+        return {
+            'status': 'disabled_short_ult',
+            'clickable': False,
+            'rank': 0,
+            'baseCd': float(cds[0]) if cds else None,
+            'effectiveCd': None,
+            'disabledLabel': '—',
+        }
+
+    rank1_cd = float(cds[0])
+    if rank1_cd < SHORT_ULT_THRESHOLD_S:
+        return {
+            'status': 'disabled_short_ult',
+            'clickable': False,
+            'rank': 0,
+            'baseCd': rank1_cd,
+            'effectiveCd': None,
+            'disabledLabel': '—',
+        }
+
+    if isinstance(level, int) and not isinstance(level, bool) and level < 6:
+        return {
+            'status': 'locked_pre6',
+            'clickable': False,
+            'rank': 0,
+            'baseCd': rank1_cd,
+            'effectiveCd': None,
+            'disabledLabel': '6级',
+        }
+
+    eff_level = level if (isinstance(level, int) and not isinstance(level, bool) and level >= 6) else 6
+    if eff_level >= 16:
+        rank = 3
+    elif eff_level >= 11:
+        rank = 2
+    else:
+        rank = 1
+    idx = min(rank - 1, len(cds) - 1)
+    base_cd = float(cds[idx])
+    eff_cd = effective_cooldown(base_cd, max(0, int(ability_haste)) + max(0, int(ultimate_haste)))
+    return {
+        'status': 'ready',
+        'clickable': True,
+        'rank': rank,
+        'baseCd': base_cd,
+        'effectiveCd': eff_cd,
+        'abilityHaste': max(0, int(ability_haste)),
+        'ultimateHaste': max(0, int(ultimate_haste)),
+        'disabledLabel': '',
+    }
+
+
+def resolve_enemy_side(
+    team_one: list[dict[str, Any]],
+    team_two: list[dict[str, Any]],
+    *,
+    my_team: str | None = None,
+    my_champion_id: int | None = None,
+) -> tuple[str, str, str]:
+    """Determine which side is the enemy team and where to dock the companion stopwatch bar.
+
+    Returns `(enemy_team_key, enemy_live_team, dock_side)`:
+      - Local player on Blue (`teamOne`/`ORDER`) -> enemy is `('teamTwo', 'CHAOS', 'right')`
+      - Local player on Red (`teamTwo`/`CHAOS`) -> enemy is `('teamOne', 'ORDER', 'left')`
+    """
+    mt = str(my_team or '').strip()
+    if mt in ('teamOne', 'ORDER'):
+        return 'teamTwo', 'CHAOS', 'right'
+    if mt in ('teamTwo', 'CHAOS'):
+        return 'teamOne', 'ORDER', 'left'
+
+    if any(isinstance(p, dict) and p.get('isSelf') for p in (team_two or ())):
+        return 'teamOne', 'ORDER', 'left'
+    if any(isinstance(p, dict) and p.get('isSelf') for p in (team_one or ())):
+        return 'teamTwo', 'CHAOS', 'right'
+
+    my_id = _positive_int(my_champion_id)
+    if my_id is not None:
+        in_one = any(isinstance(p, dict) and _positive_int(p.get('championId')) == my_id for p in (team_one or ()))
+        in_two = any(isinstance(p, dict) and _positive_int(p.get('championId')) == my_id for p in (team_two or ()))
+        if in_two and not in_one:
+            return 'teamOne', 'ORDER', 'left'
+        if in_one and not in_two:
+            return 'teamTwo', 'CHAOS', 'right'
+
+    return 'teamTwo', 'CHAOS', 'right'
+
+
+def _live_player_champion_id(row: dict[str, Any]) -> int | None:
+    cid = _positive_int(row.get('championId'))
+    if cid is not None:
+        return cid
+    try:
+        from game_states import _champion_key
+        return _positive_int(_champion_key(row)[2])
+    except Exception:
+        return None
+
+
+def build_enemy_stopwatch_rows(
+    enemy_team: list[dict[str, Any]],
+    live_playerlist: list[dict[str, Any]] | None = None,
+    *,
+    enemy_live_team: str | None = None,
+    game_time: float | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build 5 row specs aligned 1:1 with the enemy team rows in `render_tab_ranked_board`."""
+    live_by_cid: dict[int, dict[str, Any]] = {}
+    target_team = str(enemy_live_team or '').upper()
+    if isinstance(live_playerlist, list):
+        for prow in live_playerlist:
+            if not isinstance(prow, dict):
+                continue
+            pteam = str(prow.get('team') or '').upper()
+            if target_team and pteam and pteam != target_team:
+                continue
+            cid = _live_player_champion_id(prow)
+            if cid is not None and cid not in live_by_cid:
+                live_by_cid[cid] = prow
+
+    rows: list[dict[str, Any]] = []
+    for row_idx in range(5):
+        player = enemy_team[row_idx] if row_idx < len(enemy_team) else None
+        if not isinstance(player, dict):
+            rows.append({
+                'rowIndex': row_idx,
+                'championId': None,
+                'level': None,
+                'abilityHaste': 0,
+                'ultimateHaste': 0,
+                'summonerHaste': 0,
+                'slots': {
+                    'D': {'slot': 'D', 'spellId': None, 'status': 'empty', 'clickable': False, 'effectiveCd': None, 'disabledLabel': ''},
+                    'F': {'slot': 'F', 'spellId': None, 'status': 'empty', 'clickable': False, 'effectiveCd': None, 'disabledLabel': ''},
+                    'R': {'slot': 'R', 'spellId': None, 'status': 'empty', 'clickable': False, 'effectiveCd': None, 'disabledLabel': ''},
+                },
+            })
+            continue
+
+        cid = _positive_int(player.get('championId'))
+        live_row = live_by_cid.get(cid) if cid is not None else None
+        if live_row is None and isinstance(player.get('livePlayer'), dict):
+            live_row = player['livePlayer']
+
+        # Level & items from 2999 live playerlist (or direct fields on preview/test player dicts).
+        raw_level = (live_row or {}).get('level')
+        if raw_level is None:
+            raw_level = player.get('level')
+        level = int(raw_level) if isinstance(raw_level, int) and not isinstance(raw_level, bool) else None
+
+        items = (live_row or {}).get('items')
+        if items is None:
+            items = player.get('items')
+        haste = compute_player_item_haste(items, snapshot=snapshot)
+
+        # Summoner spells D / F
+        spells_obj = (live_row or {}).get('summonerSpells')
+        if not isinstance(spells_obj, dict):
+            spells_obj = player.get('summonerSpells') if isinstance(player.get('summonerSpells'), dict) else {}
+        d_raw = spells_obj.get('summonerSpellOne') if isinstance(spells_obj, dict) else None
+        f_raw = spells_obj.get('summonerSpellTwo') if isinstance(spells_obj, dict) else None
+        if d_raw is None and 'spell1Id' in player:
+            d_raw = player.get('spell1Id')
+        if f_raw is None and 'spell2Id' in player:
+            f_raw = player.get('spell2Id')
+
+        d_id = parse_summoner_spell_id(d_raw)
+        f_id = parse_summoner_spell_id(f_raw)
+        d_cd = summoner_effective_cooldown(d_id, game_time=game_time, summoner_haste=haste['summonerHaste'])
+        f_cd = summoner_effective_cooldown(f_id, game_time=game_time, summoner_haste=haste['summonerHaste'])
+
+        d_slot = {
+            'slot': 'D',
+            'spellId': d_id,
+            'status': 'ready' if d_cd else 'empty',
+            'clickable': bool(d_cd),
+            'baseCd': summoner_base_cooldown(d_id, game_time=game_time),
+            'effectiveCd': d_cd,
+            'disabledLabel': '—' if not d_cd else '',
+        }
+        f_slot = {
+            'slot': 'F',
+            'spellId': f_id,
+            'status': 'ready' if f_cd else 'empty',
+            'clickable': bool(f_cd),
+            'baseCd': summoner_base_cooldown(f_id, game_time=game_time),
+            'effectiveCd': f_cd,
+            'disabledLabel': '—' if not f_cd else '',
+        }
+        r_spec = ultimate_slot_spec(
+            cid,
+            level,
+            ability_haste=haste['abilityHaste'],
+            ultimate_haste=haste['ultimateHaste'],
+            snapshot=snapshot,
+        )
+        r_slot = {'slot': 'R', 'spellId': None, **r_spec}
+
+        rows.append({
+            'rowIndex': row_idx,
+            'championId': cid,
+            'level': level,
+            'abilityHaste': haste['abilityHaste'],
+            'ultimateHaste': haste['ultimateHaste'],
+            'summonerHaste': haste['summonerHaste'],
+            'slots': {'D': d_slot, 'F': f_slot, 'R': r_slot},
+        })
+
+    return rows
+
+
+class RankedSpellStopwatch:
+    """In-memory pure-local manual countdown state machine for the 5 enemy rows x [D, F, R]."""
+
+    def __init__(self, *, throttle_seconds: float = DOUBLE_CLICK_THROTTLE_S, adjust_step: float = ADJUST_STEP_S):
+        self.throttle_seconds = max(0.0, float(throttle_seconds))
+        self.adjust_step = max(1.0, float(adjust_step))
+        self._match_key: Any = None
+        self._timers: dict[tuple[int, str], dict[str, float]] = {}
+        self._anchor_game_time: float | None = None
+        self._anchor_mono: float | None = None
+
+    def clear(self) -> None:
+        self._timers.clear()
+        self._anchor_game_time = None
+        self._anchor_mono = None
+
+    def sync_match(self, match_key: Any, *, active: bool = True) -> bool:
+        """Reset all timers on match switch or when leaving `InProgress`. Returns True if cleared."""
+        if not active:
+            had = bool(self._timers) or self._match_key is not None
+            self.clear()
+            self._match_key = None
+            return had
+        if self._match_key != match_key:
+            self.clear()
+            self._match_key = match_key
+            return True
+        return False
+
+    def _resolve_now(self, game_time: float | None = None, *, mono: float | None = None) -> tuple[float, float]:
+        m = time.monotonic() if mono is None else float(mono)
+        if isinstance(game_time, (int, float)) and not isinstance(game_time, bool) and math.isfinite(float(game_time)) and float(game_time) >= 0.0:
+            gt = float(game_time)
+            # Detect a match restart / reset if gameTime jumped sharply backward (> 15s).
+            if self._anchor_game_time is not None and gt < self._anchor_game_time - 15.0:
+                self._timers.clear()
+            elif self._anchor_game_time is None and self._timers:
+                # Re-anchor any timers that started before gameTime was received.
+                old_now = m
+                for entry in self._timers.values():
+                    rem = max(0.0, entry['readyAt'] - old_now)
+                    entry['readyAt'] = gt + rem
+                    entry['startedAt'] = gt - max(0.0, entry['duration'] - rem)
+            self._anchor_game_time = gt
+            self._anchor_mono = m
+            return gt, m
+
+        if self._anchor_game_time is not None and self._anchor_mono is not None:
+            return self._anchor_game_time + max(0.0, m - self._anchor_mono), m
+        return m, m
+
+    def prune_expired(self, *, game_time: float | None = None, mono: float | None = None) -> int:
+        now, _ = self._resolve_now(game_time, mono=mono)
+        expired = [k for k, v in self._timers.items() if v['readyAt'] <= now]
+        for k in expired:
+            del self._timers[k]
+        return len(expired)
+
+    def handle_click(
+        self,
+        row_idx: int,
+        slot: str,
+        button: str,
+        effective_cd: int | float | None,
+        *,
+        game_time: float | None = None,
+        mono: float | None = None,
+    ) -> bool:
+        """Process a left/right click on `(row_idx, slot)`.
+
+        - Left click idle -> start countdown using `effective_cd`.
+        - Left click running -> after 0.4s anti-double-click throttle, subtract 10s (<= 0 resets to idle).
+        - Right click running -> immediately clear back to idle.
+        """
+        if not (0 <= int(row_idx) < 5) or slot not in SLOTS:
+            return False
+        now, mono_now = self._resolve_now(game_time, mono=mono)
+        self.prune_expired(game_time=game_time, mono=mono_now)
+        key = (int(row_idx), slot)
+        btn = str(button or '').lower()
+
+        if btn == 'right':
+            if key in self._timers:
+                del self._timers[key]
+                return True
+            return False
+
+        if btn != 'left':
+            return False
+
+        existing = self._timers.get(key)
+        if existing is None:
+            if not isinstance(effective_cd, (int, float)) or isinstance(effective_cd, bool) or float(effective_cd) <= 0.0:
+                return False
+            dur = float(effective_cd)
+            self._timers[key] = {
+                'startedAt': now,
+                'readyAt': now + dur,
+                'duration': dur,
+                'lastClickMono': mono_now,
+            }
+            return True
+
+        # Running timer: guard against accidental double-clicks within 0.4s.
+        if mono_now - existing['lastClickMono'] < self.throttle_seconds:
+            return False
+
+        existing['readyAt'] -= self.adjust_step
+        existing['lastClickMono'] = mono_now
+        if existing['readyAt'] <= now:
+            del self._timers[key]
+        return True
+
+    def set_timer_for_preview(
+        self,
+        row_idx: int,
+        slot: str,
+        remaining: float,
+        duration: float,
+        *,
+        game_time: float = 900.0,
+        mono: float = 100.0,
+    ) -> None:
+        """Helper for deterministic offline previews and unit tests."""
+        now, mono_now = self._resolve_now(game_time, mono=mono)
+        dur = max(1.0, float(duration))
+        rem = max(0.1, min(dur, float(remaining)))
+        self._timers[(int(row_idx), slot)] = {
+            'startedAt': now - (dur - rem),
+            'readyAt': now + rem,
+            'duration': dur,
+            'lastClickMono': mono_now - 1.0,
+        }
+
+    def get_remaining(self, row_idx: int, slot: str, *, game_time: float | None = None, mono: float | None = None) -> float:
+        now, _ = self._resolve_now(game_time, mono=mono)
+        entry = self._timers.get((int(row_idx), slot))
+        if entry is None:
+            return 0.0
+        rem = entry['readyAt'] - now
+        if rem <= 0.0:
+            del self._timers[(int(row_idx), slot)]
+            return 0.0
+        return rem
+
+    def has_active_timers(self, *, game_time: float | None = None, mono: float | None = None) -> bool:
+        self.prune_expired(game_time=game_time, mono=mono)
+        return bool(self._timers)
+
+    def render_tick_signature(self, *, game_time: float | None = None, mono: float | None = None) -> tuple[tuple[int, str, int], ...]:
+        """Compact 1Hz-granular signature of running timers (integer ceiling seconds)."""
+        now, _ = self._resolve_now(game_time, mono=mono)
+        self.prune_expired(game_time=game_time, mono=mono)
+        out: list[tuple[int, str, int]] = []
+        for (r, s), entry in sorted(self._timers.items()):
+            rem = max(0.0, entry['readyAt'] - now)
+            if rem > 0.0:
+                out.append((r, s, int(math.ceil(rem))))
+        return tuple(out)
+
+    def apply_to_rows(
+        self,
+        row_specs: list[dict[str, Any]],
+        *,
+        game_time: float | None = None,
+        mono: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return shallow-copied row specs enriched with live timer countdown fields."""
+        now, _ = self._resolve_now(game_time, mono=mono)
+        self.prune_expired(game_time=game_time, mono=mono)
+        out: list[dict[str, Any]] = []
+        for row in row_specs:
+            r_idx = int(row.get('rowIndex', len(out)))
+            new_slots: dict[str, dict[str, Any]] = {}
+            for slot_name in SLOTS:
+                spec = dict((row.get('slots') or {}).get(slot_name) or {'slot': slot_name, 'clickable': False})
+                entry = self._timers.get((r_idx, slot_name))
+                if entry is not None and spec.get('clickable'):
+                    rem = max(0.0, entry['readyAt'] - now)
+                    if rem > 0.0:
+                        dur = max(1.0, entry['duration'])
+                        spec.update({
+                            'running': True,
+                            'remaining': rem,
+                            'displaySec': int(math.ceil(rem)),
+                            'progress': max(0.0, min(1.0, rem / dur)),
+                            'urgent': rem < URGENT_REMAINING_S,
+                            'duration': dur,
+                        })
+                    else:
+                        del self._timers[(r_idx, slot_name)]
+                        spec.update({'running': False, 'remaining': 0.0, 'displaySec': 0, 'progress': 0.0, 'urgent': False})
+                else:
+                    spec.update({'running': False, 'remaining': 0.0, 'displaySec': 0, 'progress': 0.0, 'urgent': False})
+                new_slots[slot_name] = spec
+            out.append({**row, 'slots': new_slots})
+        return out
+
+
+__all__ = [
+    'ADJUST_STEP_S',
+    'DOUBLE_CLICK_THROTTLE_S',
+    'RankedSpellStopwatch',
+    'SHORT_OR_RESET_ULT_CHAMPION_IDS',
+    'SHORT_ULT_THRESHOLD_S',
+    'SLOTS',
+    'STANDARD_SUMMONER_SPELLS',
+    'UNLEASHED_TELEPORT_TIME_S',
+    'URGENT_REMAINING_S',
+    'build_enemy_stopwatch_rows',
+    'clear_spell_icon_cache',
+    'compute_player_item_haste',
+    'effective_cooldown',
+    'load_spell_icon',
+    'parse_summoner_spell_id',
+    'resolve_enemy_side',
+    'spell_asset_search_dirs',
+    'summoner_base_cooldown',
+    'summoner_effective_cooldown',
+    'ultimate_slot_spec',
+]

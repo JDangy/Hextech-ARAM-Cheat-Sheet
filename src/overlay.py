@@ -237,7 +237,7 @@ RANKED_PANEL_ATTRS = (
     'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes',
     'ranked_bp_rune_tip', 'ranked_bp_picks', 'ranked_bp_pick_tip',
     'ranked_bp_comp', 'ranked_bp_bans',
-    'ranked_tab_panel', 'ranked_matchup_panel',
+    'ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_matchup_panel',
 )
 
 
@@ -361,6 +361,11 @@ class Shower:
         self.ranked_loading_key = None
         self.ranked_tab_panel = None
         self.ranked_tab_key = None
+        self.ranked_tab_timers_panel = None
+        self.ranked_tab_timers_key = None
+        self.ranked_tab_timers_hover = None
+        self._ranked_tab_timers_meta = None
+        self.ranked_spell_stopwatch = None
         self.ranked_matchup_panel = None
         self.ranked_matchup_key = None
         self.capture_dormant = False
@@ -822,6 +827,18 @@ class Shower:
             return True
         return fg_hwnd in self.ranked_bp_hwnds()
 
+    def is_ranked_game_overlay_focused(self, target, fg=None):
+        """True when the game or our non-activating in-game stopwatch companion strip holds focus."""
+        if not target or target[2] != 'game':
+            return False
+        fg_hwnd = foreground() if fg is None else fg
+        if not fg_hwnd:
+            return False
+        if fg_hwnd == target[0]:
+            return True
+        timers = getattr(self, 'ranked_tab_timers_panel', None)
+        return bool(timers is not None and timers.visible and timers.owns_hwnd(fg_hwnd))
+
     def close_ranked_bp_dropdown(self):
         dd = getattr(self, 'ranked_bp_dropdown', None)
         if dd is not None and dd.desired:
@@ -1213,7 +1230,22 @@ class Shower:
             if win is not None:
                 win.close()
 
+    def hide_ranked_tab_timers(self):
+        panel = getattr(self, 'ranked_tab_timers_panel', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_tab_timers_key = None
+        self.ranked_tab_timers_hover = None
+        self._ranked_tab_timers_meta = None
+
+    def clear_ranked_stopwatch(self):
+        self.hide_ranked_tab_timers()
+        sw = getattr(self, 'ranked_spell_stopwatch', None)
+        if sw is not None:
+            sw.sync_match(None, active=False)
+
     def hide_ranked_tab(self):
+        self.hide_ranked_tab_timers()
         panel = getattr(self, 'ranked_tab_panel', None)
         if panel is not None and panel.desired:
             panel.hide()
@@ -1949,6 +1981,144 @@ class Shower:
             window.show_decoration(image)
         self.ranked_loading_key = key
 
+    @staticmethod
+    def _effective_game_time(state):
+        if not isinstance(state, dict):
+            return None
+        t = state.get('t')
+        if not isinstance(t, (int, float)) or isinstance(t, bool) or t < 0:
+            return None
+        wall = state.get('wall')
+        if isinstance(wall, (int, float)) and not isinstance(wall, bool) and wall > 0:
+            return float(t) + min(6.0, max(0.0, time.time() - float(wall)))
+        return float(t)
+
+    def _refresh_ranked_tab_timers(self, owner, state, team_one, team_two, resolved, live_pl, rect, *, cursor_pos=None):
+        from ranked_spell_stopwatch import (
+            RankedSpellStopwatch,
+            SLOTS,
+            build_enemy_stopwatch_rows,
+            resolve_enemy_side,
+        )
+        from ranked_stats_views import render_tab_stopwatch_strip
+
+        if not getattr(self.settings, 'ranked_spell_stopwatch_enabled', False):
+            self.hide_ranked_tab_timers()
+            return
+
+        sw = getattr(self, 'ranked_spell_stopwatch', None)
+        if sw is None:
+            sw = self.ranked_spell_stopwatch = RankedSpellStopwatch()
+
+        enemy_key, enemy_live_team, dock_side = resolve_enemy_side(
+            team_one,
+            team_two,
+            my_team=resolved.get('myTeam') if isinstance(resolved, dict) else None,
+            my_champion_id=state.get('heroId'),
+        )
+        enemy_team = team_two if enemy_key == 'teamTwo' else team_one
+        if not enemy_team:
+            self.hide_ranked_tab_timers()
+            return
+
+        enemy_cids = tuple(p.get('championId') for p in enemy_team[:5] if isinstance(p, dict))
+        match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key, enemy_cids)
+        sw.sync_match(match_key, active=True)
+
+        gt = self._effective_game_time(state)
+        mono_now = time.monotonic()
+        enemy_rows = build_enemy_stopwatch_rows(
+            enemy_team,
+            live_pl,
+            enemy_live_team=enemy_live_team,
+            game_time=gt,
+        )
+
+        # Drain left/right click events from the non-activating companion window.
+        panel = getattr(self, 'ranked_tab_timers_panel', None)
+        clicked = False
+        if panel is not None and panel.visible:
+            for btn, action in panel.take_click_events():
+                if not isinstance(action, str) or not action.startswith('timer:'):
+                    continue
+                parts = action.split(':')
+                if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in SLOTS:
+                    continue
+                r_idx, slot_name = int(parts[1]), parts[2]
+                if 0 <= r_idx < len(enemy_rows):
+                    spec = (enemy_rows[r_idx].get('slots') or {}).get(slot_name) or {}
+                    if spec.get('clickable'):
+                        if sw.handle_click(r_idx, slot_name, btn, spec.get('effectiveCd'), game_time=gt, mono=mono_now):
+                            clicked = True
+
+        # Track subtle warm-gold hover ring over clickable buttons.
+        hover_action = None
+        meta = getattr(self, '_ranked_tab_timers_meta', None)
+        if panel is not None and panel.visible and isinstance(meta, dict):
+            cpos = cursor_pos
+            if cpos is None:
+                pt = ctypes.wintypes.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                    cpos = (pt.x, pt.y)
+            if cpos is not None:
+                lx = cpos[0] - panel.pos[0]
+                ly = cpos[1] - panel.pos[1]
+                for act, (hl, ht, hr, hb) in (meta.get('hotspots') or {}).items():
+                    if hl <= lx < hr and ht <= ly < hb:
+                        hover_action = act
+                        break
+        self.ranked_tab_timers_hover = hover_action
+
+        rows_sig = tuple(
+            (
+                r.get('championId'),
+                tuple(
+                    (
+                        s_name,
+                        (r['slots'][s_name].get('spellId')),
+                        (r['slots'][s_name].get('status')),
+                        (r['slots'][s_name].get('effectiveCd')),
+                    )
+                    for s_name in SLOTS
+                ),
+            )
+            for r in enemy_rows
+        )
+        tick_sig = sw.render_tick_signature(game_time=gt, mono=mono_now)
+        key = (owner.target_hwnd, tuple(rect), dock_side, rows_sig, tick_sig, hover_action)
+        tab_panel = getattr(self, 'ranked_tab_panel', None)
+        if not clicked and key == getattr(self, 'ranked_tab_timers_key', None) and panel is not None and panel.visible:
+            if tab_panel is not None and tab_panel.visible and getattr(tab_panel, 'hwnd', None):
+                panel.keep_above(tab_panel.hwnd)
+            return
+
+        enriched_rows = sw.apply_to_rows(enemy_rows, game_time=gt, mono=mono_now)
+        rendered = render_tab_stopwatch_strip(
+            enriched_rows,
+            rect[2] - rect[0],
+            rect[3] - rect[1],
+            dock_side=dock_side,
+            hover_action=hover_action,
+        )
+        if rendered is None:
+            self.hide_ranked_tab_timers()
+            return
+
+        image, anchor, hotspots = rendered
+        if panel is None:
+            panel = self.ranked_tab_timers_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, interactive=True)
+        panel.mon = owner.mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
+        panel.view_kind = 'ranked-tab-timers'
+        panel.inline_anchor = anchor
+        if panel.show_image(image, persistent=True, hotspots=hotspots or None):
+            self.ranked_tab_timers_key = key
+            self._ranked_tab_timers_meta = {'anchor': anchor, 'hotspots': hotspots, 'dockSide': dock_side}
+            if tab_panel is not None and tab_panel.visible and getattr(tab_panel, 'hwnd', None):
+                panel.keep_above(tab_panel.hwnd)
+        else:
+            self.ranked_tab_timers_key = None
+
     def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True):
         from ranked_insights import apply_authoritative_lanes_to_teams
         from ranked_stats_views import render_tab_ranked_board
@@ -1990,25 +2160,30 @@ class Shower:
         )
         key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig)
         panel = getattr(self, 'ranked_tab_panel', None)
-        if key == getattr(self, 'ranked_tab_key', None) and panel is not None and panel.visible:
-            return
-        rendered = render_tab_ranked_board(
-            team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
-            queue_id=state.get('queueId') or snapshot.get('queueId'),
-            item_gold=item_gold,
-        )
-        if rendered is None:
-            self.hide_ranked_tab()
-            return
-        image, anchor = rendered
-        if panel is None:
-            panel = self.ranked_tab_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
-        panel.mon = owner.mon
-        panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
-        panel.view_kind = 'ranked-tab'
-        panel.inline_anchor = anchor
-        if panel.show_decoration(image):
-            self.ranked_tab_key = key
+        if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
+            rendered = render_tab_ranked_board(
+                team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
+                queue_id=state.get('queueId') or snapshot.get('queueId'),
+                item_gold=item_gold,
+            )
+            if rendered is None:
+                self.hide_ranked_tab()
+                return
+            image, anchor = rendered
+            if panel is None:
+                panel = self.ranked_tab_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+            panel.mon = owner.mon
+            panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
+            panel.view_kind = 'ranked-tab'
+            panel.inline_anchor = anchor
+            if panel.show_decoration(image):
+                self.ranked_tab_key = key
+
+        # Opt-in companion manual stopwatch strip: zero creation & zero click interception when disabled!
+        if getattr(self.settings, 'ranked_spell_stopwatch_enabled', False):
+            self._refresh_ranked_tab_timers(owner, state, team_one, team_two, resolved, live_pl, rect)
+        else:
+            self.hide_ranked_tab_timers()
 
     def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
         """Show compact solo 1v1 or bot-duo panoramic matchup card ONLY while holding `~` in Ranked."""
@@ -2551,7 +2726,7 @@ class Shower:
                 effective_focused = focused or just_opened
                 bp_changed = self.poll_ranked_bp_dropdown(effective_focused) or bp_changed
                 self.refresh_draft(force=bp_changed, focused_override=just_opened)
-            for attr in ('ranked_tab_panel', 'ranked_matchup_panel'):
+            for attr in ('ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_matchup_panel'):
                 ranked_win = getattr(self, attr, None)
                 if ranked_win and ranked_win.desired:
                     ranked_win.tick(allow_background=False)
@@ -2792,6 +2967,7 @@ def main():
                     sh.draft_choice = None
                     sh.ranked_bp_final_lanes = None
                     sh.ranked_loading_roster_cache = None
+                    sh.clear_ranked_stopwatch()
                     status_badge.ended_at = now
             for event in state_tail.read():
                 policy.update_state(event, now)
@@ -2799,6 +2975,8 @@ def main():
                     sh.ranked_loading_roster_cache = event['loadingRoster']
                 elif event.get('state') in ('offline', 'champ_select'):
                     sh.ranked_loading_roster_cache = None
+                if event.get('state') not in ('in_game', 'death'):
+                    sh.clear_ranked_stopwatch()
                 sh.sync_ranked_ledger_phase(policy.state)
                 if sh.draft_choice:
                     sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)
@@ -2817,7 +2995,13 @@ def main():
                 target = (front if front and front[2] == 'client' and not in_match
                           else game_window.resolve(front, tick_started))
             sh.frame_target = target
-            focused = bool(target and (target == front or sh.is_ranked_bp_focused(target)))
+            focused = bool(
+                target and (
+                    target == front
+                    or sh.is_ranked_bp_focused(target)
+                    or sh.is_ranked_game_overlay_focused(target)
+                )
+            )
             if not focused or not settings.card_hover_blue_edge:
                 sh.choice_hover.hide()
             focus_returned = focused and not previously_focused

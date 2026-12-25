@@ -163,10 +163,12 @@ WM_SETCURSOR, CURSOR_SHOWING = 0x0020, 1
 WM_NCHITTEST, HTTRANSPARENT = 0x0084, -1
 HTCLIENT, LWA_ALPHA = 1, 0x02
 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_CAPTURECHANGED = 0x0201, 0x0202, 0x0215
+WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
 ULW_ALPHA, AC_SRC_ALPHA, AC_SRC_OVER = 0x02, 0x01, 0x00
 KEEP_TOP_S, GUARD_S = 0.5, 2.0
 MAX_SHOW_S = 0.0          # 0 = 不自动收起; 只有 close/game_end (选完了) 才消失
 BG = (9, 20, 27)
+RANKED_GAME_INTERACTIVE_VIEWS = ('ranked-tab-timers',)
 RANKED_BP_PERSISTENT_VIEWS = (
     'ranked-bp-left',
     'ranked-bp-right',
@@ -446,10 +448,12 @@ def find_game():
 class Panel:
     """一块一直存在、平时隐藏的分层窗口; show_image() 换图并贴到屏幕右上角。"""
 
-    def __init__(self, mon, log_path=None, over_game=True, *, decorative=False):
+    def __init__(self, mon, log_path=None, over_game=True, *, decorative=False, interactive=False, on_click=None):
         self.mon = mon
         self.log_path = log_path
         self.over_game = over_game
+        self._interactive = bool(interactive)
+        self._on_click = on_click
         self.hwnd = None
         self.visible = False
         self.disabled = False
@@ -471,10 +475,14 @@ class Panel:
         self._stock_bitmap = None
         self._bitmap_size = None
         self._controls = {}   # HWND -> (action, local pixel rectangle)
+        self._interactive_hotspots = {}  # action -> (l, t, r, b) for direct non-activating interactive window
         self.preserve_game_cursor = False
         self._game_cursor = None
         self._pressed = None
+        self._pressed_button = None
+        self._pressed_action = None
         self._actions = []
+        self._click_events = []
         self._choice_tail = False
         self._proc = WNDPROC(self._wndproc)
         _class_seq[0] += 1
@@ -483,7 +491,9 @@ class Panel:
         wc.lpfnWndProc, wc.lpszClassName = self._proc, self._cls
         if not u32.RegisterClassW(ctypes.byref(wc)):
             raise OSError('RegisterClassW 失败')
-        ex = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+        ex = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED)
+        if not self._interactive:
+            ex |= WS_EX_TRANSPARENT
         title = GLOW_TITLE if decorative else PANEL_TITLE
         self.hwnd = u32.CreateWindowExW(ex, self._cls, title, WS_POPUP, 0, 0, 10, 10, None, None, None, None)
         if not self.hwnd:
@@ -550,6 +560,24 @@ class Panel:
                 u32.SetCursor(sample[1])
         return True
 
+    def hit_test_local(self, x, y):
+        """Return matching interactive hotspot action name for local `(x, y)` pixels, or None."""
+        for action, (left, top, right, bottom) in self._interactive_hotspots.items():
+            if left <= x < right and top <= y < bottom:
+                return action
+        return None
+
+    def _emit_click(self, button, action):
+        self._click_events.append((button, action))
+        if button == 'left':
+            self._actions.append(action)
+        cb = getattr(self, '_on_click', None)
+        if callable(cb):
+            try:
+                cb(action, button)
+            except Exception:
+                pass
+
     # ---- 消息 ----
     def _wndproc(self, hwnd, msg, wp, lp):
         if hwnd in self._controls:
@@ -563,10 +591,11 @@ class Panel:
             if msg == WM_LBUTTONDOWN:
                 if self._accepts_clicks():
                     self._pressed = hwnd
+                    self._pressed_button = 'left'
                     u32.SetCapture(hwnd)
                 return 0
             if msg == WM_LBUTTONUP:
-                pressed = self._pressed == hwnd
+                pressed = self._pressed == hwnd and self._pressed_button == 'left'
                 self._cancel_press()
                 action, (left, top, right, bottom) = self._controls[hwnd]
                 x = ctypes.c_short(lp & 0xffff).value
@@ -577,11 +606,28 @@ class Panel:
                         w, h = right-left, bottom-top
                         if ((2*x+1-w)/w)**2 + ((2*y+1-h)/h)**2 > 1:
                             return 0
-                    self._actions.append(action)
+                    self._emit_click('left', action)
+                return 0
+            if msg == WM_RBUTTONDOWN:
+                if self._accepts_clicks():
+                    self._pressed = hwnd
+                    self._pressed_button = 'right'
+                    u32.SetCapture(hwnd)
+                return 0
+            if msg == WM_RBUTTONUP:
+                pressed = self._pressed == hwnd and self._pressed_button == 'right'
+                self._cancel_press()
+                action, (left, top, right, bottom) = self._controls[hwnd]
+                x = ctypes.c_short(lp & 0xffff).value
+                y = ctypes.c_short((lp >> 16) & 0xffff).value
+                if pressed and 0 <= x < right-left and 0 <= y < bottom-top and self._accepts_clicks():
+                    self._emit_click('right', action)
                 return 0
             if msg == WM_CAPTURECHANGED:
                 if self._pressed == hwnd:
                     self._pressed = None
+                    self._pressed_button = None
+                    self._pressed_action = None
                 return 0
             return u32.DefWindowProcW(hwnd, msg, wp, lp)
         if msg == 0x0312 and wp == 0x4858:
@@ -592,6 +638,46 @@ class Panel:
             return 0
         if msg == WM_MOUSEACTIVATE:
             return MA_NOACTIVATE
+        if self._interactive and hwnd == self.hwnd:
+            if (msg == WM_SETCURSOR and self.preserve_game_cursor and wp == hwnd
+                    and (lp & 0xffff) == HTCLIENT and self._update_game_cursor(hwnd)):
+                return 1
+            if msg == WM_NCHITTEST:
+                if not self._accepts_clicks() or not self._interactive_hotspots:
+                    return HTTRANSPARENT
+                sx = ctypes.c_short(lp & 0xffff).value
+                sy = ctypes.c_short((lp >> 16) & 0xffff).value
+                lx, ly = sx - self.pos[0], sy - self.pos[1]
+                return HTCLIENT if self.hit_test_local(lx, ly) is not None else HTTRANSPARENT
+            if msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
+                if self._accepts_clicks():
+                    x = ctypes.c_short(lp & 0xffff).value
+                    y = ctypes.c_short((lp >> 16) & 0xffff).value
+                    act = self.hit_test_local(x, y)
+                    if act is not None:
+                        self._pressed = hwnd
+                        self._pressed_button = 'left' if msg == WM_LBUTTONDOWN else 'right'
+                        self._pressed_action = act
+                        u32.SetCapture(hwnd)
+                return 0
+            if msg in (WM_LBUTTONUP, WM_RBUTTONUP):
+                btn = 'left' if msg == WM_LBUTTONUP else 'right'
+                pressed = (self._pressed == hwnd and self._pressed_button == btn)
+                orig_action = self._pressed_action
+                self._cancel_press()
+                if pressed and orig_action is not None and self._accepts_clicks():
+                    x = ctypes.c_short(lp & 0xffff).value
+                    y = ctypes.c_short((lp >> 16) & 0xffff).value
+                    if self.hit_test_local(x, y) == orig_action:
+                        self._emit_click(btn, orig_action)
+                return 0
+            if msg == WM_CAPTURECHANGED:
+                if self._pressed == hwnd:
+                    self._pressed = None
+                    self._pressed_button = None
+                    self._pressed_action = None
+                return 0
+            return u32.DefWindowProcW(hwnd, msg, wp, lp)
         if msg == WM_NCHITTEST:
             return HTTRANSPARENT
         return u32.DefWindowProcW(hwnd, msg, wp, lp)
@@ -613,6 +699,14 @@ class Panel:
             return []
         return pending
 
+    def take_click_events(self):
+        """Drain `(button, action)` left/right click events on this panel."""
+        pending, self._click_events = self._click_events, []
+        self._actions.clear()
+        if not pending or not self._accepts_clicks():
+            return []
+        return pending
+
     def owns_hwnd(self, hwnd):
         """True if `hwnd` is this panel window or one of its interactive hotspot controls."""
         return bool(hwnd and (hwnd == self.hwnd or hwnd in self._controls))
@@ -627,6 +721,12 @@ class Panel:
                 p.visible and p.game == self.game and p.owns_hwnd(fg)
                 for p in _panels
                 if getattr(p, 'view_kind', None) in RANKED_BP_VIEWS
+            )
+        if getattr(self, 'target_kind', None) == 'game':
+            return any(
+                p.visible and p.game == self.game and p.owns_hwnd(fg)
+                for p in _panels
+                if getattr(p, 'view_kind', None) in RANKED_GAME_INTERACTIVE_VIEWS
             )
         return False
 
@@ -644,12 +744,15 @@ class Panel:
 
     def _cancel_press(self):
         pressed, self._pressed = self._pressed, None
+        self._pressed_button = None
+        self._pressed_action = None
         if pressed and u32.GetCapture() == pressed:
             u32.ReleaseCapture()
 
     def _hide_controls(self):
         self._cancel_press()
         self._actions.clear()
+        self._click_events.clear()
         for hwnd in self._controls:
             u32.ShowWindow(hwnd, 0)
 
@@ -679,6 +782,9 @@ class Panel:
             right, bottom = min(width, right), min(height, bottom)
             if left < right and top < bottom:
                 regions[action] = left, top, right, bottom
+        if self._interactive:
+            self._interactive_hotspots = regions
+            return
         for hwnd, (action, old_rect) in list(self._controls.items()):
             if action not in regions or (action == 'open-book' and regions[action] != old_rect):
                 if self._pressed == hwnd:

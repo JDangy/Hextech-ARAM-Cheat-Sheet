@@ -330,6 +330,7 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
             'champGames': 26, 'champWinRate': 0.62,
             'premadeGroupId': None, 'premadeLabel': '', 'premadeSize': 0,
             'archetypeTag': '绝活',
+            'level': 11, 'spell1Id': 4, 'spell2Id': 12, 'items': [{'itemID': 3158}, {'itemID': 3118}],
             'primaryRank': {'tier': 'MASTER', 'division': '', 'lp': 145, 'games': 140, 'winRate': 0.59},
         },
         {
@@ -338,14 +339,16 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
             'champGames': 0, 'champWinRate': None,
             'premadeGroupId': None, 'premadeLabel': '', 'premadeSize': 0,
             'archetypeTag': '首秀',
+            'level': 10, 'spell1Id': 4, 'spell2Id': 11, 'items': [{'itemID': 3071}],
             'primaryRank': {'tier': 'DIAMOND', 'division': 'III', 'lp': 51, 'games': 95, 'winRate': 0.53},
         },
         {
-            'championId': 157, 'position': 'middle', 'status': 'ok', 'isSelf': False,
+            'championId': 126, 'position': 'middle', 'status': 'ok', 'isSelf': False,
             'tierLabel': '翡翠I 18LP', 'recentWinRate': 0.45, 'kda': 1.9, 'streakTag': '3连败',
             'champGames': 0, 'champWinRate': None,
             'premadeGroupId': None, 'premadeLabel': '', 'premadeSize': 0,
             'archetypeTag': '补位',
+            'level': 11, 'spell1Id': 4, 'spell2Id': 14, 'items': [],
             'primaryRank': {'tier': 'EMERALD', 'division': 'I', 'lp': 18, 'games': 72, 'winRate': 0.45},
         },
         {
@@ -354,6 +357,7 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
             'champGames': 20, 'champWinRate': 0.60,
             'premadeGroupId': 1, 'premadeLabel': '双排', 'premadeSize': 2,
             'archetypeTag': '绝活',
+            'level': 9, 'spell1Id': 4, 'spell2Id': 21, 'items': [],
             'primaryRank': {'tier': 'EMERALD', 'division': 'III', 'lp': 77, 'games': 58, 'winRate': 0.56},
         },
         {
@@ -362,6 +366,7 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
             'champGames': 16, 'champWinRate': 0.50,
             'premadeGroupId': 1, 'premadeLabel': '双排', 'premadeSize': 2,
             'archetypeTag': None,
+            'level': 5, 'spell1Id': 4, 'spell2Id': 3, 'items': [],
             'primaryRank': {'tier': 'GOLD', 'division': 'I', 'lp': 90, 'games': 60, 'winRate': 0.51},
         },
     ]
@@ -370,11 +375,11 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
         'chaosTotal': 19800,
         'byTeamChampion': {
             ('ORDER', 122): 5200, ('ORDER', 64): 4500, ('ORDER', 103): 4600, ('ORDER', 222): 5400, ('ORDER', 412): 3200,
-            ('CHAOS', 10): 4000, ('CHAOS', 234): 4900, ('CHAOS', 157): 4600, ('CHAOS', 51): 3800, ('CHAOS', 111): 2500,
+            ('CHAOS', 10): 4000, ('CHAOS', 234): 4900, ('CHAOS', 126): 4600, ('CHAOS', 51): 3800, ('CHAOS', 111): 2500,
         },
         'byChampionId': {
             122: 5200, 64: 4500, 103: 4600, 222: 5400, 412: 3200,
-            10: 4000, 234: 4900, 157: 4600, 51: 3800, 111: 2500,
+            10: 4000, 234: 4900, 126: 4600, 51: 3800, 111: 2500,
         },
     }
     return {
@@ -407,7 +412,7 @@ class RankedPreviewController:
     PANEL_ATTRS = (
         'bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
         'loading_top', 'loading_bot',
-        'ingame_tab', 'ingame_matchup',
+        'ingame_tab', 'ingame_tab_timers', 'ingame_matchup',
     )
 
     def __init__(
@@ -430,11 +435,15 @@ class RankedPreviewController:
         self.bp_left = self.bp_right = self.bp_dropdown = None
         self.bp_runes = self.bp_rune_tip = self.bp_top = None
         self.loading_top = self.loading_bot = None
-        self.ingame_tab = self.ingame_matchup = None
+        self.ingame_tab = self.ingame_tab_timers = self.ingame_matchup = None
 
         self.active_scene: str | None = None
         self.active_token: str | None = None
         self._render_key: Any = None
+        self._ingame_timers_key: Any = None
+        self._ingame_timers_hover: str | None = None
+        self._ingame_timers_meta: dict[str, Any] | None = None
+        self._ingame_stopwatch: Any = None
         self._dropdown_key: Any = None
         self._rune_key: Any = None
         self._rune_tip_key: Any = None
@@ -454,11 +463,19 @@ class RankedPreviewController:
     def active(self) -> bool:
         return self.active_scene is not None
 
-    def _make_panel(self, mon: dict[str, int], *, decorative: bool = False):
+    def _make_panel(self, mon: dict[str, int], *, decorative: bool = False, interactive: bool = False):
         if self._panel_factory is not None:
-            return self._panel_factory(mon, log_path=self.log_path, over_game=False, decorative=decorative)
+            try:
+                return self._panel_factory(
+                    mon, log_path=self.log_path, over_game=False,
+                    decorative=decorative, interactive=interactive,
+                )
+            except TypeError:
+                return self._panel_factory(
+                    mon, log_path=self.log_path, over_game=False, decorative=decorative,
+                )
         from win_overlay import Panel
-        return Panel(mon, log_path=self.log_path, over_game=False, decorative=decorative)
+        return Panel(mon, log_path=self.log_path, over_game=False, decorative=decorative, interactive=interactive)
 
     def _hide_panels(self, attrs: tuple[str, ...] | None = None) -> None:
         for attr in (attrs or self.PANEL_ATTRS):
@@ -487,6 +504,10 @@ class RankedPreviewController:
         self.active_scene = None
         self.active_token = None
         self._render_key = None
+        self._ingame_timers_key = None
+        self._ingame_timers_hover = None
+        self._ingame_timers_meta = None
+        self._ingame_stopwatch = None
         if clear_file:
             clear_preview_request(self._path)
         if had:
@@ -692,7 +713,7 @@ class RankedPreviewController:
         )
         from ranked_runes import get_champion_base_winrate, get_recommended_runes
 
-        self._hide_panels(('loading_top', 'loading_bot', 'ingame_tab', 'ingame_matchup'))
+        self._hide_panels(('loading_top', 'loading_bot', 'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
 
         primary_mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         if client_target and client_target[2] == 'client' and client_target[1]:
@@ -879,7 +900,7 @@ class RankedPreviewController:
         from ranked_stats_views import render_loading_ranked_row
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
-                           'ingame_tab', 'ingame_matchup'))
+                           'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
         mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
         key = ('loading', rect)
@@ -909,54 +930,130 @@ class RankedPreviewController:
             panel.show_decoration(img)
         self._render_key = key
 
-    def _render_ingame(self, *, force: bool = False) -> None:
+    def _render_ingame(self, settings: Any = None, *, force: bool = False, cursor_pos: tuple[int, int] | None = None) -> None:
         from ranked_insights import build_matchup_card_data
         from ranked_matchup_overlay import render_matchup_card
-        from ranked_stats_views import render_tab_ranked_board
+        from ranked_spell_stopwatch import (
+            RankedSpellStopwatch,
+            SLOTS,
+            build_enemy_stopwatch_rows,
+            resolve_enemy_side,
+        )
+        from ranked_stats_views import render_tab_ranked_board, render_tab_stopwatch_strip
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
                            'loading_top', 'loading_bot'))
         mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
         key = ('ingame', rect)
-        if not force and key == self._render_key and self.ingame_tab is not None and getattr(self.ingame_tab, 'visible', False):
-            return
-
         snap = build_preview_loading_snapshot()
         width, height = mon['width'], mon['height']
 
-        tab_bottom = 0
-        tab_rendered = render_tab_ranked_board(
-            snap['teamOne'], snap['teamTwo'], width, height,
-            queue_id=snap['queueId'], item_gold=snap['itemGold'],
+        if force or key != self._render_key or self.ingame_tab is None or not getattr(self.ingame_tab, 'visible', False):
+            tab_bottom = 0
+            tab_rendered = render_tab_ranked_board(
+                snap['teamOne'], snap['teamTwo'], width, height,
+                queue_id=snap['queueId'], item_gold=snap['itemGold'],
+            )
+            if tab_rendered is not None:
+                img, anchor = tab_rendered
+                tab_bottom = anchor[1] + img.height
+                if self.ingame_tab is None:
+                    self.ingame_tab = self._make_panel(mon, decorative=True)
+                self.ingame_tab.mon = mon
+                self.ingame_tab.target_hwnd, self.ingame_tab.target_rect, self.ingame_tab.target_kind = None, rect, 'game'
+                self.ingame_tab.view_kind = 'ranked-tab'
+                self.ingame_tab.inline_anchor = anchor
+                self.ingame_tab.show_decoration(img)
+
+            card_data = build_matchup_card_data(snap['myChampionId'], snap['enemyChampionId'], snap['lane'])
+            matchup_rendered = render_matchup_card(card_data, width, height)
+            if matchup_rendered is not None:
+                img, anchor = matchup_rendered
+                # When previewing Tab and ~ card simultaneously, place the centered ~ card cleanly below Tab.
+                preview_y = max(anchor[1], tab_bottom + max(12, round(height * 0.015)))
+                preview_y = min(preview_y, max(12, height - img.height - 16))
+                if self.ingame_matchup is None:
+                    self.ingame_matchup = self._make_panel(mon, decorative=True)
+                self.ingame_matchup.mon = mon
+                self.ingame_matchup.target_hwnd, self.ingame_matchup.target_rect, self.ingame_matchup.target_kind = None, rect, 'game'
+                self.ingame_matchup.view_kind = 'ranked-matchup-card'
+                self.ingame_matchup.inline_anchor = (anchor[0], preview_y)
+                self.ingame_matchup.show_decoration(img)
+
+            self._render_key = key
+
+        # Companion manual enemy stopwatch strip in preview when opted in via settings.
+        if not getattr(settings, 'ranked_spell_stopwatch_enabled', False):
+            if self.ingame_tab_timers is not None and getattr(self.ingame_tab_timers, 'desired', False):
+                self.ingame_tab_timers.hide()
+            self._ingame_timers_key = None
+            return
+
+        now_mono = time.monotonic()
+        if self._ingame_stopwatch is None:
+            sw = self._ingame_stopwatch = RankedSpellStopwatch()
+            sw.set_timer_for_preview(0, 'D', 248.0, 273.0, game_time=900.0, mono=now_mono)
+            sw.set_timer_for_preview(1, 'R', 86.0, 100.0, game_time=900.0, mono=now_mono)
+            sw.set_timer_for_preview(3, 'D', 18.0, 300.0, game_time=900.0, mono=now_mono)
+        sw = self._ingame_stopwatch
+        enemy_key, enemy_live_team, dock_side = resolve_enemy_side(
+            snap['teamOne'], snap['teamTwo'], my_champion_id=snap['myChampionId'],
         )
-        if tab_rendered is not None:
-            img, anchor = tab_rendered
-            tab_bottom = anchor[1] + img.height
-            if self.ingame_tab is None:
-                self.ingame_tab = self._make_panel(mon, decorative=True)
-            self.ingame_tab.mon = mon
-            self.ingame_tab.target_hwnd, self.ingame_tab.target_rect, self.ingame_tab.target_kind = None, rect, 'game'
-            self.ingame_tab.view_kind = 'ranked-tab'
-            self.ingame_tab.inline_anchor = anchor
-            self.ingame_tab.show_decoration(img)
+        enemy_team = snap['teamTwo'] if enemy_key == 'teamTwo' else snap['teamOne']
+        rows = build_enemy_stopwatch_rows(enemy_team, None, enemy_live_team=enemy_live_team, game_time=900.0)
 
-        card_data = build_matchup_card_data(snap['myChampionId'], snap['enemyChampionId'], snap['lane'])
-        matchup_rendered = render_matchup_card(card_data, width, height)
-        if matchup_rendered is not None:
-            img, anchor = matchup_rendered
-            # When previewing Tab and ~ card simultaneously, place the centered ~ card cleanly below Tab.
-            preview_y = max(anchor[1], tab_bottom + max(12, round(height * 0.015)))
-            preview_y = min(preview_y, max(12, height - img.height - 16))
-            if self.ingame_matchup is None:
-                self.ingame_matchup = self._make_panel(mon, decorative=True)
-            self.ingame_matchup.mon = mon
-            self.ingame_matchup.target_hwnd, self.ingame_matchup.target_rect, self.ingame_matchup.target_kind = None, rect, 'game'
-            self.ingame_matchup.view_kind = 'ranked-matchup-card'
-            self.ingame_matchup.inline_anchor = (anchor[0], preview_y)
-            self.ingame_matchup.show_decoration(img)
+        clicked = False
+        if self.ingame_tab_timers is not None and getattr(self.ingame_tab_timers, 'visible', False):
+            take_clicks = getattr(self.ingame_tab_timers, 'take_click_events', None)
+            events = take_clicks() if callable(take_clicks) else [
+                ('left', act) for act in self.ingame_tab_timers.take_actions()
+            ]
+            for btn, action in events:
+                if not isinstance(action, str) or not action.startswith('timer:'):
+                    continue
+                parts = action.split(':')
+                if len(parts) == 3 and parts[1].isdigit() and parts[2] in SLOTS:
+                    r_idx, s_name = int(parts[1]), parts[2]
+                    if 0 <= r_idx < len(rows):
+                        spec = (rows[r_idx].get('slots') or {}).get(s_name) or {}
+                        if spec.get('clickable'):
+                            if sw.handle_click(r_idx, s_name, btn, spec.get('effectiveCd'), mono=now_mono):
+                                clicked = True
 
-        self._render_key = key
+        hover_action = None
+        if (self.ingame_tab_timers is not None and getattr(self.ingame_tab_timers, 'visible', False)
+                and isinstance(self._ingame_timers_meta, dict) and cursor_pos is not None):
+            pos = getattr(self.ingame_tab_timers, 'pos', None)
+            if pos is not None:
+                lx, ly = cursor_pos[0] - pos[0], cursor_pos[1] - pos[1]
+                for act, (hl, ht, hr, hb) in (self._ingame_timers_meta.get('hotspots') or {}).items():
+                    if hl <= lx < hr and ht <= ly < hb:
+                        hover_action = act
+                        break
+
+        tick_sig = sw.render_tick_signature(mono=now_mono)
+        t_key = (rect, dock_side, tick_sig, hover_action)
+        if not force and not clicked and t_key == self._ingame_timers_key and self.ingame_tab_timers is not None and getattr(self.ingame_tab_timers, 'visible', False):
+            return
+
+        enriched = sw.apply_to_rows(rows, mono=now_mono)
+        t_rendered = render_tab_stopwatch_strip(enriched, width, height, dock_side=dock_side, hover_action=hover_action)
+        if t_rendered is None:
+            return
+        t_img, t_anchor, t_spots = t_rendered
+        if self.ingame_tab_timers is None:
+            self.ingame_tab_timers = self._make_panel(mon, decorative=False, interactive=True)
+        self.ingame_tab_timers.mon = mon
+        self.ingame_tab_timers.target_hwnd, self.ingame_tab_timers.target_rect, self.ingame_tab_timers.target_kind = None, rect, 'game'
+        self.ingame_tab_timers.view_kind = 'ranked-tab-timers'
+        self.ingame_tab_timers.inline_anchor = t_anchor
+        self.ingame_tab_timers.show_image(t_img, persistent=True, hotspots=t_spots or None)
+        if self.ingame_tab is not None and getattr(self.ingame_tab, 'hwnd', None):
+            self.ingame_tab_timers.keep_above(self.ingame_tab.hwnd)
+        self._ingame_timers_key = t_key
+        self._ingame_timers_hover = hover_action
+        self._ingame_timers_meta = {'anchor': t_anchor, 'hotspots': t_spots}
 
     def tick(
         self,
@@ -1008,7 +1105,7 @@ class RankedPreviewController:
 
         ks = key_state if key_state is not None else ctypes.windll.user32.GetAsyncKeyState
         cpos = cursor_pos
-        if cpos is None and scene == 'bp':
+        if cpos is None and scene in ('bp', 'ingame'):
             pt = ctypes.wintypes.POINT()
             if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
                 cpos = (pt.x, pt.y)
@@ -1026,7 +1123,7 @@ class RankedPreviewController:
         elif scene == 'loading':
             self._render_loading(force=force)
         elif scene == 'ingame':
-            self._render_ingame(force=force)
+            self._render_ingame(settings, force=force, cursor_pos=cpos)
         return True
 
 

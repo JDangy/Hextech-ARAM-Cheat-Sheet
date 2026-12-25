@@ -46,6 +46,7 @@ class GamePreferences(NamedTuple):
     ranked_matchup_card_enabled: bool = True
     ranked_ledger_enabled: bool = True
     ranked_auto_update_enabled: bool = True
+    ranked_spell_stopwatch_enabled: bool = False
     ranked_counter_source: str = 'dual'
 
 
@@ -82,6 +83,7 @@ def read_game_settings(path):
         ranked_matchup_card_enabled=config.get('ranked_matchup_card_enabled') is not False,
         ranked_ledger_enabled=config.get('ranked_ledger_enabled') is not False,
         ranked_auto_update_enabled=config.get('ranked_auto_update_enabled') is not False,
+        ranked_spell_stopwatch_enabled=config.get('ranked_spell_stopwatch_enabled') is True,
         ranked_counter_source=counter_source if counter_source in ('dual', 'qq101', 'opgg') else 'dual')
 
 

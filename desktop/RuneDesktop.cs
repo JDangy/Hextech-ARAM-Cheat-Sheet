@@ -1946,6 +1946,7 @@ internal sealed class ShortcutSettings {
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
     internal bool rankedStats=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
+    internal bool rankedSpellStopwatch;
     internal string rankedCounterSource="dual";
     internal string effect="full";
     internal int volume=100;
@@ -1981,6 +1982,7 @@ internal sealed class ShortcutSettings {
         settings.rankedMatchupCard=DefaultOn(root["ranked_matchup_card_enabled"]);
         settings.rankedLedger=DefaultOn(root["ranked_ledger_enabled"]);
         settings.rankedAutoUpdate=DefaultOn(root["ranked_auto_update_enabled"]);
+        settings.rankedSpellStopwatch=ExplicitlyEnabled(root["ranked_spell_stopwatch_enabled"]);
         var src=root["ranked_counter_source"];
         if(src!=null && src.GetAttribute("type")=="string" && (src.InnerText=="dual" || src.InnerText=="qq101" || src.InnerText=="opgg")) settings.rankedCounterSource=src.InnerText;
         var effect=root["choice_effect_mode"];
@@ -2026,6 +2028,7 @@ internal sealed class ShortcutSettings {
         SetValue("ranked_matchup_card_enabled","boolean",rankedMatchupCard?"true":"false");
         SetValue("ranked_ledger_enabled","boolean",rankedLedger?"true":"false");
         SetValue("ranked_auto_update_enabled","boolean",rankedAutoUpdate?"true":"false");
+        SetValue("ranked_spell_stopwatch_enabled","boolean",rankedSpellStopwatch?"true":"false");
         SetValue("ranked_counter_source","string",rankedCounterSource);
         SetValue("choice_effect_mode","string",effect);
         SetValue("recommendation_volume","number",volume.ToString(System.Globalization.CultureInfo.InvariantCulture));

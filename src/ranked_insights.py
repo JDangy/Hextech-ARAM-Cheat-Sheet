@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -458,6 +459,115 @@ def extract_item_prices(cdragon_items: Any) -> dict[str, int]:
     return dict(sorted(prices.items(), key=lambda kv: int(kv[0])))
 
 
+_STATS_BLOCK_RE = re.compile(r'<stats>(.*?)</stats>', re.IGNORECASE | re.DOTALL)
+_ABILITY_HASTE_RE = re.compile(
+    r'<attention>\s*(\d+(?:\.\d+)?)\s*</attention>\s*Ability\s+Haste\b',
+    re.IGNORECASE,
+)
+_ULT_HASTE_RE = re.compile(
+    r'(?:Gain\s+|grants?\s+)?(?:<[^>]+>\s*)*(\d+(?:\.\d+)?)\s*(?:</[^>]+>\s*)*Ultimate\s+(?:Ability\s+)?Haste\b',
+    re.IGNORECASE,
+)
+_SUMM_HASTE_RE = re.compile(
+    r'(?:Gain\s+|grants?\s+)?(?:<[^>]+>\s*)*(\d+(?:\.\d+)?)\s*(?:</[^>]+>\s*)*Summoner\s+Spell\s+Haste\b',
+    re.IGNORECASE,
+)
+
+
+def extract_item_haste_tables(
+    cdragon_items: Any,
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Extract `(itemAbilityHaste, itemUltimateHaste, itemSummonerHaste)` from CommunityDragon `items.json`.
+
+    - `itemAbilityHaste`: general Ability Haste from `<stats>` (excludes Basic-Ability-only passives like Shojin).
+    - `itemUltimateHaste`: flat Ultimate (Ability) Haste from item passives (e.g. Malignance 3118 -> 20,
+      Experimental Hexplate 3073 -> 30, Fiendhunter Bolts 2512 -> 30).
+    - `itemSummonerHaste`: flat Summoner Spell Haste from item passives (e.g. Ionian Boots 3158 -> 10,
+      Crimson Lucidity 3171 -> 20).
+    """
+    ability_haste: dict[str, int] = {}
+    ultimate_haste: dict[str, int] = {}
+    summoner_haste: dict[str, int] = {}
+    if not isinstance(cdragon_items, list):
+        return ability_haste, ultimate_haste, summoner_haste
+
+    for item in cdragon_items:
+        if not isinstance(item, dict):
+            continue
+        item_id = _positive_int(item.get('id'))
+        if item_id is None:
+            continue
+        desc = item.get('description')
+        if not isinstance(desc, str) or not desc:
+            continue
+        key = str(item_id)
+
+        stats_match = _STATS_BLOCK_RE.search(desc)
+        if stats_match:
+            ah_vals = [int(round(float(m.group(1)))) for m in _ABILITY_HASTE_RE.finditer(stats_match.group(1))]
+            ah = sum(v for v in ah_vals if v > 0)
+            if ah > 0:
+                ability_haste[key] = ah
+
+        uh_vals = [int(round(float(m.group(1)))) for m in _ULT_HASTE_RE.finditer(desc)]
+        uh = sum(v for v in uh_vals if v > 0)
+        if uh > 0:
+            ultimate_haste[key] = uh
+
+        sh_vals = [int(round(float(m.group(1)))) for m in _SUMM_HASTE_RE.finditer(desc)]
+        sh = sum(v for v in sh_vals if v > 0)
+        if sh > 0:
+            summoner_haste[key] = sh
+
+    return (
+        dict(sorted(ability_haste.items(), key=lambda kv: int(kv[0]))),
+        dict(sorted(ultimate_haste.items(), key=lambda kv: int(kv[0]))),
+        dict(sorted(summoner_haste.items(), key=lambda kv: int(kv[0]))),
+    )
+
+
+def _compact_cd_num(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    rounded = round(f, 2)
+    return int(round(rounded)) if abs(rounded - round(rounded)) < 1e-6 else rounded
+
+
+def extract_champion_ult_cooldowns(ddragon_champ_full: Any) -> dict[str, list[int | float]]:
+    """Extract `{str(champId): [cd6, cd11, cd16]}` from DataDragon `championFull.json` (`spells[3].cooldown`)."""
+    out: dict[str, list[int | float]] = {}
+    if not isinstance(ddragon_champ_full, dict):
+        return out
+    data = ddragon_champ_full.get('data') if isinstance(ddragon_champ_full.get('data'), dict) else ddragon_champ_full
+    if not isinstance(data, dict):
+        return out
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        cid = _positive_int(entry.get('key') if 'key' in entry else entry.get('id'))
+        if cid is None:
+            continue
+        spells = entry.get('spells')
+        if not isinstance(spells, list) or len(spells) < 4 or not isinstance(spells[3], dict):
+            continue
+        raw_cds = spells[3].get('cooldown')
+        if not isinstance(raw_cds, list) or not raw_cds:
+            continue
+        parsed = [v for v in (_compact_cd_num(x) for x in raw_cds[:3]) if v is not None]
+        if not parsed:
+            continue
+        if len(parsed) == 1:
+            out[str(cid)] = parsed
+        else:
+            while len(parsed) < 3:
+                parsed.append(parsed[-1])
+            out[str(cid)] = parsed[:3]
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
 BOT_SYNERGY_MIN_GAMES = 30
 ALLY_SYNERGY_MIN_GAMES = 30
 SYNERGY_BAYESIAN_PRIOR_GAMES = 150.0
@@ -773,6 +883,10 @@ def build_insights_snapshot(
     item_prices: dict[str, int] | None = None,
     bot_synergies: dict[str, dict[str, Any]] | None = None,
     ally_synergies: dict[str, dict[str, Any]] | None = None,
+    ult_cooldowns: dict[str, list[int | float]] | None = None,
+    item_ability_haste: dict[str, int] | None = None,
+    item_ultimate_haste: dict[str, int] | None = None,
+    item_summoner_haste: dict[str, int] | None = None,
     patch: str = '',
     generated_at: str | None = None,
 ) -> dict[str, Any]:
@@ -832,6 +946,14 @@ def build_insights_snapshot(
         out['botSynergies'] = synergies_out
     if ally_syn_out or ally_synergies is not None:
         out['allySynergies'] = ally_syn_out
+    if ult_cooldowns is not None:
+        out['ultCooldowns'] = dict(sorted(ult_cooldowns.items(), key=lambda kv: int(kv[0])))
+    if item_ability_haste is not None:
+        out['itemAbilityHaste'] = dict(sorted(item_ability_haste.items(), key=lambda kv: int(kv[0])))
+    if item_ultimate_haste is not None:
+        out['itemUltimateHaste'] = dict(sorted(item_ultimate_haste.items(), key=lambda kv: int(kv[0])))
+    if item_summoner_haste is not None:
+        out['itemSummonerHaste'] = dict(sorted(item_summoner_haste.items(), key=lambda kv: int(kv[0])))
     return out
 
 
@@ -944,6 +1066,47 @@ def get_item_prices(snapshot: dict[str, Any] | None = None) -> dict[int, int]:
             price = _nonneg_int(v)
             if iid is not None and price > 0:
                 out[iid] = price
+    return out
+
+
+def _get_int_map(field: str, snapshot: dict[str, Any] | None = None) -> dict[int, int]:
+    snap = snapshot if snapshot is not None else load_insights_snapshot()
+    raw = (snap or {}).get(field) or {}
+    out: dict[int, int] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            iid = _positive_int(k)
+            val = _nonneg_int(v)
+            if iid is not None and val > 0:
+                out[iid] = val
+    return out
+
+
+def get_item_ability_haste(snapshot: dict[str, Any] | None = None) -> dict[int, int]:
+    return _get_int_map('itemAbilityHaste', snapshot=snapshot)
+
+
+def get_item_ultimate_haste(snapshot: dict[str, Any] | None = None) -> dict[int, int]:
+    return _get_int_map('itemUltimateHaste', snapshot=snapshot)
+
+
+def get_item_summoner_haste(snapshot: dict[str, Any] | None = None) -> dict[int, int]:
+    return _get_int_map('itemSummonerHaste', snapshot=snapshot)
+
+
+def get_ult_cooldowns(snapshot: dict[str, Any] | None = None) -> dict[int, tuple[float, ...]]:
+    """Return O(1) int-keyed `{champId: (cd6, cd11, cd16)}` tuple dictionary."""
+    snap = snapshot if snapshot is not None else load_insights_snapshot()
+    raw = (snap or {}).get('ultCooldowns') or {}
+    out: dict[int, tuple[float, ...]] = {}
+    if isinstance(raw, dict):
+        for k, vals in raw.items():
+            cid = _positive_int(k)
+            if cid is None or not isinstance(vals, list) or not vals:
+                continue
+            cleaned = tuple(float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0)
+            if cleaned:
+                out[cid] = cleaned
     return out
 
 
