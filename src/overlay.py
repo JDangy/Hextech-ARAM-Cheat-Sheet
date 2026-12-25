@@ -2058,17 +2058,19 @@ class Shower:
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
         from ranked_stats import resolve_display_winrate
+        from ranked_stats_views import LOADING_LAYOUT_VERSION
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                resolve_display_winrate(p), p.get('kda'), p.get('streakTag'),
-                p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
-                p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
-                bool(p.get('historyPending')),
+                bool(p.get('isSelf')), bool(p.get('isBot')),
+                resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
+                p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'),
+                p.get('archetypeTag'), p.get('tiltTag'), p.get('coreTag'),
+                p.get('dataSource'), bool(p.get('historyPending')),
             ) for p in side)
             for side in teams
         )
-        key = (owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig)
+        key = (LOADING_LAYOUT_VERSION, owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig)
         if not force and key == getattr(self, 'ranked_loading_key', None):
             return
         width, height = rect[2] - rect[0], rect[3] - rect[1]

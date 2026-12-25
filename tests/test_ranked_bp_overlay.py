@@ -152,14 +152,16 @@ class BpOuterStripGeometryAndRenderingTests(unittest.TestCase):
         ordered_card = stats_ui.order_loading_team_players(players, card_row=[412, 22, 157, 64, 122])
         self.assertEqual([p['championId'] for p in ordered_card], [412, 22, 157, 64, 122])
 
-        # I5: Loading row stays strictly in the dark safe-zone left of each portrait (never over splash or name).
-        scale = 1080 / 2160.0
-        for side, expected_top in ((0, round(885 * scale)), (1, round(1932 * scale))):
+        # Loading row sits strictly in the above-name 58%~70% translucent obsidian-gold band
+        # (never overlapping champion names, keystone/secondary runes, portraits, spells, or card borders).
+        for side in (0, 1):
+            slots = stats_ui.loading_slot_rects(1920, 1080, side)
             row = stats_ui.render_loading_ranked_row(players, 1920, 1080, side)
             self.assertIsNotNone(row)
             img, (ax, ay) = row
-            self.assertEqual(ay, expected_top)
-            self.assertLess(ay + img.height, expected_top + round(93 * scale))  # Strictly above summoner name!
+            self.assertEqual(ay, slots[0]['band'][1])
+            self.assertLess(ay + img.height, slots[0]['champNameTop'])
+            self.assertLess(ay + img.height, slots[0]['runeBarTop'])
             self.assertGreaterEqual(ax, 0)
             self.assertLessEqual(ax + img.width, 1920)
 

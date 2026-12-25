@@ -565,56 +565,124 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
         self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(team[3])), '45% · 3连败')
         self.assertEqual(rv.format_loading_subline_parts(team[4]), [])
 
-    def test_loading_frameless_render_multi_resolution_and_zero_overlap(self):
-        """Frameless typography stays strictly left of portrait across 1080p/2K/4K with no hard box."""
+    def test_loading_above_name_band_multi_resolution_anti_collision_and_badges(self):
+        """v13 above-name translucent band clears runes, names, faces & borders across 6 aspect ratios."""
+        from unittest.mock import patch
         import numpy as np
+        import ranked_preview as rp
         import ranked_stats_views as rv
 
-        team = self._sample_team()
-        for width, height in ((1920, 1080), (2560, 1440), (3840, 2160), (1280, 720), (2560, 1080)):
-            scale, centers, tops = rv.loading_card_positions(width, height)
-            offset_x = round(rv.LOAD_READOUT_OFFSET * scale)
-            cell_w = max(48, round(rv.LOAD_READOUT_WIDTH * scale))
-            for side in (0, 1):
+        snap = rp.build_preview_loading_snapshot()
+        resolutions = (
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (2560, 1080),  # 21:9 ultrawide centered
+            (1920, 1200),  # 16:10 centered
+        )
+        for width, height in resolutions:
+            for side, team in enumerate((snap['teamOne'], snap['teamTwo'])):
                 with self.subTest(resolution=(width, height), side=side):
+                    slots = rv.loading_slot_rects(width, height, side)
+                    self.assertEqual(len(slots), 5)
                     rendered = rv.render_loading_ranked_row(team, width, height, side)
                     self.assertIsNotNone(rendered)
                     img, (ax, ay) = rendered
-                    self.assertEqual(ay, tops[side])
-                    self.assertLess(ay + img.height, tops[side] + round(93 * scale))
                     self.assertGreaterEqual(ax, 0)
                     self.assertLessEqual(ax + img.width, width)
+                    self.assertGreaterEqual(ay, 0)
+                    self.assertLessEqual(ay + img.height, height)
 
                     rgba = np.asarray(img)
                     alpha = rgba[:, :, 3]
-                    # Frameless guarantee: transparent corners and sparse glyph-only alpha (never opaque box)
-                    self.assertEqual(int(alpha[0, 0]), 0)
-                    self.assertEqual(int(alpha[-1, 0]), 0)
-                    self.assertEqual(int(alpha[0, -1]), 0)
-                    self.assertEqual(int(alpha[-1, -1]), 0)
-                    self.assertLess(float((alpha > 0).mean()), 0.22)
 
-                    # Every single card cell has ink strictly inside left-of-portrait safe pocket
-                    # [center - 246*scale, center - 60*scale], never hitting left border or portrait circle.
-                    ys, xs = np.nonzero(alpha > 0)
-                    occ_x = xs + ax
-                    for idx, center in enumerate(centers):
-                        cell_left = center - offset_x - cell_w // 2 - ax
-                        # Cell corners must remain transparent (proves zero rectangular card frame!)
-                        self.assertEqual(int(alpha[0, max(0, cell_left)]), 0)
-                        self.assertEqual(int(alpha[-1, min(img.width - 1, cell_left + cell_w - 1)]), 0)
+                    # Verify horizontal centering symmetry for 16:9, 21:9 ultrawide, and 16:10
+                    scale = min(width / 3840.0, height / 2160.0)
+                    left_origin = (width - 3840.0 * scale) / 2.0
+                    expected_mid_x = left_origin + ((rv.LOAD_CENTERS[0] + rv.LOAD_CENTERS[-1]) / 2.0) * scale
+                    mid_band_x = (slots[0]['band'][0] + slots[4]['band'][2]) / 2.0
+                    self.assertLessEqual(abs(mid_band_x - expected_mid_x), 1.0)
 
-                        near = occ_x[np.abs(occ_x - center) < 250 * scale]
-                        self.assertGreater(near.size, 10, f'slot {idx} should render visible text')
-                        self.assertGreaterEqual(int(near.min()), round(center - 246 * scale) - 1)
-                        self.assertLessEqual(int(near.max()), round(center - 60 * scale) + 1)
+                    # Verify every slot's band geometry & inter-card transparency
+                    for idx, s in enumerate(slots):
+                        cl, ct, cr, cb = s['card']
+                        bl, bt, br, bb = s['band']
+                        hl, ht, hr, hb = s['hiddenBand']
+                        card_w = cr - cl
+                        card_h = cb - ct
 
-                        # Non-hidden players have both primary and secondary lines rendered
-                        if idx < 4:
-                            cell_alpha = alpha[:, max(0, cell_left):min(img.width, cell_left + cell_w)]
-                            mid = cell_alpha.shape[0] // 2
-                            self.assertTrue(cell_alpha[:mid].any(), f'slot {idx} missing top line')
-                            self.assertTrue(cell_alpha[mid:].any(), f'slot {idx} missing bottom line')
+                        # Inset 4%~6% inside card metal borders (never touching left/right border lines)
+                        inset_l = (bl - cl) / card_w
+                        inset_r = (cr - br) / card_w
+                        self.assertGreaterEqual(inset_l, 0.04)
+                        self.assertLessEqual(inset_l, 0.065)
+                        self.assertGreaterEqual(inset_r, 0.04)
+                        self.assertLessEqual(inset_r, 0.065)
+
+                        # Vertical 58%~70% interval: strictly below 55% splash face, strictly above 72% name & 79% runes
+                        top_ratio = (bt - ct) / card_h
+                        bot_ratio = (bb - ct) / card_h
+                        self.assertGreaterEqual(top_ratio, 0.57)
+                        self.assertLessEqual(bot_ratio, 0.71)
+                        self.assertLess(bb, s['champNameTop'])
+                        self.assertLess(bb, s['runeBarTop'])
+
+                        # Hidden band is sleeker than full band and flush to the exact same 70% bottom baseline
+                        self.assertEqual(hb, bb)
+                        self.assertGreater(ht, bt)
+                        self.assertEqual((hl, hr), (bl, br))
+
+                        # No overlap between adjacent slots; inter-card gap must remain 100% transparent!
+                        if idx > 0:
+                            prev_br = slots[idx - 1]['band'][2]
+                            self.assertGreater(bl, prev_br + 4)
+                            gap_l = max(0, prev_br - ax + 1)
+                            gap_r = min(img.width, bl - ax - 1)
+                            if gap_r > gap_l:
+                                self.assertEqual(int(alpha[:, gap_l:gap_r].max()), 0)
+
+                        # Verify actual rendered pixels stay strictly inside each card's band (or sleek hidden band)
+                        lx0 = max(0, bl - ax)
+                        lx1 = min(img.width, br - ax)
+                        cell_alpha = alpha[:, lx0:lx1]
+                        self.assertTrue(cell_alpha.any(), f'slot {idx} should render visible pixels')
+                        if team[idx].get('status') != 'ok':
+                            # Upper empty region above hidden single-line bar stays transparent
+                            hidden_top_rel = ht - ay
+                            if hidden_top_rel > 2:
+                                self.assertEqual(int(cell_alpha[:hidden_top_rel - 1, :].max()), 0)
+                        else:
+                            # Translucent glass backdrop (semi-transparent, not solid opaque 255)
+                            center_alpha = int(cell_alpha[cell_alpha.shape[0] // 2, cell_alpha.shape[1] // 2])
+                            self.assertGreaterEqual(center_alpha, 180)
+                            self.assertLessEqual(center_alpha, 240)
+
+        # Verify all required micro-badges, premade, 近25场, 隐藏/暂无 render at 1080p with ZERO fake 100%!
+        drawn_texts: list[str] = []
+        orig_draw = rv.hx.draw_mixed_text
+
+        def _spy_draw(draw, x, cy, text, *args, **kwargs):
+            drawn_texts.append(text)
+            return orig_draw(draw, x, cy, text, *args, **kwargs)
+
+        fake100_player = {
+            'championId': 122, 'position': 'top', 'status': 'ok', 'isSelf': False,
+            'tierLabel': '铂金II 41LP',
+            'primaryRank': {
+                'tier': 'PLATINUM', 'division': 'II', 'lp': 41,
+                'wins': 45, 'losses': 0, 'lossesKnown': False, 'games': 0, 'winRate': None,
+            },
+            'recentGames': 0, 'recentWinRate': None, 'kda': None,
+        }
+        with patch.object(rv.hx, 'draw_mixed_text', side_effect=_spy_draw):
+            rv.render_loading_ranked_row(snap['teamOne'], 1920, 1080, 0)
+            rv.render_loading_ranked_row(snap['teamTwo'], 1920, 1080, 1)
+            rv.render_loading_ranked_row([fake100_player], 1920, 1080, 0)
+
+        for expected in ('双排', '补(辅)', '补位', '红温', '核心', '绝活', '首秀', '近25场', '隐藏/暂无'):
+            self.assertIn(expected, drawn_texts, f'Missing expected loading label: {expected}')
+        self.assertFalse(any('100%' in t for t in drawn_texts), f'Unexpected fake 100% in {drawn_texts}')
 
     def test_p12_p15_p16_p25_rediscover_status0_nocache_backoff_and_puuid_strip(self):
         import io
@@ -1101,25 +1169,27 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
         # Group 1 and Group 2 must use visually distinct colors
         self.assertNotEqual(rv.premade_group_style(1)[0], rv.premade_group_style(2)[0])
 
-        # 1. Loading screen across 1080p / 1440p / 4K stays strictly inside left-of-portrait pocket
+        # 1. Loading screen across 1080p / 1440p / 4K stays strictly inside above-name 58%~70% card band
         for width, height in ((1920, 1080), (2560, 1440), (3840, 2160)):
-            scale, centers, tops = rv.loading_card_positions(width, height)
             for side_idx, team in enumerate((snap['teamOne'], snap['teamTwo'])):
+                slots = rv.loading_slot_rects(width, height, side_idx)
                 rendered = rv.render_loading_ranked_row(team, width, height, side_idx)
                 self.assertIsNotNone(rendered)
                 img, (ax, ay) = rendered
                 rgba = np.asarray(img)
                 alpha = rgba[:, :, 3]
-                self.assertEqual(int(alpha[0, 0]), 0)
-                self.assertEqual(int(alpha[-1, -1]), 0)
-                self.assertLess(float((alpha > 0).mean()), 0.25)
-                ys, xs = np.nonzero(alpha > 0)
-                occ_x = xs + ax
-                for idx, center in enumerate(centers):
-                    near = occ_x[np.abs(occ_x - center) < 250 * scale]
-                    self.assertGreater(near.size, 10)
-                    self.assertGreaterEqual(int(near.min()), round(center - 246 * scale) - 1)
-                    self.assertLessEqual(int(near.max()), round(center - 60 * scale) + 1)
+                self.assertEqual(ay, slots[0]['band'][1])
+                self.assertLess(ay + img.height, slots[0]['champNameTop'])
+                self.assertLess(ay + img.height, slots[0]['runeBarTop'])
+                for idx, s in enumerate(slots):
+                    bl, _, br, _ = s['band']
+                    lx0, lx1 = max(0, bl - ax), min(img.width, br - ax)
+                    self.assertTrue(alpha[:, lx0:lx1].any(), f'slot {idx} should render visible pixels')
+                    if idx > 0:
+                        prev_br = slots[idx - 1]['band'][2]
+                        gap_l, gap_r = max(0, prev_br - ax + 1), min(img.width, bl - ax - 1)
+                        if gap_r > gap_l:
+                            self.assertEqual(int(alpha[:, gap_l:gap_r].max()), 0)
 
         # 2. Tab v5 at 1080p: renders all 3 coexisting badges without colliding with KDA or gold bars
         drawn_calls: list[tuple[float, float, str, str, float]] = []

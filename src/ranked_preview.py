@@ -294,11 +294,11 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
         },
         {
             'championId': 64, 'position': 'jungle', 'status': 'ok', 'isSelf': False,
-            'tierLabel': '钻石IV 28LP', 'recentWinRate': 0.55, 'kda': 3.1, 'streakTag': '',
+            'tierLabel': '钻石IV 28LP', 'recentWinRate': 0.56, 'recentGames': 25, 'kda': 3.1, 'streakTag': '',
             'champGames': 22, 'champWinRate': 0.59,
             'premadeGroupId': 1, 'premadeLabel': '双排', 'premadeSize': 2,
-            'archetypeTag': None,
-            'primaryRank': {'tier': 'DIAMOND', 'division': 'IV', 'lp': 28, 'games': 112, 'winRate': 0.55},
+            'archetypeTag': None, 'dataSource': 'sgp',
+            'primaryRank': {'tier': 'DIAMOND', 'division': 'IV', 'lp': 28, 'games': 0, 'winRate': None, 'lossesKnown': False},
         },
         {
             'championId': 103, 'position': 'middle', 'status': 'ok', 'isSelf': False,
@@ -897,13 +897,13 @@ class RankedPreviewController:
         self._keep_popups_above()
 
     def _render_loading(self, *, force: bool = False) -> None:
-        from ranked_stats_views import render_loading_ranked_row
+        from ranked_stats_views import LOADING_LAYOUT_VERSION, render_loading_ranked_row
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
                            'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
         mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
-        key = ('loading', rect)
+        key = ('loading', LOADING_LAYOUT_VERSION, rect)
         if not force and key == self._render_key and self.loading_top is not None and getattr(self.loading_top, 'visible', False):
             return
 

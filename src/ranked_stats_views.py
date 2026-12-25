@@ -82,7 +82,8 @@ _APEX_TIERS = frozenset(('MASTER', 'GRANDMASTER', 'CHALLENGER'))
 
 # Native loading-screen readout palette (matches loading_card_readings.py frameless aesthetic)
 _LOAD_STROKE = (4, 9, 14, 228)
-_LOAD_HIDDEN_INK = (174, 168, 156, 240)
+_LOAD_HIDDEN_INK = (196, 190, 178, 248)
+_LOAD_META_INK = (204, 195, 174, 248)
 _LOAD_WR_NEUTRAL = (240, 230, 210, 255)
 _LOAD_WR_HIGH = (132, 218, 184, 255)
 _LOAD_WR_LOW = (226, 138, 132, 255)
@@ -186,6 +187,7 @@ def select_player_micro_badges(
 
 
 # Loading card geometry — 100% aligned with loading_card_readings.py (4K 3840x2160 reference).
+LOADING_LAYOUT_VERSION = 'v13-above-name'
 LOAD_CENTERS = (730, 1322, 1915, 2505, 3097)
 LOAD_ROW_TOPS = (885, 1932)
 LOAD_READOUT_OFFSET = 158
@@ -193,6 +195,25 @@ LOAD_READOUT_WIDTH = 168
 LOAD_LINE1_MAX_WIDTH = 160
 LOAD_LINE2_MAX_WIDTH = 162
 LOAD_READOUT_HEIGHT = 74
+# Measured 4K loading card frame bounds (504x918 card; card top = LOAD_ROW_TOPS[s] - 747).
+# Band sits strictly at 58%~70% of card height with ~5.2% left/right inset:
+#   - strictly below 15%~55% splash art portrait/face area
+#   - strictly above 72%~78% champion/skin name
+#   - strictly above 79%~88% keystone+secondary runes / summoner icon / summoner spells bar
+#   - strictly above 89%~98% summoner name / loading progress bar
+LOAD_CARD_WIDTH = 504
+LOAD_CARD_HEIGHT = 918
+LOAD_CARD_TOPS = (138, 1185)
+LOAD_BAND_INSET_X = 26
+LOAD_BAND_WIDTH = LOAD_CARD_WIDTH - 2 * LOAD_BAND_INSET_X  # 452px (~2.69x legacy left-of-portrait width)
+LOAD_BAND_TOP_RATIO = 0.58
+LOAD_BAND_BOT_RATIO = 0.70
+LOAD_BAND_TOP_OFFSET = round(LOAD_CARD_HEIGHT * LOAD_BAND_TOP_RATIO)  # 532px in 4K
+LOAD_BAND_BOT_OFFSET = round(LOAD_CARD_HEIGHT * LOAD_BAND_BOT_RATIO)  # 642px in 4K
+LOAD_BAND_HEIGHT = LOAD_BAND_BOT_OFFSET - LOAD_BAND_TOP_OFFSET        # 110px in 4K (55px @1080p)
+LOAD_HIDDEN_BAND_HEIGHT = 56  # Single-line sleek strip flush to 70% baseline (63.9%~70.0%, 28px @1080p)
+LOAD_CHAMP_NAME_TOP_RATIO = 0.72
+LOAD_RUNE_BAR_TOP_RATIO = 0.79
 # Backward-compatible aliases
 _LOAD_CENTERS = LOAD_CENTERS
 _LOAD_ROW_TOPS = LOAD_ROW_TOPS
@@ -212,6 +233,74 @@ def loading_card_positions(width: int, height: int) -> tuple[float, list[int], l
         [round(left_origin + cx * scale) for cx in LOAD_CENTERS],
         [round(top_origin + ry * scale) for ry in LOAD_ROW_TOPS],
     )
+
+
+def loading_slot_rects(width: int, height: int, side_index: int) -> list[dict[str, Any]]:
+    """Compute exact per-card native geometry & above-name ranked band rects for one 5-card row.
+
+    Handles standard 16:9 (1280x720..3840x2160), 21:9 ultrawide (2560x1080 centered horizontally),
+    and 16:10 (1920x1200 centered vertically) via identical aspect-fit origins as League's loading grid.
+    """
+    if side_index not in (0, 1) or width < 800 or height < 600:
+        return []
+    scale = min(width / 3840.0, height / 2160.0)
+    left_origin = (width - 3840.0 * scale) / 2.0
+    top_origin = (height - 2160.0 * scale) / 2.0
+    card_top_4k = LOAD_CARD_TOPS[side_index]
+
+    card_t = round(top_origin + card_top_4k * scale)
+    card_b = round(top_origin + (card_top_4k + LOAD_CARD_HEIGHT) * scale)
+    band_t = round(top_origin + (card_top_4k + LOAD_BAND_TOP_OFFSET) * scale)
+    band_b = round(top_origin + (card_top_4k + LOAD_BAND_BOT_OFFSET) * scale)
+    hidden_h = max(16, round(LOAD_HIDDEN_BAND_HEIGHT * scale))
+    hidden_t = max(band_t, band_b - hidden_h)
+    champ_name_top = round(top_origin + (card_top_4k + LOAD_CARD_HEIGHT * LOAD_CHAMP_NAME_TOP_RATIO) * scale)
+    rune_bar_top = round(top_origin + (card_top_4k + LOAD_CARD_HEIGHT * LOAD_RUNE_BAR_TOP_RATIO) * scale)
+
+    half_card = (LOAD_CARD_WIDTH / 2.0) * scale
+    half_band = (LOAD_BAND_WIDTH / 2.0) * scale
+
+    slots: list[dict[str, Any]] = []
+    for idx, cx_4k in enumerate(LOAD_CENTERS):
+        cx = left_origin + cx_4k * scale
+        card_l = round(cx - half_card)
+        card_r = round(cx + half_card)
+        band_l = round(cx - half_band)
+        band_r = round(cx + half_band)
+        slots.append({
+            'slot': idx,
+            'scale': scale,
+            'card': (card_l, card_t, card_r, card_b),
+            'band': (band_l, band_t, band_r, band_b),
+            'hiddenBand': (band_l, hidden_t, band_r, band_b),
+            'champNameTop': champ_name_top,
+            'runeBarTop': rune_bar_top,
+        })
+    return slots
+
+
+def _format_loading_tier_with_lp(player: dict[str, Any] | None) -> str:
+    """Format full Chinese tier + LP for wide above-name loading band (e.g. '翡翠I 62LP', '大师 145LP')."""
+    if isinstance(player, dict) and (player.get('isBot') or player.get('status') == 'bot'):
+        return '人机'
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return '隐藏/暂无'
+    primary = player.get('primaryRank') or {}
+    if isinstance(primary, dict):
+        tier = str(primary.get('tier') or '').upper()
+        if tier and tier not in ('NONE', 'UNRANKED'):
+            zh = _TIER_ZH.get(tier, tier)
+            div = '' if tier in _APEX_TIERS else str(primary.get('division') or '').upper()
+            if div in ('NA', 'NONE'):
+                div = ''
+            lp = primary.get('lp')
+            if not isinstance(lp, int):
+                lp = primary.get('leaguePoints')
+            if isinstance(lp, int) and lp >= 0:
+                return f'{zh}{div} {lp}LP'
+            return f'{zh}{div}'
+    raw = str(player.get('tierLabel') or '未定级').strip()
+    return raw or '未定级'
 
 
 def _loading_wr_color(wr: float | None) -> tuple[int, int, int, int]:
@@ -602,6 +691,434 @@ def _draw_centered_segments(
         cur_x += adv
 
 
+def _render_loading_band_plate(
+    width: int,
+    height: int,
+    side_index: int,
+    *,
+    is_self: bool = False,
+    is_hidden: bool = False,
+    scale: float = 0.5,
+) -> Image.Image:
+    """Render one translucent obsidian-black + antique-gold glass horizontal band for a loading card."""
+    w = max(8, int(width))
+    h = max(8, int(height))
+
+    y_t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    if is_hidden:
+        top_rgb, bot_rgb = (6.0, 10.0, 16.0), (5.0, 8.0, 13.0)
+        a_top, a_bot = 204.0, 216.0
+    elif is_self:
+        top_rgb, bot_rgb = (20.0, 23.0, 22.0), (10.0, 13.0, 17.0)
+        a_top, a_bot = 214.0, 226.0
+    else:
+        top_rgb, bot_rgb = (7.0, 12.0, 20.0), (5.0, 8.0, 14.0)
+        a_top, a_bot = 208.0, 222.0
+
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    for ch in range(3):
+        col_grad = top_rgb[ch] + (bot_rgb[ch] - top_rgb[ch]) * y_t
+        arr[:, :, ch] = np.rint(np.clip(col_grad, 0.0, 255.0)).astype(np.uint8)
+    alpha_grad = a_top + (a_bot - a_top) * y_t
+    arr[:, :, 3] = np.rint(np.clip(alpha_grad, 0.0, 255.0)).astype(np.uint8)
+
+    # Local player subtle horizontal warm-gold inner sheen (left-to-right fade)
+    if is_self and not is_hidden:
+        u = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        wash = (1.0 - (u ** 1.35) * 0.82) * 0.22
+        for ch, gval in enumerate((226.0, 190.0, 108.0)):
+            blended = arr[:, :, ch].astype(np.float32) * (1.0 - wash) + gval * wash
+            arr[:, :, ch] = np.rint(np.clip(blended, 0.0, 255.0)).astype(np.uint8)
+
+    # Top & bottom tapered antique-gold 1px hairlines (#C8AA6E / bright gold for self)
+    x_u = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+    taper = 1.0 - 0.36 * (x_u ** 2)
+    if is_hidden:
+        hr_rgb = (166, 142, 92)
+        hr_a_max = 132.0
+    elif is_self:
+        hr_rgb = (228, 196, 122)
+        hr_a_max = 242.0
+    else:
+        hr_rgb = (200, 170, 110)
+        hr_a_max = 196.0
+    hr_alpha = np.rint(np.clip(taper * hr_a_max, 0.0, 255.0)).astype(np.uint8)
+    for row_y in (0, h - 1):
+        arr[row_y, :, 0] = hr_rgb[0]
+        arr[row_y, :, 1] = hr_rgb[1]
+        arr[row_y, :, 2] = hr_rgb[2]
+        arr[row_y, :, 3] = hr_alpha
+
+    # Subtle 1px dark inner groove below top hairline for crisp separation
+    if h >= 6:
+        arr[1, :, 0] = np.maximum(0, arr[1, :, 0].astype(np.int16) - 4).astype(np.uint8)
+        arr[1, :, 1] = np.maximum(0, arr[1, :, 1].astype(np.int16) - 6).astype(np.uint8)
+        arr[1, :, 2] = np.maximum(0, arr[1, :, 2].astype(np.int16) - 8).astype(np.uint8)
+
+    # Subtle 1px right border on self card for crisp frame highlight
+    if is_self and not is_hidden and w >= 8 and h >= 4:
+        arr[1:h - 1, w - 1, 0] = 216
+        arr[1:h - 1, w - 1, 1] = 184
+        arr[1:h - 1, w - 1, 2] = 112
+        arr[1:h - 1, w - 1, 3] = 148
+
+    # Restrained left accent bar (self=bright gold, blue=Hextech cyan-blue, red=restrained crimson)
+    accent_w = max(2, round(4.0 * scale))
+    if is_self and not is_hidden:
+        acc_rgba = (236, 202, 122, 245)
+    elif side_index == 0:
+        acc_rgba = (96, 182, 202, 115 if is_hidden else 200)
+    else:
+        acc_rgba = (214, 116, 112, 115 if is_hidden else 200)
+    arr[1:h - 1, 0:min(w, accent_w), 0] = acc_rgba[0]
+    arr[1:h - 1, 0:min(w, accent_w), 1] = acc_rgba[1]
+    arr[1:h - 1, 0:min(w, accent_w), 2] = acc_rgba[2]
+    arr[1:h - 1, 0:min(w, accent_w), 3] = acc_rgba[3]
+
+    return Image.fromarray(arr, mode='RGBA')
+
+
+def _draw_loading_micro_pill(
+    img: Image.Image,
+    x0: float,
+    cy: float,
+    label: str,
+    color: tuple[int, int, int, int],
+    font_size: int,
+    pill_h: float,
+    pad_x: float,
+    scale: float,
+) -> float:
+    """Draw a compact tinted micro-badge pill (e.g. 红温 / 补(辅) / 绝活 / 核心 / 首秀) on a loading band."""
+    tw = hx.measure_mixed(label, font_size, bold=True, numeric_ascii=True)
+    w = tw + 2.0 * pad_x
+    rx0 = round(x0)
+    ry0 = round(cy - pill_h / 2.0)
+    rx1 = round(x0 + w)
+    ry1 = round(cy + pill_h / 2.0)
+    radius = max(2, round(5.5 * scale))
+
+    r, g, b = color[0], color[1], color[2]
+    fill_rgba = (max(8, r // 5), max(10, g // 5), max(12, b // 5), 182)
+    border_rgba = (r, g, b, 158)
+    pill = Image.new('RGBA', (max(1, rx1 - rx0 + 1), max(1, ry1 - ry0 + 1)), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(pill)
+    pdraw.rounded_rectangle((0, 0, rx1 - rx0, ry1 - ry0), radius=radius, fill=fill_rgba, outline=border_rgba, width=1)
+    img.alpha_composite(pill, (rx0, ry0))
+
+    draw = ImageDraw.Draw(img)
+    hx.draw_mixed_text(
+        draw,
+        x0 + pad_x,
+        cy,
+        label,
+        font_size,
+        color,
+        bold=True,
+        numeric_ascii=True,
+        stroke_width=1,
+        stroke_fill=_LOAD_STROKE,
+    )
+    return w
+
+
+def _measure_loading_premade_pill(
+    label: str,
+    font_size: int,
+    scale: float,
+    *,
+    tight: bool = False,
+) -> tuple[float, float, float, float]:
+    pad_x = max(2.8, (5.5 if tight else 8.0) * scale)
+    dot_r = max(1.4, (3.2 if tight else 3.8) * scale)
+    dot_gap = max(1.8, (3.8 if tight else 5.2) * scale)
+    tw = hx.measure_mixed(label, font_size, bold=True, numeric_ascii=True)
+    return pad_x + 2.0 * dot_r + dot_gap + tw + pad_x, pad_x, dot_r, dot_gap
+
+
+def _draw_loading_band_line1(
+    cell: Image.Image,
+    cy: float,
+    player: dict[str, Any],
+    tier_col: tuple[int, int, int, int],
+    *,
+    left_x: float,
+    right_x: float,
+    scale: float,
+    stroke: int = 1,
+) -> None:
+    """Draw Line 1 of the above-name loading band: Tier+LP + Unified WR/Games on left, Premade pill on right."""
+    draw = ImageDraw.Draw(cell)
+    premade_label = str(player.get('premadeLabel') or '').strip()
+    premade_gid = player.get('premadeGroupId')
+
+    # 1) Reserve right-aligned premade capsule first so Line 1 never overlaps it.
+    avail_right = float(right_x)
+    pm_spec: tuple[float, float, float, float, int, float] | None = None
+    if premade_label:
+        pm_sz = max(9, round(19.0 * scale))
+        pm_h = max(12.5, round(30.0 * scale))
+        tight_pm = (right_x - left_x) < max(155.0, 320.0 * scale)
+        pm_w, pad_x, dot_r, dot_gap = _measure_loading_premade_pill(premade_label, pm_sz, scale, tight=tight_pm)
+        pm_gap = max(4.0, 9.0 * scale)
+        if pm_w + pm_gap < (right_x - left_x) * 0.44:
+            pm_x0 = right_x - pm_w
+            pm_spec = (pm_x0, pm_w, pad_x, dot_r, pm_sz, pm_h)
+            avail_right = pm_x0 - pm_gap
+            _draw_tab_premade_pill(
+                cell, pm_x0, cy, pm_w, pm_h,
+                premade_label, premade_gid, pm_sz, scale * 1.45,
+                pad_x=pad_x, dot_r=dot_r, dot_gap=dot_gap,
+            )
+            draw = ImageDraw.Draw(cell)
+
+    avail_w = max(24.0, avail_right - left_x)
+
+    # 2) Build progressive Tier + WR/Games candidate waterfall (never drops tier or WR%).
+    tier_lp = _format_loading_tier_with_lp(player)
+    tier_full = format_loading_tier(player)
+    tier_short = format_loading_tier_compact(player)
+    tier_tight = tier_short.replace(' ', '')
+    tier_levels: list[str] = []
+    for tv in (tier_lp, tier_full, tier_short, tier_tight):
+        if tv and tv not in tier_levels:
+            tier_levels.append(tv)
+
+    wr, games_n, is_recent = resolve_display_winrate(player)
+    wr_col = _loading_wr_color(wr)
+    games_col = _LOAD_META_INK
+    dot_col = _LOAD_DOT_INK
+
+    wr_levels: list[list[tuple[str, tuple[int, int, int, int], int]]] = []
+    if wr is not None:
+        wr_txt = f'{wr * 100:.0f}%'
+        if games_n > 0:
+            full_g = f'近{games_n}场' if is_recent else f'{games_n}场'
+            short_g = f'近{games_n}' if is_recent else f'{games_n}场'
+            wr_levels.append([(wr_txt, wr_col, 0), (' · ', dot_col, -1), (full_g, games_col, -1)])
+            wr_levels.append([(wr_txt, wr_col, 0), ('·', dot_col, -1), (short_g, games_col, -1)])
+        wr_levels.append([(wr_txt, wr_col, 0)])
+    else:
+        wr_levels.append([])
+
+    sz_hi = max(10, round(24.5 * scale))
+    sz_mid = max(9, round(22.0 * scale))
+    sz_lo = max(9, round(19.0 * scale))
+    sep_gap = max(4.5, 11.0 * scale)
+
+    def _seg_size(base_sz: int, delta: int) -> int:
+        return max(9, base_sz + delta)
+
+    def _measure_combo(t_txt: str, w_segs: list[tuple[str, tuple[int, int, int, int], int]], sz: int, gap_v: float) -> float:
+        tw = hx.measure_mixed(t_txt, sz, bold=True, numeric_ascii=True)
+        if not w_segs:
+            return tw
+        ww = sum(hx.measure_mixed(st, _seg_size(sz, sd), bold=(sd == 0), numeric_ascii=True) for st, _, sd in w_segs)
+        return tw + gap_v + ww
+
+    chosen: tuple[str, list[tuple[str, tuple[int, int, int, int], int]], int, float] | None = None
+    # Prefer rich text (full tier + full WR/games) at crisp sizes first, gracefully degrading on narrow screens.
+    trial_plan: list[tuple[str, list[tuple[str, tuple[int, int, int, int], int]], int, int, float]] = []
+    for w_idx, w_segs in enumerate(wr_levels):
+        for t_idx, t_txt in enumerate(tier_levels):
+            hi_try = sz_hi if (w_idx == 0 and t_idx <= 1) else (sz_hi if t_idx == 0 else sz_mid)
+            lo_try = sz_mid if (w_idx == 0 and t_idx == 0) else sz_lo
+            g_try = sep_gap if t_idx <= 1 else max(3.5, sep_gap * 0.75)
+            trial_plan.append((t_txt, w_segs, hi_try, lo_try, g_try))
+
+    for t_txt, w_segs, hi_try, lo_try, g_try in trial_plan:
+        for sz in range(hi_try, lo_try - 1, -1):
+            if _measure_combo(t_txt, w_segs, sz, g_try) <= avail_w:
+                chosen = (t_txt, w_segs, sz, g_try)
+                break
+        if chosen is not None:
+            break
+
+    if chosen is None:
+        # Extreme safety fallback: preserve WR% intact and fit compact tier in remaining room.
+        w_segs = wr_levels[-1]
+        sz = sz_lo
+        g_try = max(3.0, sep_gap * 0.65)
+        ww = sum(hx.measure_mixed(st, _seg_size(sz, sd), bold=(sd == 0), numeric_ascii=True) for st, _, sd in w_segs)
+        rem_t = max(16.0, avail_w - (g_try + ww if w_segs else 0.0))
+        t_txt = hx.fit_mixed_text(tier_levels[-1], rem_t, sz, bold=True, numeric_ascii=True)
+        chosen = (t_txt, w_segs, sz, g_try)
+
+    t_txt, w_segs, sz, g_use = chosen
+    cur_x = float(left_x)
+    adv = hx.draw_mixed_text(
+        draw, cur_x, cy, t_txt, sz, tier_col,
+        bold=True, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+    )
+    if w_segs:
+        cur_x += adv + g_use
+        for st, sc, sd in w_segs:
+            cur_x += hx.draw_mixed_text(
+                draw, cur_x, cy, st, _seg_size(sz, sd), sc,
+                bold=(sd == 0), numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+            )
+
+
+def _draw_loading_band_line2(
+    cell: Image.Image,
+    cy: float,
+    player: dict[str, Any],
+    *,
+    left_x: float,
+    right_x: float,
+    scale: float,
+    stroke: int = 1,
+) -> bool:
+    """Draw Line 2 of the above-name loading band: KDA + champ WR on left, micro-badges + streak on right.
+
+    Returns True if any content was drawn on Line 2.
+    """
+    kda = player.get('kda')
+    has_kda = isinstance(kda, (int, float)) and not isinstance(kda, bool)
+    champ_g = int(player.get('champGames') or 0)
+    champ_wr = player.get('champWinRate')
+    has_champ = champ_g > 0 and isinstance(champ_wr, (int, float)) and not isinstance(champ_wr, bool)
+
+    badges = select_player_micro_badges(player, max_badges=2)
+    streak = str(player.get('streakTag') or '').strip()
+    if any(lbl == '红温' for lbl, _ in badges) and '连败' in streak:
+        streak = ''
+
+    if not (has_kda or has_champ or badges or streak):
+        return False
+
+    avail_w = max(24.0, float(right_x - left_x))
+    sz_hi = max(9, round(21.0 * scale))
+    sz_lo = max(9, round(18.0 * scale))
+    pill_h = max(12.0, round(28.0 * scale))
+    badge_pad_x = max(2.8, 7.2 * scale)
+    badge_gap = max(3.5, 8.5 * scale)
+    streak_gap = max(4.2, 10.0 * scale)
+    mid_gap = max(5.0, 12.0 * scale)
+
+    kda_val_txt = f'{float(kda):.1f}' if has_kda else ''
+    kda_unit_txt = 'KDA' if has_kda else ''
+    champ_col = _loading_wr_color(float(champ_wr)) if has_champ else _LOAD_WR_NEUTRAL
+
+    def _left_segs(mode: str) -> list[tuple[str, tuple[int, int, int, int], bool]]:
+        segs: list[tuple[str, tuple[int, int, int, int], bool]] = []
+        if has_kda:
+            segs.append((kda_val_txt, _LOAD_KDA_INK, True))
+            segs.append((kda_unit_txt, _LOAD_META_INK, False))
+        if has_champ and mode != 'kda_only':
+            if segs:
+                segs.append((' · ', _LOAD_DOT_INK, False))
+            segs.append((f'{float(champ_wr) * 100:.0f}%', champ_col, True))
+            g_lbl = f'/{champ_g}场' if mode == 'full' else f'/{champ_g}'
+            segs.append((g_lbl, _LOAD_META_INK, False))
+        return segs
+
+    def _measure_left(segs: list[tuple[str, tuple[int, int, int, int], bool]], sz: int) -> float:
+        return sum(hx.measure_mixed(t, sz, bold=b, numeric_ascii=True) for t, _, b in segs)
+
+    def _measure_right(
+        use_badges: list[tuple[str, tuple[int, int, int, int]]],
+        use_streak: str,
+        sz: int,
+        b_pad: float,
+        b_gap: float,
+    ) -> float:
+        b_sz = max(9, sz - 1) if sz >= 11 else sz
+        total = 0.0
+        for idx_b, (lbl, _) in enumerate(use_badges):
+            if idx_b > 0:
+                total += b_gap
+            total += hx.measure_mixed(lbl, b_sz, bold=True, numeric_ascii=True) + 2.0 * b_pad
+        if use_streak:
+            if use_badges:
+                total += max(b_gap, streak_gap * (0.76 if b_gap < badge_gap else 1.0))
+            total += hx.measure_mixed(use_streak, b_sz, bold=True, numeric_ascii=True)
+        return total
+
+    # Graceful candidate waterfall: trim secondary items before ever clipping or overlapping.
+    cand_specs: list[tuple[str, list[tuple[str, tuple[int, int, int, int]]], str]] = [
+        ('full', badges, streak),
+        ('short_champ', badges, streak),
+    ]
+    if streak and (badges or has_champ):
+        cand_specs.append(('full', badges, ''))
+        cand_specs.append(('short_champ', badges, ''))
+    if has_champ:
+        cand_specs.append(('kda_only', badges, streak))
+        if streak:
+            cand_specs.append(('kda_only', badges, ''))
+    if len(badges) > 1:
+        cand_specs.append(('kda_only', badges[:1], ''))
+    if has_kda and badges:
+        cand_specs.append(('kda_only', [], ''))
+
+    chosen = None
+    for l_mode, use_badges, use_streak in cand_specs:
+        l_segs = _left_segs(l_mode)
+        for sz in range(sz_hi, sz_lo - 1, -1):
+            for tight_b in (False, True):
+                bp = badge_pad_x * (0.72 if tight_b else 1.0)
+                bg = badge_gap * (0.72 if tight_b else 1.0)
+                lw = _measure_left(l_segs, sz)
+                rw = _measure_right(use_badges, use_streak, sz, bp, bg)
+                need = lw + rw + (mid_gap if (lw > 0 and rw > 0) else 0.0)
+                if need <= avail_w:
+                    chosen = (l_segs, use_badges, use_streak, sz, bp, bg, lw, rw)
+                    break
+            if chosen is not None:
+                break
+        if chosen is not None:
+            break
+
+    if chosen is None:
+        # Extreme narrow fallback: show whichever primary datum fits cleanly.
+        l_segs = _left_segs('kda_only')
+        sz = sz_lo
+        lw = _measure_left(l_segs, sz)
+        if lw > 0 and lw <= avail_w:
+            chosen = (l_segs, [], '', sz, badge_pad_x, badge_gap, lw, 0.0)
+        elif badges:
+            chosen = ([], badges[:1], '', sz, max(2.2, badge_pad_x * 0.7), badge_gap, 0.0, 0.0)
+        elif streak:
+            chosen = ([], [], streak, sz, badge_pad_x, badge_gap, 0.0, 0.0)
+        else:
+            return False
+
+    l_segs, use_badges, use_streak, sz, bp, bg, lw, rw = chosen
+    draw = ImageDraw.Draw(cell)
+    if l_segs:
+        cur_x = float(left_x)
+        for st, sc, sb in l_segs:
+            cur_x += hx.draw_mixed_text(
+                draw, cur_x, cy, st, sz, sc,
+                bold=sb, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+            )
+
+    if use_badges or use_streak:
+        b_sz = max(9, sz - 1) if sz >= 11 else sz
+        actual_rw = _measure_right(use_badges, use_streak, sz, bp, bg)
+        # If left side is empty (e.g. 首秀 with no KDA yet), anchor badges cleanly on the left; otherwise right-align.
+        rx = float(left_x) if not l_segs else max(float(left_x) + lw + mid_gap, float(right_x) - actual_rw)
+        for idx_b, (lbl, col) in enumerate(use_badges):
+            if idx_b > 0:
+                rx += bg
+            w_pill = _draw_loading_micro_pill(cell, rx, cy, lbl, col, b_sz, pill_h, bp, scale)
+            rx += w_pill
+        if use_streak:
+            if use_badges:
+                rx += max(bg, streak_gap * (0.76 if bg < badge_gap else 1.0))
+            draw = ImageDraw.Draw(cell)
+            s_col = (
+                _LOAD_STREAK_WIN if '连胜' in use_streak
+                else (_LOAD_STREAK_LOSS if '连败' in use_streak else _LOAD_KDA_INK)
+            )
+            hx.draw_mixed_text(
+                draw, rx, cy, use_streak, b_sz, s_col,
+                bold=True, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+            )
+    return True
+
+
 def render_loading_ranked_row(
     players: list[dict[str, Any] | None],
     width: int,
@@ -610,10 +1127,11 @@ def render_loading_ranked_row(
     *,
     card_row: list[int | None] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render one 5-slot frameless ranked stats strip in the dark zone left of each loading portrait.
+    """Render one 5-slot translucent obsidian-gold ranked stats band strip above each card's champion name.
 
-    Preserves the exact 4K card geometry and frameless typography layout of `loading_card_readings.py`,
-    enhanced with native Beaufort/Spiegel numerals when bundled fonts are present.
+    Anchors each card's band strictly at 58%~70% of card height with ~5.2% left/right inset so it
+    completely clears native keystone/secondary runes, summoner portrait, summoner spells, champion
+    name, metal rank borders, and upper splash-art faces across all aspect ratios (16:9, 21:9, 16:10).
     """
     if side_index not in (0, 1) or width < 800 or height < 600:
         return None
@@ -621,25 +1139,26 @@ def render_loading_ranked_row(
     if not ordered:
         return None
 
-    scale, centers, tops = loading_card_positions(width, height)
-    offset_x = round(LOAD_READOUT_OFFSET * scale)
-    cell_w = max(48, round(LOAD_READOUT_WIDTH * scale))
-    cell_h = max(20, round(LOAD_READOUT_HEIGHT * scale))
-    strip_left = max(0, centers[0] - offset_x - cell_w // 2)
-    strip_right = min(width, centers[-1] - offset_x - cell_w // 2 + cell_w)
-    strip_top = max(0, min(height - cell_h, tops[side_index]))
-    if strip_right <= strip_left:
+    slots = loading_slot_rects(width, height, side_index)
+    if not slots:
         return None
 
-    image = Image.new('RGBA', (strip_right - strip_left, cell_h), (0, 0, 0, 0))
-    stroke = max(1, round(1.5 * scale))
-    max_w1 = max(24, round(LOAD_LINE1_MAX_WIDTH * scale))
-    max_w2 = max(24, round(LOAD_LINE2_MAX_WIDTH * scale))
-    size1_hi = max(9, round(26 * scale))
-    size1_lo = max(9, round(18 * scale))
-    size2_hi = max(9, round(21 * scale))
-    size2_lo = max(9, round(15 * scale))
-    hidden_sz = max(9, round(22 * scale))
+    scale = float(slots[0]['scale'])
+    strip_left = max(0, slots[0]['band'][0])
+    strip_right = min(width, slots[-1]['band'][2])
+    strip_top = max(0, slots[0]['band'][1])
+    strip_bot = min(height, slots[0]['band'][3])
+    strip_h = strip_bot - strip_top
+    if strip_right <= strip_left or strip_h < 16:
+        return None
+
+    image = Image.new('RGBA', (strip_right - strip_left, strip_h), (0, 0, 0, 0))
+    stroke = max(1, round(1.4 * scale))
+    accent_w = max(2, round(4.0 * scale))
+    pad_l = accent_w + max(5, round(12.0 * scale))
+    pad_r = max(5, round(12.0 * scale))
+    hidden_sz_hi = max(9, round(21.0 * scale))
+    hidden_sz_lo = max(9, round(16.0 * scale))
 
     drawn = False
     for idx in range(5):
@@ -647,69 +1166,71 @@ def render_loading_ranked_row(
         if player is None:
             continue
         drawn = True
-        cell = Image.new('RGBA', (cell_w, cell_h), (0, 0, 0, 0))
-        cdraw = ImageDraw.Draw(cell)
-        cx = cell_w / 2.0
+        slot_geo = slots[idx]
+        bl, bt, br, bb = slot_geo['band']
+        band_w = max(24, br - bl)
+        band_h = max(16, bb - bt)
 
         if player.get('status') != 'ok':
+            hl, ht, hr, hb = slot_geo['hiddenBand']
+            hw = max(24, hr - hl)
+            hh = max(16, hb - ht)
+            cell = _render_loading_band_plate(
+                hw, hh, side_index, is_self=False, is_hidden=True, scale=scale,
+            )
+            cdraw = ImageDraw.Draw(cell)
             placeholder = '人机' if (player.get('isBot') or player.get('status') == 'bot') else '隐藏/暂无'
-            h_sz, h_text = _fit_mixed_size(placeholder, max_w1, hidden_sz, max(9, round(16 * scale)),
-                                           bold=False, stroke=stroke)
+            h_sz, h_text = _fit_mixed_size(
+                placeholder, max(16.0, hw - pad_l - pad_r), hidden_sz_hi, hidden_sz_lo,
+                bold=False, stroke=stroke,
+            )
             hx.draw_mixed_text(
-                cdraw, cx, cell_h * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
+                cdraw, hw / 2.0, hh * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
                 bold=False, numeric_ascii=True, align='center',
                 stroke_width=stroke, stroke_fill=_LOAD_STROKE,
             )
+            image.alpha_composite(cell, (hl - strip_left, ht - strip_top))
+            continue
+
+        is_self = bool(player.get('isSelf'))
+        cell = _render_loading_band_plate(
+            band_w, band_h, side_index, is_self=is_self, is_hidden=False, scale=scale,
+        )
+        primary = player.get('primaryRank') or {}
+        tier_key = str(primary.get('tier') or 'NONE').upper() if isinstance(primary, dict) else 'NONE'
+        if is_self and tier_key in ('', 'NONE', 'UNRANKED'):
+            t_col = _LOAD_SELF_GOLD
         else:
-            sub_parts = format_loading_subline_parts(player)
-            primary = player.get('primaryRank') or {}
-            tier_key = str(primary.get('tier') or 'NONE').upper() if isinstance(primary, dict) else 'NONE'
-            if player.get('isSelf') and tier_key in ('', 'NONE', 'UNRANKED'):
-                t_col = _LOAD_SELF_GOLD
-            else:
-                t_col = tier_color(player)
+            t_col = tier_color(player)
 
-            # Optional spacious 3-segment line 2 (`59% 绝活 核心` or `59% 绝活 4连胜`) ONLY when room allows.
-            extra_sub: list[list[tuple[str, tuple[int, int, int, int]]]] | None = None
-            badges = select_player_micro_badges(player, max_badges=2)
-            streak_tag = str(player.get('streakTag') or '').strip()
-            if len(badges) >= 2 and len(sub_parts) == 3:
-                extra_sub = [
-                    [sub_parts[0], (' ', _LOAD_DOT_INK), badges[0], (' ', _LOAD_DOT_INK), badges[1]],
-                ]
-            elif len(badges) == 1 and streak_tag and len(sub_parts) == 3 and not (badges[0][0] == '红温' and '连败' in streak_tag):
-                s_col = (
-                    _LOAD_STREAK_WIN if '连胜' in streak_tag
-                    else (_LOAD_STREAK_LOSS if '连败' in streak_tag else _LOAD_KDA_INK)
-                )
-                extra_sub = [
-                    [sub_parts[0], (' ', _LOAD_DOT_INK), badges[0], (' ', _LOAD_DOT_INK), (streak_tag, s_col)],
-                ]
+        has_line2_data = bool(
+            (isinstance(player.get('kda'), (int, float)) and not isinstance(player.get('kda'), bool))
+            or (int(player.get('champGames') or 0) > 0 and isinstance(player.get('champWinRate'), (int, float)))
+            or select_player_micro_badges(player, max_badges=2)
+            or str(player.get('streakTag') or '').strip()
+        )
 
-            if sub_parts:
-                cy1 = round(20 * scale)
-                cy2 = round(53 * scale)
-                if cy2 - cy1 < 12:
-                    cy1 = max(6, round(cell_h * 0.27))
-                    cy2 = min(cell_h - 6, round(cell_h * 0.74))
-                _draw_loading_headline(
-                    cdraw, cx, cy1, player, t_col, max_w1, size1_hi, size1_lo,
-                    scale=scale, stroke=stroke,
-                )
-                _draw_centered_segments(
-                    cdraw, cx, cy2, sub_parts, max_w2, size2_hi, size2_lo,
-                    bold=True, stroke=stroke,
-                    extra_candidates=extra_sub,
-                    extra_min_size=max(9, round(19 * scale)),
-                )
-            else:
-                _draw_loading_headline(
-                    cdraw, cx, cell_h * 0.5, player, t_col, max_w1, size1_hi, size1_lo,
-                    scale=scale, stroke=stroke,
-                )
+        if has_line2_data:
+            cy1 = round(band_h * 0.30)
+            cy2 = round(band_h * 0.72)
+            if cy2 - cy1 < 12:
+                cy1 = max(7, round(band_h * 0.28))
+                cy2 = min(band_h - 7, round(band_h * 0.74))
+            _draw_loading_band_line1(
+                cell, cy1, player, t_col,
+                left_x=pad_l, right_x=band_w - pad_r, scale=scale, stroke=stroke,
+            )
+            _draw_loading_band_line2(
+                cell, cy2, player,
+                left_x=pad_l, right_x=band_w - pad_r, scale=scale, stroke=stroke,
+            )
+        else:
+            _draw_loading_band_line1(
+                cell, band_h * 0.5, player, t_col,
+                left_x=pad_l, right_x=band_w - pad_r, scale=scale, stroke=stroke,
+            )
 
-        paste_x = centers[idx] - offset_x - cell_w // 2 - strip_left
-        image.alpha_composite(cell, (paste_x, 0))
+        image.alpha_composite(cell, (bl - strip_left, bt - strip_top))
 
     return (image, (strip_left, strip_top)) if drawn else None
 
