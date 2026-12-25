@@ -24,7 +24,8 @@ PLAYER_OUTPUT = LOCAL / 'LOLHextechAssistant/performance'
 REQUESTED_EXE = None
 BUNDLES = LOCAL / 'HextechRuneAssistant/bundles'
 LOGS = LOCAL / 'LOLHextechAssistant/run/out'
-ROOT_NAME = '海斗小抄.exe'
+ROOT_NAME = '海克斯符文助手.exe'
+LEGACY_ROOT_NAMES = ('海斗小抄.exe',)
 KEY = 'LOLHextechAssistant.WorkbenchPerformance'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 HANDLE = win.K
@@ -49,6 +50,16 @@ NATIVE.NtQueryInformationProcess.argtypes = (W.HANDLE, W.ULONG, C.c_void_p, W.UL
 
 class UnicodeString(C.Structure):
     _fields_ = [('length', W.USHORT), ('capacity', W.USHORT), ('buffer', C.c_void_p)]
+
+
+def is_assistant_root_name(name):
+    """Match current & legacy assistant executable names (installed or versioned portable EXE)."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    low = name.strip().casefold()
+    if low == ROOT_NAME.casefold() or any(low == legacy.casefold() for legacy in LEGACY_ROOT_NAMES):
+        return True
+    return low == 'hextechassistant.exe' or (low.startswith('hextechassistant-') and low.endswith('.exe'))
 
 
 def root_role(handle):
@@ -210,10 +221,11 @@ class Collector:
         workers = health()
         nodes = {}
         unavailable = []
-        root_names = {ROOT_NAME.casefold()}
-        if REQUESTED_EXE:
-            root_names.add(REQUESTED_EXE.name.casefold())
-        roots = {pid for pid,p in snap.items() if p['name'].casefold() in root_names}
+        roots = {
+            pid for pid, p in snap.items()
+            if is_assistant_root_name(p['name'])
+            or (REQUESTED_EXE is not None and p['name'].casefold() == REQUESTED_EXE.name.casefold())
+        }
         frontier = list(roots | (set(self.prior) & snap.keys()) | (workers.keys() & snap.keys()))
         children = {}
         for p in snap.values():
@@ -236,7 +248,7 @@ class Collector:
                     if pid in roots or pid in self.prior:
                         unavailable.append(pid)
                     continue
-                root = pid in roots and (path.name.casefold() == ROOT_NAME.casefold() or path == REQUESTED_EXE)
+                root = pid in roots and (is_assistant_root_name(path.name) or (REQUESTED_EXE is not None and path == REQUESTED_EXE))
                 owned_worker = path.is_relative_to(BUNDLES)
                 old = self.prior.get(pid)
                 if not root and not owned_worker:

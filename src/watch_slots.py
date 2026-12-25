@@ -22,6 +22,10 @@ from match_headliner import MatchHeadliner,read_announcements,kda_reward_visible
 from data_update import installed_game_build
 
 CTX = ssl._create_unverified_context()
+_LOCAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=CTX),
+)
 from runtime_paths import OUT as _OUT
 BASE = str(_OUT)
 OUT = BASE + '/slot-log.jsonl'
@@ -39,18 +43,51 @@ def should_hibernate_watch(state):
     return not isinstance(state, dict) or state.get('gameMode') != 'KIWI'
 
 
+def _player_identities(player):
+    """Case-insensitive public identity set for safe local 2999 activePlayer matching."""
+    if not isinstance(player, dict):
+        return set()
+    ids = set()
+    for key in ('riotId', 'summonerName'):
+        val = player.get(key)
+        if isinstance(val, str) and val.strip():
+            ids.add(val.strip().casefold())
+    gn, tl = player.get('riotIdGameName'), player.get('riotIdTagLine')
+    if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
+        ids.add(f'{gn.strip()}#{tl.strip()}'.casefold())
+    return ids
+
+
 def live():
     try:
-        with urllib.request.urlopen('https://127.0.0.1:2999/liveclientdata/allgamedata', context=CTX, timeout=.35) as r:
+        with _LOCAL_OPENER.open('https://127.0.0.1:2999/liveclientdata/allgamedata', timeout=.35) as r:
             g = json.loads(r.read().decode('utf-8'))
     except Exception:
         return None
-    ap = g['activePlayer']
-    me = next((p for p in g['allPlayers'] if p['riotId'] == ap['riotId']), None)
+    if not isinstance(g, dict):
+        return None
+    ap = g.get('activePlayer')
+    all_players = g.get('allPlayers')
+    game_data = g.get('gameData')
+    if not isinstance(ap, dict) or not isinstance(all_players, list) or not isinstance(game_data, dict):
+        return None
+    ap_ids = _player_identities(ap)
+    if not ap_ids:
+        return None
+    me = next((p for p in all_players if isinstance(p, dict) and (_player_identities(p) & ap_ids)), None)
     if not me:
         return None
-    return {'gt': round(g['gameData']['gameTime']), 'lv': me['level'], 'dead': me['isDead'], 'resp': round(me['respawnTimer'], 1),
-            'gameMode':g['gameData'].get('gameMode'),'champion':me.get('rawChampionName') or me.get('championName')}
+    try:
+        return {
+            'gt': round(game_data['gameTime']),
+            'lv': me['level'],
+            'dead': me['isDead'],
+            'resp': round(me['respawnTimer'], 1),
+            'gameMode': game_data.get('gameMode'),
+            'champion': me.get('rawChampionName') or me.get('championName'),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def log(rec):

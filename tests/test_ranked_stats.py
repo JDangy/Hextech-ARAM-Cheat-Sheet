@@ -652,7 +652,8 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
                     raise urllib.error.URLError(TimeoutError('transient'))
                 return _Resp(st, body)
 
-        # P1-2: 403 and 2 consecutive TimeoutErrors trigger throttled _rediscover_credentials
+        # P1-2 / P2-2: HTTP 403 (CN privacy hidden) must NOT trigger _rediscover_credentials;
+        # only HTTP 401 and 2 consecutive TimeoutErrors trigger throttled _rediscover_credentials.
         now = [100.0]
         rediscovers = []
         creds = [('12345', 'old-tok')]
@@ -667,6 +668,7 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
             port_token_fn=port_token_fn,
             opener=_SeqOpener([
                 (403, None),
+                (401, None),
                 (200, {'ok': 1}),
                 TimeoutError('t1'),
                 TimeoutError('t2'),
@@ -676,6 +678,10 @@ class RankedLoadingNativeUiTests(unittest.TestCase):
             sleep=lambda s: None,
             jitter_range=(0.0, 0.0),
         )
+        st403, body403 = cli._local_get_json('/lol-ranked/v1/ranked-stats/private-puuid')
+        self.assertEqual((st403, body403), (403, None))
+        self.assertEqual(len(rediscovers), 0)
+
         st, body = cli._local_get_json('/lol-summoner/v1/current-summoner')
         self.assertEqual((st, body), (200, {'ok': 1}))
         self.assertEqual(len(rediscovers), 1)

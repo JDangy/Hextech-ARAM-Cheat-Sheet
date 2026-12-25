@@ -536,6 +536,35 @@ def _compact_cd_num(value: Any) -> int | float | None:
     return int(round(rounded)) if abs(rounded - round(rounded)) < 1e-6 else rounded
 
 
+# Explicit fallback base R cooldowns for champions where Riot DataDragon
+# championFull.json reports [0, 0, 0] despite having a real long ultimate cooldown.
+# (Excludes genuine fury/form-swap ults such as Shyvana 102.)
+ULT_COOLDOWN_FALLBACKS: dict[int, tuple[int | float, ...]] = {
+    223: (120, 100, 80),  # Tahm Kench (Devour R)
+}
+
+
+def apply_ult_cooldown_fallbacks(
+    ult_cooldowns: dict[str, list[int | float]] | None,
+) -> dict[str, list[int | float]]:
+    """Patch known DDragon all-zero ultimate cooldown defects (e.g. Tahm Kench 223)."""
+    out: dict[str, list[int | float]] = {}
+    if isinstance(ult_cooldowns, dict):
+        for k, vals in ult_cooldowns.items():
+            cid = _positive_int(k)
+            if cid is not None and isinstance(vals, list) and vals:
+                out[str(cid)] = list(vals)
+    for cid, fallback_cds in ULT_COOLDOWN_FALLBACKS.items():
+        key = str(cid)
+        cur = out.get(key)
+        if not cur or all(
+            (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) <= 0.0)
+            for v in cur
+        ):
+            out[key] = list(fallback_cds)
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
 def extract_champion_ult_cooldowns(ddragon_champ_full: Any) -> dict[str, list[int | float]]:
     """Extract `{str(champId): [cd6, cd11, cd16]}` from DataDragon `championFull.json` (`spells[3].cooldown`)."""
     out: dict[str, list[int | float]] = {}
@@ -565,7 +594,9 @@ def extract_champion_ult_cooldowns(ddragon_champ_full: Any) -> dict[str, list[in
             while len(parsed) < 3:
                 parsed.append(parsed[-1])
             out[str(cid)] = parsed[:3]
-    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+    if out:
+        return apply_ult_cooldown_fallbacks(out)
+    return {}
 
 
 BOT_SYNERGY_MIN_GAMES = 30
@@ -887,6 +918,7 @@ def build_insights_snapshot(
     item_ability_haste: dict[str, int] | None = None,
     item_ultimate_haste: dict[str, int] | None = None,
     item_summoner_haste: dict[str, int] | None = None,
+    champion_names: dict[str, dict[str, Any]] | None = None,
     patch: str = '',
     generated_at: str | None = None,
 ) -> dict[str, Any]:
@@ -947,13 +979,30 @@ def build_insights_snapshot(
     if ally_syn_out or ally_synergies is not None:
         out['allySynergies'] = ally_syn_out
     if ult_cooldowns is not None:
-        out['ultCooldowns'] = dict(sorted(ult_cooldowns.items(), key=lambda kv: int(kv[0])))
+        out['ultCooldowns'] = apply_ult_cooldown_fallbacks(ult_cooldowns) if ult_cooldowns else {}
     if item_ability_haste is not None:
         out['itemAbilityHaste'] = dict(sorted(item_ability_haste.items(), key=lambda kv: int(kv[0])))
     if item_ultimate_haste is not None:
         out['itemUltimateHaste'] = dict(sorted(item_ultimate_haste.items(), key=lambda kv: int(kv[0])))
     if item_summoner_haste is not None:
         out['itemSummonerHaste'] = dict(sorted(item_summoner_haste.items(), key=lambda kv: int(kv[0])))
+    if champion_names:
+        cleaned_names: dict[str, dict[str, str]] = {}
+        for k, meta in champion_names.items():
+            cid = _positive_int(k)
+            if cid is None or not isinstance(meta, dict):
+                continue
+            entry: dict[str, str] = {}
+            alias = str(meta.get('alias') or '').strip()
+            zh = str(meta.get('zh') or '').strip()
+            if alias:
+                entry['alias'] = alias
+            if zh:
+                entry['zh'] = zh
+            if entry:
+                cleaned_names[str(cid)] = entry
+        if cleaned_names:
+            out['championNames'] = dict(sorted(cleaned_names.items(), key=lambda kv: int(kv[0])))
     return out
 
 
@@ -1107,6 +1156,43 @@ def get_ult_cooldowns(snapshot: dict[str, Any] | None = None) -> dict[int, tuple
             cleaned = tuple(float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0)
             if cleaned:
                 out[cid] = cleaned
+    for cid, fallback_cds in ULT_COOLDOWN_FALLBACKS.items():
+        cur = out.get(cid)
+        if cur is None or all(v <= 0.0 for v in cur):
+            out[cid] = tuple(float(v) for v in fallback_cds)
+    return out
+
+
+def get_champion_name_table(snapshot: dict[str, Any] | None = None) -> dict[int, dict[str, str]]:
+    """Return `{champId: {'alias': ..., 'zh': ...}}` from ranked-insights snapshot metadata."""
+    snap = snapshot if snapshot is not None else load_insights_snapshot()
+    if not isinstance(snap, dict):
+        return {}
+    out: dict[int, dict[str, str]] = {}
+    raw_names = snap.get('championNames')
+    if isinstance(raw_names, dict):
+        for k, meta in raw_names.items():
+            cid = _positive_int(k)
+            if cid is None or not isinstance(meta, dict):
+                continue
+            alias = str(meta.get('alias') or meta.get('en') or '').strip()
+            zh = str(meta.get('zh') or meta.get('name') or '').strip()
+            if alias or zh:
+                out[cid] = {'alias': alias, 'zh': zh}
+    champs = snap.get('champions')
+    if isinstance(champs, dict):
+        for k, meta in champs.items():
+            cid = _positive_int(k)
+            if cid is None or not isinstance(meta, dict):
+                continue
+            alias = str(meta.get('alias') or meta.get('en') or '').strip()
+            zh = str(meta.get('zh') or meta.get('name') or '').strip()
+            if alias or zh:
+                cur = out.setdefault(cid, {'alias': '', 'zh': ''})
+                if alias and not cur['alias']:
+                    cur['alias'] = alias
+                if zh and not cur['zh']:
+                    cur['zh'] = zh
     return out
 
 

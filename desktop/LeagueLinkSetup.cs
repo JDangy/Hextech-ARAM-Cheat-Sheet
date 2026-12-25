@@ -72,23 +72,29 @@ internal static partial class LeagueAutoStart {
     static void UpdateShortcut(string folder,string installed,bool desktop,bool create) {
         if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return;
         string path=Path.Combine(folder,ShortcutName+".lnk");
+        if (Directory.Exists(path)) return;
         bool exists=File.Exists(path);
-        if (Directory.Exists(path) || (!exists && !create)) return;
-        dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
-        if (!exists && !desktop) {
-            foreach (var old in new[] {
-                new[] { PreviousShortcutName + ".lnk", PreviousShortcutName },
-                new[] { "海克斯符文助手.lnk", LegacyDescription }
-            }) {
+        dynamic shell=null;
+        if (!exists) {
+            var legacyCandidates = desktop
+                ? new[] { new[] { PreviousShortcutName + ".lnk", PreviousShortcutName } }
+                : new[] {
+                    new[] { PreviousShortcutName + ".lnk", PreviousShortcutName },
+                    new[] { "海克斯符文助手.lnk", LegacyDescription }
+                };
+            foreach (var old in legacyCandidates) {
                 string legacy=Path.Combine(folder,old[0]);
-                if (File.Exists(legacy) && (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)==0
-                    && OwnedShortcut(shell.CreateShortcut(legacy),old[1],installed)) {
+                if (!File.Exists(legacy) || (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)!=0) continue;
+                if (shell==null) shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+                if (OwnedShortcut(shell.CreateShortcut(legacy),old[1],installed)) {
                     File.Move(legacy,path);
                     exists=true;
                     break;
                 }
             }
         }
+        if (!exists && !create) return;
+        if (shell==null) shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
         if (exists && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return;
         string temp=exists ? null : Path.Combine(folder,Guid.NewGuid().ToString("N")+".lnk");
         try {

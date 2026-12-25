@@ -675,6 +675,33 @@ def _normalize_pos(pos: Any) -> str | None:
     return None
 
 
+def order_team_players_by_lane(
+    players: list[dict[str, Any]],
+    *,
+    lane_map: dict[int, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Stably order up to 5 team players by canonical lane (TOP -> JUNGLE -> MID -> BOTTOM -> SUPPORT).
+
+    Prefers authoritative `lane_map[championId]` when supplied, falling back to `player['position']`.
+    Missing or duplicate lanes stably preserve their original relative order.
+    """
+    valid = [p for p in (players or ()) if isinstance(p, dict)][:5]
+    if len(valid) <= 1:
+        return list(valid)
+
+    def _effective_lane(player: dict[str, Any]) -> str | None:
+        cid = player.get('championId')
+        if isinstance(lane_map, dict) and type(cid) is int and cid > 0:
+            mapped = _normalize_pos(lane_map.get(cid))
+            if mapped is not None:
+                return mapped
+        return _normalize_pos(player.get('position'))
+
+    indexed = list(enumerate(valid))
+    indexed.sort(key=lambda pair: (_LANE_ORDER.get(_effective_lane(pair[1]) or '', 99), pair[0]))
+    return [player for _, player in indexed]
+
+
 def _find_lane_opponent(
     player: dict[str, Any] | None,
     opponents: list[dict[str, Any]],
@@ -1086,6 +1113,9 @@ def render_tab_ranked_board(
         return None
     from ranked_insights import format_gold_compact
 
+    team_one = order_team_players_by_lane(team_one)
+    team_two = order_team_players_by_lane(team_two)
+
     has_gold = bool(
         isinstance(item_gold, dict)
         and (item_gold.get('byChampionId') or item_gold.get('orderTotal') or item_gold.get('chaosTotal'))
@@ -1263,7 +1293,7 @@ def render_tab_ranked_board(
 
         # --- BLUE SIDE (Left -> Right converging toward center axis) ---
         blue_g: int | None = None
-        opp_for_blue = _find_lane_opponent(p_blue, team_two, idx) if p_blue is not None else None
+        opp_for_blue = p_red if p_red is not None else (_find_lane_opponent(p_blue, team_two, idx) if p_blue is not None else None)
         opp_blue_g = _player_visible_gold(opp_for_blue, 'CHAOS', item_gold) if has_gold else None
 
         if p_blue is not None:
@@ -1370,7 +1400,7 @@ def render_tab_ranked_board(
 
         # --- RED SIDE (Exact Mirror: Center Axis -> Right) ---
         red_g: int | None = None
-        opp_for_red = _find_lane_opponent(p_red, team_one, idx) if p_red is not None else None
+        opp_for_red = p_blue if p_blue is not None else (_find_lane_opponent(p_red, team_one, idx) if p_red is not None else None)
         opp_red_g = _player_visible_gold(opp_for_red, 'ORDER', item_gold) if has_gold else None
 
         if p_red is not None:
@@ -1478,15 +1508,8 @@ def render_tab_ranked_board(
 
         # --- CENTER AXIS: Per-Lane Equipment Gold Diff (`◀ +1.2k` / `+0.4k ▶` / `—`) ---
         if has_gold and blue_g is not None and red_g is not None:
-            # Prefer direct row pair when lanes match; otherwise compare blue vs lane opponent
-            pair_red_g = red_g
-            if (p_blue is not None and p_red is not None
-                    and _normalize_pos(p_blue.get('position'))
-                    and _normalize_pos(p_red.get('position'))
-                    and _normalize_pos(p_blue.get('position')) != _normalize_pos(p_red.get('position'))
-                    and opp_blue_g is not None):
-                pair_red_g = opp_blue_g
-            lane_diff = blue_g - pair_red_g
+            # Both teams are canonically lane-ordered, so row `idx` always pairs left vs right consistently.
+            lane_diff = blue_g - red_g
             if lane_diff >= 200:
                 strong = lane_diff >= 1000
                 d_txt = _format_gold_diff_compact(lane_diff)

@@ -1068,7 +1068,7 @@ class LocalRankedClient:
                     if code == 429:
                         self._note_rate_limit()
                         return code, None
-                    if code in (401, 403) and not live_api and attempt == 0:
+                    if code == 401 and not live_api and attempt == 0:
                         refreshed = self._rediscover_credentials(creds)
                         if refreshed:
                             creds = refreshed
@@ -1469,11 +1469,16 @@ class RankedStatsService:
         self._live_fetched_at: float = 0.0
         self._live_playerlist: list[dict[str, Any]] | None = None
         self._live_item_gold: dict[str, Any] | None = None
+        self._generation: int = 0
 
     def reset(self) -> None:
         with self._lock:
+            self._generation += 1
             self._active_key = None
             self._snapshot = None
+            self._in_flight = False
+            self._last_requested_at = 0.0
+            self._live_in_flight = False
             self._live_playerlist = None
             self._live_item_gold = None
             self._live_fetched_at = 0.0
@@ -1503,6 +1508,7 @@ class RankedStatsService:
                 return self._live_item_gold
             self._live_in_flight = True
             self._live_fetched_at = now
+            gen = self._generation
 
         def _work() -> None:
             playerlist = None
@@ -1516,6 +1522,8 @@ class RankedStatsService:
                 playerlist = None
                 gold_summary = None
             with self._lock:
+                if gen != self._generation:
+                    return
                 self._live_in_flight = False
                 if playerlist is not None:
                     self._live_playerlist = playerlist
@@ -1537,20 +1545,25 @@ class RankedStatsService:
         anonymous: bool | None = None,
         min_interval: float = 2.5,
     ) -> dict[str, Any] | None:
-        if anonymous is True:
-            with self._lock:
-                self._active_key = ('champ_select', queue_id, signature)
-                self._snapshot = {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}
-                return self._snapshot
         key = ('champ_select', queue_id, signature)
         now = time.monotonic()
         with self._lock:
+            # Entering or staying in champ_select invalidates any previous match's 2999 live caches.
+            if self._live_playerlist is not None or self._live_item_gold is not None:
+                self._live_playerlist = None
+                self._live_item_gold = None
+                self._live_fetched_at = 0.0
+            if anonymous is True:
+                self._active_key = key
+                self._snapshot = {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}
+                return self._snapshot
             if self._active_key == key and self._snapshot is not None:
                 return self._snapshot
             if self._in_flight or now - self._last_requested_at < min_interval:
-                return self._snapshot if self._active_key and self._active_key[0] == 'champ_select' else None
+                return None
             self._in_flight = True
             self._last_requested_at = now
+            gen = self._generation
 
         def _work() -> None:
             try:
@@ -1558,6 +1571,8 @@ class RankedStatsService:
             except Exception:
                 data = None
             with self._lock:
+                if gen != self._generation:
+                    return
                 self._in_flight = False
                 # B3: Only lock _active_key when we obtained a valid non-empty roster (or explicit anonymity).
                 # Empty allies / transient LCU failure remains retryable after min_interval.
@@ -1566,7 +1581,8 @@ class RankedStatsService:
                     self._snapshot = data
 
         self._executor.submit(_work)
-        return self.current()
+        with self._lock:
+            return self._snapshot if self._active_key == key else None
 
     def request_match(self, signature: Any, *, self_champion_id: int | None = None, min_interval: float = 4.0) -> dict[str, Any] | None:
         key = ('match', signature)
@@ -1575,9 +1591,10 @@ class RankedStatsService:
             if self._active_key == key and self._snapshot is not None:
                 return self._snapshot
             if self._in_flight or now - self._last_requested_at < min_interval:
-                return self._snapshot if self._active_key and self._active_key[0] == 'match' else None
+                return None
             self._in_flight = True
             self._last_requested_at = now
+            gen = self._generation
 
         def _work() -> None:
             try:
@@ -1585,6 +1602,8 @@ class RankedStatsService:
             except Exception:
                 data = None
             with self._lock:
+                if gen != self._generation:
+                    return
                 self._in_flight = False
                 # B3: Only lock _active_key when we obtained at least one non-empty team.
                 # Empty rosters during GameStart transitions retry cleanly after min_interval.
@@ -1593,4 +1612,5 @@ class RankedStatsService:
                     self._snapshot = data
 
         self._executor.submit(_work)
-        return self.current()
+        with self._lock:
+            return self._snapshot if self._active_key == key else None

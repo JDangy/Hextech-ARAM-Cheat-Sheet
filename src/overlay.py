@@ -274,6 +274,16 @@ def _is_non_kiwi_match_event(ev):
     return False
 
 
+def _aram_hotkey_allowed(capture_dormant, state):
+    """Disable ARAM gameplay/paging hotkeys whenever in Ranked or non-KIWI dormant mode."""
+    return not capture_dormant and not _is_ranked_event(state)
+
+
+def _should_skip_strategy_build(mode, state):
+    """Skip synchronous `node advise.js` subprocess in Ranked ChampSelect and Loading."""
+    return mode in ('loading', 'champ_select') and _is_ranked_event(state)
+
+
 class Shower:
     # Direct previews use the foreground. The live loop binds one verified owner per frame.
     frame_target = _UNBOUND
@@ -768,6 +778,11 @@ class Shower:
             from ranked_stats import RankedStatsService
             svc = self.ranked_stats = RankedStatsService()
         return svc
+
+    def reset_ranked_stats(self):
+        svc = getattr(self, 'ranked_stats', None)
+        if svc is not None:
+            svc.reset()
 
     def _ranked_ledger_service(self):
         svc = getattr(self, 'ranked_ledger', None)
@@ -1592,9 +1607,11 @@ class Shower:
         work_area = self._cached_work_area(mon)
         work_rect = (work_area['left'], work_area['top'], work_area['width'], work_area['height'])
         mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        from ranked_data_updater import cache_revision as ranked_data_revision
+
         hover_raw = getattr(self, 'ranked_bp_rune_hover', None)
         hover_dot = hover_raw if isinstance(hover_raw, int) else None
-        runes_key = (target, mon_rect, work_rect, champ_id, lane, idx, len(pages), hover_dot)
+        runes_key = (target, mon_rect, work_rect, champ_id, lane, idx, len(pages), hover_dot, ranked_data_revision())
 
         panel = getattr(self, 'ranked_bp_runes', None)
         panel_ready = panel is not None and (
@@ -1666,6 +1683,7 @@ class Shower:
             self.hide_ranked_bp_runes(reset_selection=True)
             self.hide_ranked_bp_picks()
             self._ranked_bp_eval_cache = None
+            self.reset_ranked_stats()
         self.ranked_bp_session_sig = session_sig
 
         # Automatically prune overrides whose slot unlocked or swapped championId.
@@ -1833,6 +1851,7 @@ class Shower:
             tuple((s.get('slot'), s.get('championId'), s.get('locked'))
                   for s in bp.get('theirTeam') or ()),
             stats_sig, manual_sig, open_sig, hover_btn, personal_matchup_sig,
+            ranked_data_revision(),
         )
         panels_need_restore = any(
             getattr(panel, 'desired', False)
@@ -2084,8 +2103,10 @@ class Shower:
             )
             for r in enemy_rows
         )
+        from ranked_data_updater import cache_revision as ranked_data_revision
+
         tick_sig = sw.render_tick_signature(game_time=gt, mono=mono_now)
-        key = (owner.target_hwnd, tuple(rect), dock_side, rows_sig, tick_sig, hover_action)
+        key = (owner.target_hwnd, tuple(rect), dock_side, rows_sig, tick_sig, hover_action, ranked_data_revision())
         tab_panel = getattr(self, 'ranked_tab_panel', None)
         if not clicked and key == getattr(self, 'ranked_tab_timers_key', None) and panel is not None and panel.visible:
             if tab_panel is not None and tab_panel.visible and getattr(tab_panel, 'hwnd', None):
@@ -2120,8 +2141,9 @@ class Shower:
             self.ranked_tab_timers_key = None
 
     def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True):
+        from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import apply_authoritative_lanes_to_teams
-        from ranked_stats_views import render_tab_ranked_board
+        from ranked_stats_views import order_team_players_by_lane, render_tab_ranked_board
 
         if (not focused or not tab_held or not fresh
                 or not getattr(self.settings, 'ranked_stats_enabled', True)
@@ -2144,6 +2166,14 @@ class Shower:
         team_one, team_two = apply_authoritative_lanes_to_teams(
             snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
         )
+        team_one = order_team_players_by_lane(
+            team_one,
+            lane_map=resolved.get('teamOneLanesByChamp') if isinstance(resolved, dict) else None,
+        )
+        team_two = order_team_players_by_lane(
+            team_two,
+            lane_map=resolved.get('teamTwoLanesByChamp') if isinstance(resolved, dict) else None,
+        )
         if not team_one and not team_two:
             return
         stats_sig = tuple(
@@ -2158,7 +2188,7 @@ class Shower:
              tuple(sorted((item_gold.get('byChampionId') or {}).items())))
             if isinstance(item_gold, dict) else None
         )
-        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig)
+        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, ranked_data_revision())
         panel = getattr(self, 'ranked_tab_panel', None)
         if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
             rendered = render_tab_ranked_board(
@@ -2187,6 +2217,7 @@ class Shower:
 
     def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
         """Show compact solo 1v1 or bot-duo panoramic matchup card ONLY while holding `~` in Ranked."""
+        from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import build_ranked_matchup_card
         from ranked_matchup_overlay import render_matchup_card
 
@@ -2213,14 +2244,16 @@ class Shower:
         my_lane = resolved.get('myLane')
         allies_by_lane = resolved.get('alliesByLane') or {}
         enemies_by_lane = resolved.get('enemiesByLane') or {}
+        data_rev = ranked_data_revision()
         if my_lane in ('bottom', 'utility'):
             key = (
                 owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
                 allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
                 enemies_by_lane.get('bottom'), enemies_by_lane.get('utility'),
+                data_rev,
             )
         else:
-            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane)
+            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane, data_rev)
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
@@ -2968,6 +3001,7 @@ def main():
                     sh.ranked_bp_final_lanes = None
                     sh.ranked_loading_roster_cache = None
                     sh.clear_ranked_stopwatch()
+                    sh.reset_ranked_stats()
                     status_badge.ended_at = now
             for event in state_tail.read():
                 policy.update_state(event, now)
@@ -2984,6 +3018,10 @@ def main():
                 if state_kind != last_state:
                     if {state_kind, last_state} != {'loading', 'waiting'}:
                         state_visit += 1
+                    if state_kind in ('offline', 'champ_select'):
+                        sh.reset_ranked_stats()
+                    if state_kind == 'offline':
+                        sh.ranked_bp_final_lanes = None
                     if last_state == 'champ_select' and sh.mode == 'draft':
                         sh.hide()
                     last_state = state_kind
@@ -3056,8 +3094,11 @@ def main():
             if not live_route or not focused or policy.suppressed:
                 guide.invalidate_tab()
             status_badge.set_route(guide.status_route() if live_route else None)
-            status_badge.update(target, policy, now, mode_allowed, focused=focused,
-                                progress=guide.progress if live_route and not tab_down and not policy.pick else None)
+            status_badge.update(
+                target, policy, now, mode_allowed, focused=focused,
+                progress=guide.progress if live_route and not tab_down and not policy.pick else None,
+                show_entry=(policy.state.get('gameMode') == 'KIWI' and not capture_dormant),
+            )
             book_open = guide.book.poll(
                 guide, live_route and focused and not policy.suppressed, key_state, tab_down,
                 status_badge.take_book_click(), tab_switch=settings.tab_strip_enabled)
@@ -3078,7 +3119,10 @@ def main():
                 else:
                     sh.hide_ranked_tab()
                     sh.hide_ranked_matchup()
-            if focused and not tab_down:
+            aram_hotkey_ok = _aram_hotkey_allowed(capture_dormant, policy.state)
+            if not aram_hotkey_ok and policy.manual:
+                policy.manual = False
+            if focused and not tab_down and aram_hotkey_ok:
                 registered = hotkey.sync(True, p.hwnd)
                 paging=(sh.mode=='strategy' or
                         (sh.mode=='draft' and settings.draft_team_enabled
@@ -3107,10 +3151,10 @@ def main():
                 previous_page.sync(False)
                 next_page.sync(False)
                 hotkey_logged = False
-                if tab_down:
+                if target and (tab_down or not aram_hotkey_ok):
                     p.take_hotkey()
                     p.take_navigation()
-                else:
+                if not tab_down:
                     last_tab = False
             if not target:
                 if sh.mode:
@@ -3127,7 +3171,7 @@ def main():
             if (current_pick or (policy.state.get('state')=='death' and now-policy.state_at<=policy.STATE_TTL)) and policy.manual:
                 policy.manual=False
             mode = policy.choose(now)
-            if capture_dormant and mode in ('pick', 'recognizing'):
+            if (capture_dormant or _is_ranked_event(policy.state)) and mode in ('pick', 'recognizing', 'strategy'):
                 mode = None
             is_ranked_loading = _is_ranked_event(policy.state)
             if mode == 'loading' and ((is_ranked_loading and not settings.ranked_stats_enabled)
@@ -3268,7 +3312,10 @@ def main():
                                                    event.get('offerId'), event.get('slots') or ()))
                         shown = sh.show(event, retry_footer=frame_retry_due, resume_choice_entry=resume_choice_entry)
                 else:
-                    event = st_mod.build_strategy_event(policy.state)
+                    if _should_skip_strategy_build(mode, policy.state):
+                        event = dict(policy.state)
+                    else:
+                        event = st_mod.build_strategy_event(policy.state)
                     event['headliner']=policy.headliner
                     event['hotkeyLabel'] = hotkey.label
                     event['pageIndex']=page_index

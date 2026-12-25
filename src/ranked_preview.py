@@ -939,7 +939,11 @@ class RankedPreviewController:
             build_enemy_stopwatch_rows,
             resolve_enemy_side,
         )
-        from ranked_stats_views import render_tab_ranked_board, render_tab_stopwatch_strip
+        from ranked_stats_views import (
+            order_team_players_by_lane,
+            render_tab_ranked_board,
+            render_tab_stopwatch_strip,
+        )
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
                            'loading_top', 'loading_bot'))
@@ -947,12 +951,14 @@ class RankedPreviewController:
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
         key = ('ingame', rect)
         snap = build_preview_loading_snapshot()
+        team_one = order_team_players_by_lane(snap['teamOne'])
+        team_two = order_team_players_by_lane(snap['teamTwo'])
         width, height = mon['width'], mon['height']
 
         if force or key != self._render_key or self.ingame_tab is None or not getattr(self.ingame_tab, 'visible', False):
             tab_bottom = 0
             tab_rendered = render_tab_ranked_board(
-                snap['teamOne'], snap['teamTwo'], width, height,
+                team_one, team_two, width, height,
                 queue_id=snap['queueId'], item_gold=snap['itemGold'],
             )
             if tab_rendered is not None:
@@ -998,9 +1004,9 @@ class RankedPreviewController:
             sw.set_timer_for_preview(3, 'D', 18.0, 300.0, game_time=900.0, mono=now_mono)
         sw = self._ingame_stopwatch
         enemy_key, enemy_live_team, dock_side = resolve_enemy_side(
-            snap['teamOne'], snap['teamTwo'], my_champion_id=snap['myChampionId'],
+            team_one, team_two, my_champion_id=snap['myChampionId'],
         )
-        enemy_team = snap['teamTwo'] if enemy_key == 'teamTwo' else snap['teamOne']
+        enemy_team = team_two if enemy_key == 'teamTwo' else team_one
         rows = build_enemy_stopwatch_rows(enemy_team, None, enemy_live_team=enemy_live_team, game_time=900.0)
 
         clicked = False

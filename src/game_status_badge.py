@@ -287,7 +287,7 @@ class GameStatusBadge:
             panel.show_image(image, persistent=True)
         return key
 
-    def update(self, target, policy, now, allowed, *, focused=True, progress=None):
+    def update(self, target, policy, now, allowed, *, focused=True, progress=None, show_entry=None):
         self.entry_enabled = False
         label = match_status(policy, now)
         if not allowed or label == '加载中' or (target and target[2] != 'game'):
@@ -307,12 +307,28 @@ class GameStatusBadge:
         live = (policy.state.get('state') in ('in_game','death')
                 and now - policy.state_at <= policy.STATE_TTL
                 and (not self.ended_at or policy.state_at > self.ended_at))
+        if show_entry is None:
+            state_mode = policy.state.get('gameMode')
+            is_ranked_queue = policy.state.get('queueId') in (420, 440)
+            entry_visible = not is_ranked_queue and state_mode in (None, '', 'KIWI')
+        else:
+            entry_visible = bool(show_entry)
         rune_id = self.route[1] if live and self.route else None
         if not self.panel:
             from win_overlay import Panel
             self.panel = Panel({}, over_game=True, decorative=True)
-            self.entry_panel = Panel({}, over_game=True, decorative=True)
+            if entry_visible:
+                self.entry_panel = Panel({}, over_game=True, decorative=True)
         self.key = self._paint(self.panel, self.key, target, bounds, label, 'score', focused)
+        if not entry_visible:
+            self._completion = None
+            if self.entry_panel and self.entry_panel.desired:
+                self.entry_panel.hide()
+            self.entry_key = None
+            return
+        if not self.entry_panel:
+            from win_overlay import Panel
+            self.entry_panel = Panel({}, over_game=True, decorative=True)
         # A valid route set may still be in auto mode with no rune selected.
         self.entry_enabled = bool(live and focused and self.route is not None
                                   and policy.state.get('gameMode') == 'KIWI' and not policy.suppressed)

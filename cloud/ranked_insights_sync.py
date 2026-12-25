@@ -52,6 +52,7 @@ from ranked_counter_sync import (
 from ranked_insights import (
     ALLY_SYNERGY_MIN_GAMES,
     BOT_SYNERGY_MIN_GAMES,
+    apply_ult_cooldown_fallbacks,
     build_insights_snapshot,
     classify_champion_tags,
     extract_champion_ult_cooldowns,
@@ -111,7 +112,7 @@ def _fetch_ult_cooldowns(http: PoliteHttpFetcher, dd_version: str) -> dict[str, 
     if not raw:
         return {}
     try:
-        return extract_champion_ult_cooldowns(json.loads(raw))
+        return apply_ult_cooldown_fallbacks(extract_champion_ult_cooldowns(json.loads(raw)))
     except (ValueError, TypeError):
         return {}
 
@@ -457,7 +458,9 @@ def refresh_stopwatch_tables_in_snapshot(
     dd_ver = _fetch_ddragon_latest_version(http)
     ult_cds = _fetch_ult_cooldowns(http, dd_ver)
     if ult_cds:
-        doc['ultCooldowns'] = ult_cds
+        doc['ultCooldowns'] = apply_ult_cooldown_fallbacks(ult_cds)
+    elif isinstance(doc.get('ultCooldowns'), dict):
+        doc['ultCooldowns'] = apply_ult_cooldown_fallbacks(doc['ultCooldowns'])
     icon_stats = (
         sync_standard_spell_icons(spells_dir, dd_version=dd_ver, http=http, force=force_icons)
         if spells_dir is not None else {'downloaded': 0, 'skipped': 0, 'failed': 0}

@@ -993,6 +993,8 @@ class RankedLedgerService:
         timeline_recent_limit: int = DEFAULT_TIMELINE_RECENT_LIMIT,
         polite_delay_range: tuple[float, float] = DEFAULT_POLITE_DELAY_RANGE,
         window_games: int = DEFAULT_WINDOW_GAMES,
+        endgame_retry_interval: float = 6.0,
+        endgame_max_attempts: int = 3,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ):
@@ -1010,6 +1012,8 @@ class RankedLedgerService:
         self.timeline_recent_limit = max(0, int(timeline_recent_limit))
         self.polite_delay_range = (max(0.0, float(polite_delay_range[0])), max(0.0, float(polite_delay_range[1])))
         self.window_games = max(10, int(window_games))
+        self.endgame_retry_interval = max(0.0, float(endgame_retry_interval))
+        self.endgame_max_attempts = max(1, int(endgame_max_attempts))
         self._clock = clock
         self._sleep = sleep_fn
 
@@ -1025,6 +1029,9 @@ class RankedLedgerService:
         self._in_flight: bool = False
         self._last_backfill_at: float = float('-inf')
         self._endgame_synced: bool = False
+        self._endgame_attempts: int = 0
+        self._endgame_last_phase: str | None = None
+        self._endgame_last_at: float = float('-inf')
         self._puuid_probed_at: float = float('-inf')
 
     def _lcu_client(self) -> Any:
@@ -1470,6 +1477,10 @@ class RankedLedgerService:
         finally:
             with self._lock:
                 self._in_flight = False
+                if mode == 'endgame':
+                    self._endgame_last_at = self._clock()
+                    if inserted > 0 or self._endgame_attempts >= self.endgame_max_attempts:
+                        self._endgame_synced = True
 
     def on_phase_update(self, phase: str | None, *, enabled: bool = True, wait: bool = False) -> str:
         """React to LCU gameflow phase transitions with strict zero-in-game-I/O guarantees.
@@ -1481,6 +1492,9 @@ class RankedLedgerService:
             self._current_phase = phase
             if not is_endgame_phase(phase):
                 self._endgame_synced = False
+                self._endgame_attempts = 0
+                self._endgame_last_phase = None
+                self._endgame_last_at = float('-inf')
             if not enabled:
                 return 'skipped_disabled'
             if not is_write_phase_allowed(phase):
@@ -1490,9 +1504,24 @@ class RankedLedgerService:
 
             now = self._clock()
             if is_endgame_phase(phase):
-                if self._endgame_synced:
+                if self._endgame_synced or self._endgame_attempts >= self.endgame_max_attempts:
                     return 'noop'
-                self._endgame_synced = True
+                # Allow immediate retry when transitioning PreEndOfGame -> EndOfGame after 0 inserts,
+                # or retry after cooldown (6s) within endgame up to endgame_max_attempts.
+                phase_escalated = (
+                    self._endgame_attempts > 0
+                    and self._endgame_last_phase == 'PreEndOfGame'
+                    and phase == 'EndOfGame'
+                )
+                cooldown_elapsed = (
+                    self._endgame_attempts == 0
+                    or (now - self._endgame_last_at) >= self.endgame_retry_interval
+                )
+                if not phase_escalated and not cooldown_elapsed:
+                    return 'noop'
+                self._endgame_attempts += 1
+                self._endgame_last_phase = phase
+                self._endgame_last_at = now
                 self._in_flight = True
                 mode = 'endgame'
                 max_games = 5

@@ -270,6 +270,8 @@ def ultimate_slot_spec(
 
     ult_table = ri.get_ult_cooldowns(snapshot=snapshot)
     cds = ult_table.get(cid)
+    if (not cds or all(float(v) <= 0.0 for v in cds)) and cid in ri.ULT_COOLDOWN_FALLBACKS:
+        cds = tuple(float(v) for v in ri.ULT_COOLDOWN_FALLBACKS[cid])
     if cid in SHORT_OR_RESET_ULT_CHAMPION_IDS or not cds:
         return {
             'status': 'disabled_short_ult',

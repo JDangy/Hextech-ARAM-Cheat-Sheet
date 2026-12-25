@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -174,7 +175,15 @@ def _now_iso_utc(now_utc: datetime | None = None) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    max_attempts: int = 8,
+    base_delay: float = 0.025,
+    max_delay: float = 0.10,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
@@ -183,7 +192,22 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as err:
+                winerr = getattr(err, 'winerror', None)
+                retryable = (
+                    isinstance(err, PermissionError)
+                    or winerr in (5, 32)
+                    or err.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+                )
+                if not retryable or attempt >= attempts - 1:
+                    raise
+                delay = min(float(max_delay), float(base_delay) * (1.5 ** attempt))
+                sleep(delay)
     finally:
         with contextlib.suppress(OSError):
             if tmp.exists():
@@ -879,8 +903,29 @@ def _fetch_ddragon_ult_cooldowns(fetcher: PoliteFetcher, dd_version: str) -> dic
     if not raw:
         return {}
     with contextlib.suppress(ValueError, TypeError):
-        return ri.extract_champion_ult_cooldowns(json.loads(raw))
+        return ri.apply_ult_cooldown_fallbacks(ri.extract_champion_ult_cooldowns(json.loads(raw)))
     return {}
+
+
+def _fetch_ddragon_champion_names(fetcher: PoliteFetcher, dd_version: str) -> dict[str, dict[str, str]]:
+    if not dd_version:
+        return {}
+    url = DDRAGON_CHAMPION_FULL_URL.format(version=urllib.parse.quote(dd_version))
+    raw = fetcher.get_text(url, cache_key=f'ddragon_championFull_{dd_version}.json')
+    if not raw:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    with contextlib.suppress(ValueError, TypeError):
+        doc = json.loads(raw)
+        data = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), dict) else {}
+        for entry in data.values():
+            if not isinstance(entry, dict):
+                continue
+            key_str = str(entry.get('key') or '').strip()
+            alias = str(entry.get('id') or '').strip()
+            if key_str.isdigit() and int(key_str) > 0 and alias:
+                out[key_str] = {'alias': alias}
+    return out
 
 
 def sync_missing_spell_icons(
@@ -1060,23 +1105,38 @@ def _fetch_cdragon_perks_catalog(fetcher: PoliteFetcher) -> tuple[dict[int, str]
 
 
 def _fetch_qq101_champion_ids(fetcher: PoliteFetcher) -> list[int]:
+    ids, _ = _fetch_qq101_champion_catalog(fetcher)
+    return ids
+
+
+def _fetch_qq101_champion_catalog(fetcher: PoliteFetcher) -> tuple[list[int], dict[str, dict[str, str]]]:
     text = fetcher.get_text(QQ101_CHAMPION_LIST_URL, cache_key='qq101_hero_list.json')
     if not text:
-        return []
+        return [], {}
     try:
         doc = json.loads(text)
     except ValueError:
-        return []
+        return [], {}
     heroes = doc.get('hero') if isinstance(doc, dict) else None
     if not isinstance(heroes, list):
-        return []
+        return [], {}
     ids: list[int] = []
+    names: dict[str, dict[str, str]] = {}
     for item in heroes:
         if isinstance(item, dict) and str(item.get('heroId', '')).isdigit():
             cid = int(item['heroId'])
             if cid > 0:
                 ids.append(cid)
-    return sorted(set(ids))
+                alias = str(item.get('alias') or '').strip()
+                zh = str(item.get('title') or item.get('name') or '').strip()
+                if alias or zh:
+                    entry: dict[str, str] = {}
+                    if alias:
+                        entry['alias'] = alias
+                    if zh:
+                        entry['zh'] = zh
+                    names[str(cid)] = entry
+    return sorted(set(ids)), names
 
 
 # ---------------------------------------------------------------------------
@@ -1347,6 +1407,10 @@ def _sync_ranked_data_locked(
             force=force,
         )
     except SyncPausedError as paused:
+        if paused.reason == 'user_paused':
+            with contextlib.suppress(OSError):
+                if pause_flag.exists():
+                    pause_flag.unlink()
         res = dict(
             progress_state,
             state='paused',
@@ -1425,11 +1489,13 @@ def _sync_ranked_data_locked(
             opgg_overview = rcd.parse_opgg_ranked_overview(opgg_overview_doc)
 
     completed_units = 0
-    total_units = 0
+    total_units = 100
     last_status_ts = 0.0
 
-    def _report_progress(phase_msg: str, *, force_emit: bool = False) -> None:
-        nonlocal last_status_ts
+    def _report_progress(phase_msg: str, *, pct: int | None = None, force_emit: bool = False) -> None:
+        nonlocal completed_units, last_status_ts
+        if pct is not None:
+            completed_units = max(completed_units, max(0, min(100, int(pct))))
         now_m = time.monotonic()
         if not force_emit and (now_m - last_status_ts) < 0.35:
             return
@@ -1468,13 +1534,25 @@ def _sync_ranked_data_locked(
         dd_version = _fetch_ddragon_latest_version(fetcher)
         ult_cooldowns = _fetch_ddragon_ult_cooldowns(fetcher, dd_version)
         if not ult_cooldowns and isinstance(existing_insights.get('ultCooldowns'), dict):
-            ult_cooldowns = dict(existing_insights['ultCooldowns'])
+            ult_cooldowns = ri.apply_ult_cooldown_fallbacks(dict(existing_insights['ultCooldowns']))
+
+        # Collect champion alias/zh name metadata for Route 2 fallback lookups.
+        champion_names: dict[str, dict[str, str]] = {}
+        prev_names = existing_insights.get('championNames')
+        if isinstance(prev_names, dict):
+            for k, v in prev_names.items():
+                if str(k).isdigit() and isinstance(v, dict):
+                    champion_names[str(k)] = dict(v)
+        for k, v in _fetch_ddragon_champion_names(fetcher, dd_version).items():
+            champion_names.setdefault(k, {}).update(v)
 
         # 2. Discover full champion roster.
+        qq_ids, qq_names = _fetch_qq101_champion_catalog(fetcher) if not champion_ids else ([], {})
+        for k, v in qq_names.items():
+            champion_names.setdefault(k, {}).update(v)
         if champion_ids:
             target_ids = sorted(set(int(c) for c in champion_ids if int(c) > 0))
         else:
-            qq_ids = _fetch_qq101_champion_ids(fetcher)
             existing_ids = {
                 int(k) for k in (existing_counter.get('champions') or {})
                 if str(k).isdigit() and int(k) > 0
@@ -1483,8 +1561,9 @@ def _sync_ranked_data_locked(
         if not target_ids:
             raise ValueError('Unable to discover champion roster from any source')
 
-        total_units = len(target_ids)
-        _report_progress('正在更新排位数据（0%）…', force_emit=True)
+        has_opgg_phase = bool(opgg_reachable and opgg_overview)
+        qq_phase_end = 35 if has_opgg_phase else 85
+        _report_progress('正在更新排位数据（0%）…', pct=0, force_emit=True)
 
         # 3. Single-pass QQ 101 fetch: AT MOST 1 request per champion -> feeds Counters + Runes + Insights!
         qq_counters_parsed: dict[int, dict[str, Any]] = {}
@@ -1504,6 +1583,7 @@ def _sync_ranked_data_locked(
             return cid, doc
 
         # Process in small batches so pausing stops immediately after current champion completes.
+        qq_done = 0
         batch_size = max_workers
         for offset in range(0, len(target_ids), batch_size):
             fetcher.check_paused()
@@ -1528,9 +1608,10 @@ def _sync_ranked_data_locked(
                         qq_runes_parsed[cid] = rr.parse_qq101_runes(doc, perk_to_style=perk_to_style).get('lanes') or {}
                     with contextlib.suppress(ValueError, KeyError, TypeError):
                         qq_insights_parsed[cid] = ri.parse_qq101_insights(cid, doc, min_games=min_solo_games)
-                completed_units += 1
-                pct = max(0, min(100, round(completed_units * 100 / max(1, total_units))))
-                _report_progress(f'正在更新排位数据（{pct}%）…')
+                qq_done += 1
+                pct = round(qq_done * qq_phase_end / max(1, len(target_ids)))
+                _report_progress(f'正在更新国服排位数据（{pct}%）…', pct=pct)
+        _report_progress(f'正在更新国服排位数据（{qq_phase_end}%）…', pct=qq_phase_end, force_emit=True)
 
         # 4. Single-pass OP.GG fetch per active (cid, lane): detail (runes+curve) + counters + 5-lane synergies.
         op_counters_by_cl: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -1606,6 +1687,9 @@ def _sync_ranked_data_locked(
 
                 return cid, lane, cnt_rows, runes_rows, curve, ally_syn_rows, bot_syn_rows, any_ok
 
+            op_done = 0
+            if op_tasks:
+                _report_progress('正在同步 OP.GG 分路数据（35%）…', pct=35, force_emit=True)
             for offset in range(0, len(op_tasks), batch_size):
                 fetcher.check_paused()
                 if opgg_aborted:
@@ -1633,10 +1717,14 @@ def _sync_ranked_data_locked(
                         raw_ally_synergy_rows.extend(ally_syn_rows)
                     if bot_syn_rows:
                         raw_bot_synergy_rows.extend(bot_syn_rows)
+                    op_done += 1
+                    pct = 35 + round(op_done * 50 / max(1, len(op_tasks)))
+                    _report_progress(f'正在同步 OP.GG 分路数据（{pct}%）…', pct=pct)
                 if op_success == 0 and op_consec_fail >= 12:
                     opgg_aborted = True
 
             opgg_used = (op_success > 0) and not opgg_aborted
+            _report_progress('正在整理排位数据（85%）…', pct=85, force_emit=True)
 
         # Re-check same-version dual-source protection if OP.GG failed mid-run.
         if not opgg_used and _same_version_dual_protected(local_meta, target_patch, force=force):
@@ -1657,9 +1745,10 @@ def _sync_ranked_data_locked(
             return res
 
         # 5. Comp tags: reuse existing snapshot tags; only query CDragon for newly-added champions.
+        _report_progress('正在校验英雄与图标资产（85%）…', pct=85, force_emit=True)
         existing_ins_champs = existing_insights.get('champions') or {}
         tags_by_champ: dict[int, dict[str, Any]] = {}
-        for cid in target_ids:
+        for idx_tag, cid in enumerate(target_ids, start=1):
             fetcher.check_paused()
             existing_tags = (existing_ins_champs.get(str(cid)) or {}).get('tags')
             if isinstance(existing_tags, dict) and 'damage' in existing_tags:
@@ -1671,6 +1760,8 @@ def _sync_ranked_data_locked(
                 with contextlib.suppress(ValueError, TypeError):
                     cdoc = json.loads(ctext)
             tags_by_champ[cid] = ri.classify_champion_tags(cdoc, champion_id=cid)
+            pct = 85 + round(idx_tag * 7 / max(1, len(target_ids)))
+            _report_progress(f'正在校验英雄与图标资产（{pct}%）…', pct=pct)
 
         # 6. Assemble Counters, Runes, and Insights snapshots.
         gen_iso = _now_iso_utc(now_utc)
@@ -1830,6 +1921,7 @@ def _sync_ranked_data_locked(
             item_ability_haste=item_ah or None,
             item_ultimate_haste=item_uh or None,
             item_summoner_haste=item_sh or None,
+            champion_names=champion_names or None,
             patch=target_patch,
             generated_at=gen_iso,
         )
@@ -1838,6 +1930,7 @@ def _sync_ranked_data_locked(
             insights_doc['degradedSource'] = degraded_source
 
         # 7. Strict quality validation gate — abort cleanly without touching live snapshots on failure!
+        _report_progress('正在校验排位数据包（94%）…', pct=94, force_emit=True)
         counts = validate_ranked_bundle(
             counters_doc,
             runes_doc,
@@ -1847,6 +1940,7 @@ def _sync_ranked_data_locked(
         )
 
         # 8. True incremental icon backfill (ONLY download missing perk & hero PNGs).
+        _report_progress('正在补齐增量图标（96%）…', pct=96, force_emit=True)
         needed_perks = rr.collect_referenced_perk_ids(runes_doc) | active_perk_ids
         perk_icon_stats = sync_missing_perk_icons(
             needed_perks, icon_urls, fetcher, probe_dir=probe, existing_dirs=existing_perk_dirs,
@@ -1858,6 +1952,7 @@ def _sync_ranked_data_locked(
         spell_icon_stats = sync_missing_spell_icons(
             fetcher, dd_version=dd_version, probe_dir=probe,
         )
+        _report_progress('正在写入最新排位快照（99%）…', pct=99, force_emit=True)
         counts['addedPerkIcons'] = perk_icon_stats['downloaded']
         counts['skippedPerkIcons'] = perk_icon_stats['skipped']
         counts['addedHeroIcons'] = hero_icon_stats['downloaded']
@@ -1922,6 +2017,11 @@ def _sync_ranked_data_locked(
         return final_status
 
     except SyncPausedError as paused:
+        # Clean up one-shot user_paused flag so future scheduled cycles or version upgrades are never bricked.
+        if paused.reason == 'user_paused':
+            with contextlib.suppress(OSError):
+                if pause_flag.exists():
+                    pause_flag.unlink()
         # Preserve bucket_dir checkpoints intact for seamless resumption!
         msg = '更新已暂停，空闲时继续' if paused.reason == 'in_match' else '已暂停更新'
         res = {
@@ -2057,8 +2157,19 @@ class RankedAutoUpdateScheduler:
                     if st == 'paused' and result.get('reason') == 'in_match':
                         self._paused_by_match = True
                         self._paused_by_match_force = force
+                    elif st == 'paused' and result.get('reason') == 'user_paused':
+                        self._next_auto_check = time.monotonic() + self.CHECK_INTERVAL_SECONDS
+                        with contextlib.suppress(OSError):
+                            pflag = sync_pause_flag_path(self.probe_dir)
+                            if pflag.exists():
+                                pflag.unlink()
                     elif st in ('updated', 'up_to_date', 'skipped_degraded'):
                         self._next_auto_check = time.monotonic() + self.CHECK_INTERVAL_SECONDS
+                        if self._pause_reason == 'user_paused':
+                            with contextlib.suppress(OSError):
+                                pflag = sync_pause_flag_path(self.probe_dir)
+                                if pflag.exists():
+                                    pflag.unlink()
                         if st == 'updated':
                             self._log(f'排位数据后台热更新完成：{result.get("message", "")}')
                     elif st == 'error':
@@ -2111,9 +2222,14 @@ class RankedAutoUpdateScheduler:
                 action = cmd.get('action')
                 if action == 'pause':
                     self._paused_by_match = False
+                    self._next_auto_check = max(self._next_auto_check, ts + self.CHECK_INTERVAL_SECONDS)
                     if self.running:
                         self._request_pause('user_paused')
                     else:
+                        with contextlib.suppress(OSError):
+                            pflag = sync_pause_flag_path(self.probe_dir)
+                            if pflag.exists():
+                                pflag.unlink()
                         cur = read_sync_status(self.probe_dir)
                         if cur.get('state') == 'running':
                             write_sync_status(self.probe_dir, dict(cur, state='paused', reason='user_paused', message='已暂停更新'))

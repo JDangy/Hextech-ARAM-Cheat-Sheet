@@ -901,17 +901,65 @@ def fetch(url=URL, timeout=1.2):
 
 def _identity(p):
     """一个玩家可用于比对的全部身份串（不含账号密码，只有公开的召唤师信息）。"""
+    if not isinstance(p, dict):
+        return set()
     ids = set()
     for k in ('riotId', 'summonerName'):
         v = p.get(k)
-        if v:
-            ids.add(v)
+        if isinstance(v, str) and v.strip():
+            ids.add(v.strip().casefold())
     # 「名字#TAG」拼一份，防止某些版本只给分段字段；
     # 只用裸的 riotIdGameName 会把同名不同标签的陌生人认成自己，所以不单独放进去。
     gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
-    if gn and tl:
-        ids.add(f'{gn}#{tl}')
+    if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
+        ids.add(f'{gn.strip()}#{tl.strip()}'.casefold())
     return ids
+
+
+_ranked_champ_cache = (None, {}, {})
+
+
+def _ranked_champion_fallback(en, cn):
+    """Fallback champion lookup from loaded Route 2 ranked-insights snapshot for newly released champions."""
+    global _ranked_champ_cache
+    try:
+        import ranked_data_updater as rdu
+        import ranked_insights as ri
+        rev = rdu.cache_revision()
+        snap = ri.load_insights_snapshot()
+    except Exception:
+        return None
+    cache_key = (rev, id(snap))
+    cached_key, by_alias, by_zh = _ranked_champ_cache
+    if cached_key != cache_key:
+        table = ri.get_champion_name_table(snapshot=snap)
+        by_alias = {}
+        by_zh = {}
+        for cid, meta in table.items():
+            alias_raw = meta.get('alias') or ''
+            zh_raw = meta.get('zh') or ''
+            entry = (alias_raw or None, zh_raw or None, cid)
+            if alias_raw:
+                norm_a = re.sub(r'[^a-z0-9]', '', alias_raw.casefold())
+                if norm_a:
+                    by_alias[norm_a] = entry
+            if zh_raw:
+                by_zh[zh_raw.strip().casefold()] = entry
+        _ranked_champ_cache = (cache_key, by_alias, by_zh)
+    if not by_alias and not by_zh:
+        return None
+    if en:
+        norm_en = re.sub(r'[^a-z0-9]', '', en.casefold())
+        if norm_en in by_alias:
+            return by_alias[norm_en]
+    if cn:
+        norm_cn_alias = re.sub(r'[^a-z0-9]', '', cn.casefold())
+        if norm_cn_alias and norm_cn_alias in by_alias:
+            return by_alias[norm_cn_alias]
+        cn_key = cn.strip().casefold()
+        if cn_key in by_zh:
+            return by_zh[cn_key]
+    return None
 
 
 def _champion_key(me):
@@ -942,6 +990,9 @@ def _champion_key(me):
             return key,meta['zh'],meta['id']
     if cn in ZH2ID:                        # 中文客户端、且没给 rawChampionName
         return None, ZH2ID[cn]['zh'], ZH2ID[cn]['id']
+    ranked_hit = _ranked_champion_fallback(en, cn)
+    if ranked_hit is not None:
+        return ranked_hit
     return (en or cn or None), None, None
 
 
