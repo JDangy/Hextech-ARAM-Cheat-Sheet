@@ -176,9 +176,9 @@ def compile_desktop(work, version):
     references.extend(str(metadata / ('Windows.' + x + '.winmd')) for x in ('UI', 'Data', 'Foundation'))
     version_cs = work / 'ReleaseVersion.cs'
     version_cs.write_text(
-        '[assembly: System.Reflection.AssemblyTitle("海斗小抄")]\n'
-        '[assembly: System.Reflection.AssemblyProduct("海斗小抄")]\n'
-        '[assembly: System.Reflection.AssemblyDescription("Hextech ARAM Cheat Sheet")]\n'
+        '[assembly: System.Reflection.AssemblyTitle("海克斯助手")]\n'
+        '[assembly: System.Reflection.AssemblyProduct("海克斯助手")]\n'
+        '[assembly: System.Reflection.AssemblyDescription("Hextech Assistant")]\n'
         '[assembly: System.Reflection.AssemblyCompany("B 站 @百香里_")]\n'
         f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n'
         f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0")]\n',

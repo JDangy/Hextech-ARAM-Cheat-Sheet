@@ -6,7 +6,8 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 internal sealed partial class LeagueSkin {
-    internal Button NavLibrary, NavSettings, NavRanked, NavRankedSettings, NavRankedPreview, ButtonForData;
+    internal Button NavLibrary, NavDatabase, NavSettings, NavRanked, NavRankedSettings, NavRankedPreview, NavCardLayoutsTab, ButtonForData;
+    internal Button QuickRankedSettings, QuickRankedPreview, QuickAramDatabase, QuickAramSettings;
     internal Button RankedClearLedger, RankedSyncNow;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
     internal Action<Action<ShortcutSettings>> ChangePreference;
@@ -23,30 +24,39 @@ internal sealed partial class LeagueSkin {
     internal void SetHero(string hero) {
         Text("ConfirmedHero").Text=String.IsNullOrWhiteSpace(hero)?"":"当前英雄   "+hero;
         VisibleIf("ConfirmedHero",!String.IsNullOrWhiteSpace(hero));
+        RefreshIdleSubtitle();
     }
     internal void SetRankedRuntimeDetail(string detail) {
         Text("RankedRuntimeDetail").Text=detail??"";
         VisibleIf("RankedRuntimeDetail",!String.IsNullOrWhiteSpace(detail));
+        RefreshIdleSubtitle();
     }
     void InitialisePages() {
-        NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
-        NavRanked=Button("NavRanked"); NavRankedSettings=Button("NavRankedSettings"); NavRankedPreview=Button("NavRankedPreview");
+        NavSettings=Button("NavSettings"); NavDatabase=NavLibrary=Button("NavDatabase"); ButtonForData=Button("NavData");
+        NavRanked=NavRankedSettings=Button("NavRanked"); NavRankedPreview=Button("NavRankedPreview");
+        NavCardLayoutsTab=Button("NavCardLayoutsTab");
+        QuickRankedSettings=Button("QuickRankedSettings"); QuickRankedPreview=Button("QuickRankedPreview");
+        QuickAramDatabase=Button("QuickAramDatabase"); QuickAramSettings=Button("QuickAramSettings");
         RankedClearLedger=Button("RankedClearLedger"); RankedSyncNow=Button("RankedSyncNow");
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
         NavSettings.Click+=delegate{ ShowPage("draft"); };
         NavRanked.Click+=delegate{ ShowPage("ranked-settings"); };
-        NavRankedSettings.Click+=delegate{ ShowPage("ranked-settings"); };
         NavRankedPreview.Click+=delegate{ ShowPage("ranked-preview"); };
         sectionLinks[0].Click+=delegate{ ShowPage("draft"); };
         NavChoiceLight.Click+=delegate{ ShowPage("choice-light"); };
         NavGameBadge.Click+=delegate{ ShowPage("game-badge"); };
-        NavLibrary.Click+=delegate{ ShowPage("library"); };
+        NavCardLayoutsTab.Click+=delegate{ Navigate(NavCardLayouts); };
+        NavDatabase.Click+=delegate{ ShowPage("library"); };
         ButtonForData.Click+=delegate{ ShowPage("data"); };
         Button("NavDiagnostics").Click+=delegate{ Navigate(NavAutoLaunch); };
         Button("StatusFix").Click+=delegate{ Navigate(OcrAction.IsEnabled?NavOcr:NavAutoLaunch); };
         Button("BackToChoice").Click+=delegate{ Navigate(NavChoiceLight); };
+        QuickRankedSettings.Click+=delegate{ Navigate(NavRanked); };
+        QuickRankedPreview.Click+=delegate{ Navigate(NavRankedPreview); };
+        QuickAramDatabase.Click+=delegate{ Navigate(NavDatabase); };
+        QuickAramSettings.Click+=delegate{ Navigate(NavSettings); };
         PreviewToggle("ShowDraft","TeamExample","RoutesExample","LoadingExample");
         PreviewToggle("ShowChoice","CardExample");
         PreviewToggle("ShowGame","GameExample");
@@ -104,35 +114,44 @@ internal sealed partial class LeagueSkin {
     internal void ShowPage(string page) {
         int group=Array.IndexOf(sections,page);
         bool layout=page=="card-layouts", prefs=group>=0 || layout, home=page=="status", book=page=="library";
-        bool ranked=page=="ranked-settings" || page=="ranked-preview";
+        bool rankedSettings=page=="ranked-settings", rankedPreview=page=="ranked-preview";
+        bool ranked=rankedSettings || rankedPreview;
         bool diag=!home && !prefs && !book && !ranked;
         CurrentPage=page;
         if(audition!=null)audition.Stop();
-        SelectTag(NavStatus,home);SelectTag(NavSettings,prefs);SelectTag(NavLibrary,book);SelectTag(NavRanked,ranked);SelectTag(Button("NavDiagnostics"),diag);
-        Element("MainContent").VerticalAlignment=(prefs || ranked)?VerticalAlignment.Top:VerticalAlignment.Center;
-        VisibleIf("PageBar",diag || prefs || ranked);
-        VisibleIf("SettingsBar",prefs); VisibleIf("DiagnosticsBar",diag); VisibleIf("RankedBar",ranked);
+        SelectTag(NavStatus,home);SelectTag(NavSettings,prefs);SelectTag(NavDatabase,book);
+        SelectTag(NavRanked,rankedSettings);SelectTag(NavRankedPreview,rankedPreview);
+        SelectTag(Button("NavDiagnostics"),diag);
+        Element("MainContent").VerticalAlignment=home?VerticalAlignment.Center:VerticalAlignment.Top;
+        VisibleIf("SettingsBar",prefs); VisibleIf("DiagnosticsBar",diag);
+        VisibleIf("PageBreadcrumb",!prefs && !diag);
+        if(!prefs && !diag) {
+            Text("PageBreadcrumb").Text=home?"概览  /  运行总览":
+                rankedSettings?"排位模式  /  排位设置":
+                rankedPreview?"排位模式  /  预览与数据":
+                "海克斯大乱斗  /  英雄数据库";
+        }
         VisibleIf("LibraryView",book);
         VisibleIf("DataView",page=="data");
         VisibleIf("ContentScroll",!layout && !book);
         VisibleIf("CardLayoutsView",layout);
         VisibleIf("StatusView",home);
         VisibleIf("ChoiceLightView",group>=0);
-        VisibleIf("RankedSettingsView",page=="ranked-settings");
-        VisibleIf("RankedPreviewView",page=="ranked-preview");
+        VisibleIf("RankedSettingsView",rankedSettings);
+        VisibleIf("RankedPreviewView",rankedPreview);
         VisibleIf("AutoLaunchView",page=="autolaunch");
         VisibleIf("PerformanceView",page=="performance");
         VisibleIf("OcrView",page=="ocr");
         SelectTag(NavPerformance,page=="performance");
         SelectTag(NavOcr,page=="ocr"); SelectTag(NavAutoLaunch,page=="autolaunch"); SelectTag(ButtonForData,page=="data");
-        SelectTag(NavRankedSettings,page=="ranked-settings"); SelectTag(NavRankedPreview,page=="ranked-preview");
+        SelectTag(NavCardLayoutsTab,layout);
         Primary.View.IsDefault=home && Primary.Visible;
         OcrAction.IsDefault=page=="ocr"&&OcrAction.IsEnabled;
         CardLayouts.Save.IsDefault=layout;
-        Text("SettingFeedback").Text=(prefs && !layout) || page=="ranked-settings"?"更改自动保存":"";
+        Text("SettingFeedback").Text=(prefs && !layout) || rankedSettings?"更改自动保存":"";
         for(int i=0;i<sections.Length;i++){
             VisibleIf(sectionViews[i],group==i);
-            SelectTag(sectionLinks[i],layout?i==1:group==i);
+            SelectTag(sectionLinks[i],!layout && group==i);
         }
         ordinaryContent.ScrollToTop();
         if(book){
@@ -156,7 +175,7 @@ internal sealed partial class LeagueSkin {
         Volume.IsEnabled=Button("PlaySound").IsEnabled=s.recommendationSound;
         if(audition!=null){audition.Volume=s.volume/100.0; if(!s.recommendationSound)audition.Stop();}
         var label=Text("SettingFeedback");
-        label.View.Foreground=Brush(error?"#E4AE9B":"#A09B8C");
+        label.View.Foreground=Brush(error?"#E49D8A":"#888276");
         label.Text=error?"未能保存，请重试":"更改自动保存";
         choiceLightStatus.Text=s.effect=="off"?"关闭推荐光效，保留胜率与套路信息。":
             "命中套路核心或持有胜率唯一最高时，"+(s.effect=="full"?"播放入场光效，随后显示星光。":"只显示静态提示。");
@@ -237,7 +256,7 @@ internal sealed partial class LeagueSkin {
                 summary.Text="当前为 "+patch+" 数据，建议检查更新";
             else
                 summary.Text="排位数据待更新";
-            summary.View.Foreground=Brush("#DFC07A");
+            summary.View.Foreground=Brush("#E2B96F");
         } else {
             summary.Text=String.IsNullOrWhiteSpace(patch)?"排位数据已就绪":(patch+" 版本数据已就绪");
             summary.View.Foreground=Brush("#F0E6D2");
@@ -254,16 +273,16 @@ internal sealed partial class LeagueSkin {
         var label=Text("RankedLedgerNote");
         if(String.IsNullOrWhiteSpace(text)) {
             label.Text="仅保存在本机，打完排位后自动更新。";
-            label.View.Foreground=Brush("#A09B8C");
+            label.View.Foreground=Brush("#9E988C");
             return;
         }
         label.Text=text;
-        label.View.Foreground=Brush(error?"#E4AE9B":"#0AC8B9");
+        label.View.Foreground=Brush(error?"#E49D8A":"#4CD8C8");
     }
     internal void SetRankedSyncState(string text, bool isSyncing, bool isError=false, bool isWarning=false) {
         var label=Text("RankedSyncStatus");
         label.Text=String.IsNullOrWhiteSpace(text)?"空闲时自动保持最新":text;
-        label.View.Foreground=Brush(isError?"#E4AE9B":isSyncing?"#0AC8B9":isWarning?"#DFC07A":"#A09B8C");
+        label.View.Foreground=Brush(isError?"#E49D8A":isSyncing?"#4CD8C8":isWarning?"#E2B96F":"#9E988C");
         string caption=isSyncing?"暂停更新":"检查更新";
         RankedSyncNow.Content=caption;
         System.Windows.Automation.AutomationProperties.SetName(RankedSyncNow, isSyncing?"暂停排位数据更新":"检查排位数据更新");
@@ -271,7 +290,7 @@ internal sealed partial class LeagueSkin {
     internal void SetRankedPreviewStatus(string text, bool highlight=false, bool error=false) {
         var label=Text("RankedPreviewStatus");
         label.Text=text??"";
-        label.View.Foreground=Brush(error?"#E4AE9B":highlight?"#0AC8B9":"#A09B8C");
+        label.View.Foreground=Brush(error?"#E49D8A":highlight?"#4CD8C8":"#9E988C");
         VisibleIf("RankedPreviewStatus",!String.IsNullOrWhiteSpace(text));
     }
 }

@@ -84,9 +84,9 @@ internal static class Program {
                         string oldLabel = String.IsNullOrWhiteSpace(runningVer) ? "旧版" : ("v" + runningVer);
                         string newLabel = String.IsNullOrWhiteSpace(currentVer) ? "新版" : ("v" + currentVer);
                         MessageBox.Show(
-                            "检测到旧版海斗小抄（" + oldLabel + "）仍在后台托盘运行。\r\n\r\n" +
+                            "检测到旧版海克斯助手（" + oldLabel + "）仍在后台托盘运行。\r\n\r\n" +
                             "请先右键右下角托盘图标选择「退出」，再重新打开新版（" + newLabel + "）。",
-                            "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            "海克斯助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return 0;
                     }
                 }
@@ -123,7 +123,7 @@ internal static class Program {
                         string log = Path.Combine(Output, "desktop.log");
                         string details = File.Exists(log) ? "\r\n\r\n启动日志\r\n" + log : "";
                         if (!automatic)
-                            MessageBox.Show(error.Message + details, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show(error.Message + details, "海克斯助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return 2;
                     } finally {
                         ClearRunningInstance();
@@ -185,7 +185,8 @@ internal static class Program {
                 || name.StartsWith("HextechAssistant", StringComparison.OrdinalIgnoreCase))
                 return true;
             var info = FileVersionInfo.GetVersionInfo(file);
-            return String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal);
+            return String.Equals(info.ProductName, "海克斯助手", StringComparison.Ordinal)
+                || String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal);
         } catch (Exception) { return false; }
     }
     static string DetectRunningDesktopVersion() {
@@ -422,7 +423,7 @@ internal static class Program {
 }
 
 internal sealed class AssistantWindow : Form {
-    internal static readonly Color Paper = ColorTranslator.FromHtml("#0A151E");
+    internal static readonly Color Paper = ColorTranslator.FromHtml("#030508");
     internal static readonly Color Ink = ColorTranslator.FromHtml("#F0E6D2");
     internal static readonly Color Muted = ColorTranslator.FromHtml("#A09B8C");
     internal static readonly Color Line = ColorTranslator.FromHtml("#39342A");
@@ -485,7 +486,7 @@ internal sealed class AssistantWindow : Form {
 
     internal AssistantWindow(bool visualPreview) {
         preview = visualPreview;
-        Text = "海斗小抄";
+        Text = "海克斯助手";
         BackColor = Paper;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -528,9 +529,6 @@ internal sealed class AssistantWindow : Form {
             ShowChoiceSettings(ReadShortcutSettings());
         };
         skin.NavRanked.Click += delegate {
-            ShowChoiceSettings(ReadShortcutSettings());
-        };
-        skin.NavRankedSettings.Click += delegate {
             ShowChoiceSettings(ReadShortcutSettings());
         };
         skin.NavRankedPreview.Click += async delegate {
@@ -580,13 +578,13 @@ internal sealed class AssistantWindow : Form {
         };
         SetUpCardLayouts();
         tips = new ToolTip();
-        tray = new NotifyIcon { Icon = Icon, Text = "海斗小抄 · 正在准备", Visible = !preview };
+        tray = new NotifyIcon { Icon = Icon, Text = "海克斯助手 · 正在准备", Visible = !preview };
         trayMenu=new LeagueTrayMenu(delegate { RestoreWindow(); },TogglePause,
             delegate { exitRequested=true;Close(); });
         // This bridge never paints: it forwards native tray mouse/keyboard
         // menu activation after the canceled WinForms opening has unwound.
         var trayBridge=new ContextMenuStrip();
-        trayBridge.Items.Add(new ToolStripMenuItem("海斗小抄"));
+        trayBridge.Items.Add(new ToolStripMenuItem("海克斯助手"));
         trayBridge.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
             e.Cancel=true;
             var anchor=TrayPopupAnchor.Capture(tray);
@@ -918,7 +916,7 @@ internal sealed class AssistantWindow : Form {
         long owner = Handle.ToInt64();
         try {
             if (!File.Exists(Program.Python) || !File.Exists(Path.Combine(Program.Bundle, @"mvp\vision\desktop_backend.py")))
-                throw new IOException("请先完整解压压缩包，再打开海斗小抄。");
+                throw new IOException("请先完整解压压缩包，再打开海克斯助手。");
             Directory.CreateDirectory(Program.Output);
             result = await Task.Run(delegate {
                 if (closing) return new CheckResult { state = "cancelled" };
@@ -1115,7 +1113,7 @@ internal sealed class AssistantWindow : Form {
         return "客户端已打开，未进入对局";
     }
     static string TrayCaption(string text) {
-        string full = "海斗小抄 · " + (text ?? "");
+        string full = "海克斯助手 · " + (text ?? "");
         return full.Length <= 60 ? full : full.Substring(0, 59) + "…";
     }
     internal static string RankedQueuePrefix(int? queueId) {
@@ -1565,7 +1563,7 @@ internal sealed class AssistantWindow : Form {
                 return;
             }
             if (paused) {
-                skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行状态」继续运行。", false, true);
+                skin.SetRankedPreviewStatus("助手当前已暂停，请先在「运行总览」继续运行。", false, true);
                 return;
             }
             if (!running || screen != "ready") {
@@ -1810,6 +1808,7 @@ internal sealed class AssistantWindow : Form {
         } catch(Exception error) {
             Program.Log("card layouts: "+error.Message);
             skin.NavCardLayouts.IsEnabled=false;
+            skin.NavCardLayoutsTab.IsEnabled=false;
         }
     }
     void SaveCardLayout() {

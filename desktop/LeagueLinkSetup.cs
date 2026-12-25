@@ -47,7 +47,8 @@ internal static partial class LeagueAutoStart {
         }
         using (var stream=EmbeddedLink()) InstallFile(stream,Helper);
     }
-    const string ShortcutName = "海斗小抄";
+    const string ShortcutName = "海克斯助手";
+    const string PreviousShortcutName = "海斗小抄";
     const string DesktopCreated = "DesktopShortcutCreated";
     const string LegacyDescription = "海克斯符文助手 · 随游戏启动设置";
 
@@ -75,11 +76,17 @@ internal static partial class LeagueAutoStart {
         if (Directory.Exists(path) || (!exists && !create)) return;
         dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
         if (!exists && !desktop) {
-            string legacy=Path.Combine(folder,"海克斯符文助手.lnk");
-            if (File.Exists(legacy) && (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)==0
-                && OwnedShortcut(shell.CreateShortcut(legacy),LegacyDescription,installed)) {
-                File.Move(legacy,path);
-                exists=true;
+            foreach (var old in new[] {
+                new[] { PreviousShortcutName + ".lnk", PreviousShortcutName },
+                new[] { "海克斯符文助手.lnk", LegacyDescription }
+            }) {
+                string legacy=Path.Combine(folder,old[0]);
+                if (File.Exists(legacy) && (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)==0
+                    && OwnedShortcut(shell.CreateShortcut(legacy),old[1],installed)) {
+                    File.Move(legacy,path);
+                    exists=true;
+                    break;
+                }
             }
         }
         if (exists && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return;
@@ -88,6 +95,7 @@ internal static partial class LeagueAutoStart {
             dynamic link=shell.CreateShortcut(temp??path);
             if (exists) {
                 if (!OwnedShortcut(link,ShortcutName,installed)
+                    && !OwnedShortcut(link,PreviousShortcutName,installed)
                     && (desktop || !OwnedShortcut(link,LegacyDescription,installed))) return;
                 if (SamePath((string)link.TargetPath,installed) && (string)link.Description==ShortcutName) return;
             }
@@ -186,7 +194,7 @@ internal static partial class LeagueAutoStart {
     static void RegisterLogin(dynamic service,dynamic folder,bool replace) {
         dynamic d=service.NewTask(0);
         d.RegistrationInfo.Source=LinkSource;
-        d.RegistrationInfo.Description="海斗小抄 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
+        d.RegistrationInfo.Description="海克斯助手 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
         d.Principal.UserId=UserSid;
         d.Principal.LogonType=3;
         d.Principal.RunLevel=0;

@@ -53,13 +53,23 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         root = tree.getroot()
 
         all_names = _named_descendants(root)
-        # Top-level nav & sub-tabs
+        # Dual-mode parity sidebar nav, brand header, sub-tabs, quick-entry cards & views
         for name in (
-            'NavStatus', 'NavLibrary', 'NavRanked', 'NavSettings', 'NavDiagnostics',
-            'RankedBar', 'NavRankedSettings', 'NavRankedPreview',
+            'CaptionTitle', 'CaptionSubtitle',
+            'NavStatus', 'NavRanked', 'NavRankedPreview', 'NavDatabase', 'NavSettings', 'NavDiagnostics',
+            'NavDraft', 'NavChoiceLight', 'NavGameBadge', 'NavCardLayoutsTab',
+            'PageBreadcrumb', 'SettingsBar', 'DiagnosticsBar',
+            'QuickRankedSettings', 'QuickRankedPreview', 'QuickAramDatabase', 'QuickAramSettings',
             'RankedSettingsView', 'RankedPreviewView', 'ResetRanked',
         ):
             self.assertIn(name, all_names, f'Missing XAML element {name}')
+
+        # Verify brand rename & subtitle in XAML header
+        cap_title = _find_by_name(root, 'CaptionTitle')
+        cap_sub = _find_by_name(root, 'CaptionSubtitle')
+        self.assertEqual(cap_title.attrib.get('Text'), '海克斯助手')
+        self.assertEqual(cap_sub.attrib.get('Text'), '加入光荣的进化吧')
+        self.assertNotIn('海斗小抄', xaml_path.read_text(encoding='utf-8'))
 
         # All 7 ranked controls must live cleanly inside RankedSettingsView
         ranked_settings_node = _find_by_name(root, 'RankedSettingsView')
@@ -107,12 +117,10 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertEqual(removed_tech_controls & preview_names, set(),
                          f'Legacy technical controls still present: {removed_tech_controls & preview_names}')
 
-        # Player-facing ranked console XAML must be completely free of developer jargon
-        ranked_bar_node = _find_by_name(root, 'RankedBar')
-        self.assertIsNotNone(ranked_bar_node)
+        # Player-facing ranked & overview console XAML must be completely free of developer jargon
         ranked_xml_text = '\n'.join(
             ET.tostring(node, encoding='unicode')
-            for node in (ranked_bar_node, ranked_settings_node, ranked_preview_node)
+            for node in (status_view, ranked_settings_node, ranked_preview_node)
         )
         for forbidden in (
             'LCU', 'OCR', 'Win32', '%LOCALAPPDATA%', 'ranked_ledger.db',
@@ -135,10 +143,20 @@ try {
     $stream.Dispose()
 }
 $checks = @{
+    'CaptionTitle' = 'System.Windows.Controls.TextBlock'
+    'CaptionSubtitle' = 'System.Windows.Controls.TextBlock'
+    'NavStatus' = 'System.Windows.Controls.Button'
     'NavRanked' = 'System.Windows.Controls.Button'
-    'RankedBar' = 'System.Windows.Controls.StackPanel'
-    'NavRankedSettings' = 'System.Windows.Controls.Button'
     'NavRankedPreview' = 'System.Windows.Controls.Button'
+    'NavDatabase' = 'System.Windows.Controls.Button'
+    'NavSettings' = 'System.Windows.Controls.Button'
+    'NavDiagnostics' = 'System.Windows.Controls.Button'
+    'NavCardLayoutsTab' = 'System.Windows.Controls.Button'
+    'PageBreadcrumb' = 'System.Windows.Controls.TextBlock'
+    'QuickRankedSettings' = 'System.Windows.Controls.Button'
+    'QuickRankedPreview' = 'System.Windows.Controls.Button'
+    'QuickAramDatabase' = 'System.Windows.Controls.Button'
+    'QuickAramSettings' = 'System.Windows.Controls.Button'
     'RankedSettingsView' = 'System.Windows.Controls.StackPanel'
     'RankedPreviewView' = 'System.Windows.Controls.StackPanel'
     'ResetRanked' = 'System.Windows.Controls.Button'
@@ -152,6 +170,7 @@ $checks = @{
     'RankedMatchupCard' = 'System.Windows.Controls.CheckBox'
     'RankedLedger' = 'System.Windows.Controls.CheckBox'
     'RankedAutoUpdate' = 'System.Windows.Controls.CheckBox'
+    'IdleSubtitle' = 'System.Windows.Controls.TextBlock'
     'RankedRuntimeDetail' = 'System.Windows.Controls.TextBlock'
     'RankedDataSummary' = 'System.Windows.Controls.TextBlock'
     'RankedSyncStatus' = 'System.Windows.Controls.TextBlock'
@@ -348,10 +367,46 @@ if ($null -eq $isNewer) { throw 'Program.IsNewerVersion not found' }
 if (-not $isNewer.Invoke($null, @('0.1.94', '0.1.90'))) { throw '0.1.94 should be newer than 0.1.90' }
 if ($isNewer.Invoke($null, @('0.1.94', '0.1.94'))) { throw '0.1.94 should not be newer than 0.1.94' }
 if ($isNewer.Invoke($null, @('0.1.90', '0.1.94'))) { throw '0.1.90 should not be newer than 0.1.94' }
+# Instantiate real LeagueSkin in STA and verify all dual-mode nav transitions & quick-entry links
+$dummyBundle = Join-Path ([System.IO.Path]::GetDirectoryName($env:HEXTECH_TEST_EXE)) 'dummy-bundle'
+$fontDir = Join-Path $dummyBundle 'resources\desktop'
+[System.IO.Directory]::CreateDirectory($fontDir) | Out-Null
+[System.IO.File]::WriteAllBytes((Join-Path $fontDir 'DesktopUI-Regular.ttf'), [byte[]]@(0))
+$prog.GetField('Bundle', [System.Reflection.BindingFlags]'Static,NonPublic').SetValue($null, $dummyBundle)
+$skinType = $asm.GetType('LeagueSkin', $true)
+$skin = [Activator]::CreateInstance($skinType, [System.Reflection.BindingFlags]'Instance,NonPublic', $null, @(), $null)
+$view = $skinType.GetField('View', [System.Reflection.BindingFlags]'Instance,NonPublic').GetValue($skin)
+$showPage = $skinType.GetMethod('ShowPage', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$curProp = $skinType.GetProperty('CurrentPage', [System.Reflection.BindingFlags]'Instance,NonPublic')
+if ($curProp.GetValue($skin, $null) -ne 'status') { throw 'Initial page should be status' }
+# Verify quick-entry buttons jump directly to target pages
+$clickEvent = [System.Windows.Controls.Button]::ClickEvent
+$view.FindName('QuickRankedSettings').RaiseEvent([System.Windows.RoutedEventArgs]::new($clickEvent))
+if ($curProp.GetValue($skin, $null) -ne 'ranked-settings') { throw 'QuickRankedSettings did not open ranked-settings' }
+if ($view.FindName('NavRanked').Tag -ne 'selected') { throw 'NavRanked should be selected' }
+if ($view.FindName('PageBreadcrumb').Text -notlike '*排位设置*') { throw 'Breadcrumb mismatch on ranked-settings' }
+$view.FindName('QuickRankedPreview').RaiseEvent([System.Windows.RoutedEventArgs]::new($clickEvent))
+if ($curProp.GetValue($skin, $null) -ne 'ranked-preview') { throw 'QuickRankedPreview did not open ranked-preview' }
+if ($view.FindName('NavRankedPreview').Tag -ne 'selected') { throw 'NavRankedPreview should be selected' }
+$view.FindName('QuickAramSettings').RaiseEvent([System.Windows.RoutedEventArgs]::new($clickEvent))
+if ($curProp.GetValue($skin, $null) -ne 'draft') { throw 'QuickAramSettings did not open draft' }
+if ($view.FindName('SettingsBar').Visibility -ne [System.Windows.Visibility]::Visible) { throw 'SettingsBar should be visible on draft' }
+if ($view.FindName('PageBreadcrumb').Visibility -ne [System.Windows.Visibility]::Collapsed) { throw 'Breadcrumb should be collapsed on tabbed page' }
+$showPage.Invoke($skin, @('choice-light'))
+if ($curProp.GetValue($skin, $null) -ne 'choice-light') { throw 'choice-light failed' }
+$showPage.Invoke($skin, @('game-badge'))
+if ($curProp.GetValue($skin, $null) -ne 'game-badge') { throw 'game-badge failed' }
+$showPage.Invoke($skin, @('autolaunch'))
+if ($view.FindName('DiagnosticsBar').Visibility -ne [System.Windows.Visibility]::Visible) { throw 'DiagnosticsBar should be visible on autolaunch' }
+$showPage.Invoke($skin, @('ocr'))
+$showPage.Invoke($skin, @('data'))
+$showPage.Invoke($skin, @('performance'))
+$showPage.Invoke($skin, @('status'))
+if ($view.FindName('NavStatus').Tag -ne 'selected') { throw 'NavStatus should be selected on return' }
 Write-Output 'CONN_LABELS_OK'
 """
             vproc = subprocess.run(
-                [str(pwsh), '-NoProfile', '-NonInteractive', '-Command', verify_script],
+                [str(pwsh), '-NoProfile', '-NonInteractive', '-STA', '-Command', verify_script],
                 env={**os.environ, 'HEXTECH_TEST_EXE': str(target)},
                 capture_output=True, text=True, encoding='utf-8', timeout=30,
             )

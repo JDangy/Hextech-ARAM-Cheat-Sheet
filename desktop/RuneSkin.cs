@@ -77,6 +77,7 @@ internal sealed partial class LeagueSkin {
     readonly FrameworkElement cardLayoutsView;
     internal readonly CheckBox Pause;
     internal string CurrentPage { get; private set; }
+    string currentState;
     readonly Ellipse signal1, signal2;
     readonly StackPanel statusView, ocrView;
     internal LeagueSkin() {
@@ -184,13 +185,26 @@ internal sealed partial class LeagueSkin {
         if (result.Available != null) link.Content = "下载新版 " + result.Available;
         if (manual) UpdateMessage(result.Available == null ? result.Message : "");
     }
+    internal void RefreshIdleSubtitle() {
+        var idle = Element("IdleSubtitle");
+        if (idle == null) return;
+        bool hasOther = Description.View.Visibility == Visibility.Visible
+            || Element("ConfirmedHero").Visibility == Visibility.Visible
+            || Element("RankedRuntimeDetail").Visibility == Visibility.Visible;
+        idle.Visibility = (currentState == "ready" && !hasOther) ? Visibility.Visible : Visibility.Collapsed;
+    }
     internal void Status(string state, bool ocrReady=false) {
+        currentState = state;
         Button("StatusFix").Visibility=new[]{"missing","denied","download","error","failed","policy","restart","runtime-error","cancelled"}.Contains(state)?Visibility.Visible:Visibility.Collapsed;
         Primary.Visible = state=="paused" || Button("StatusFix").Visibility==Visibility.Visible;
         Primary.View.IsDefault = CurrentPage=="status" && Primary.Visible;
-        Description.View.Visibility=Button("StatusFix").Visibility==Visibility.Visible || state=="installing" ? Visibility.Visible : Visibility.Collapsed;
-        signal1.Fill=Brush(state=="ready"?"#0AC8B9":state=="paused"?"#A09B8C":"#C8AA6E");
+        Description.View.Visibility=Button("StatusFix").Visibility==Visibility.Visible || state=="installing" || state=="paused" ? Visibility.Visible : Visibility.Collapsed;
+        string sigHex = state=="ready"?"#0AC8B9":state=="paused"?"#8F8A7F":"#C8AA6E";
+        signal1.Fill=Brush(sigHex);
+        var halo = View.FindName("Signal1Halo") as Ellipse;
+        if (halo != null) halo.Fill = Brush("#2A" + sigHex.Substring(1));
         Pause.IsChecked=state=="paused";
+        RefreshIdleSubtitle();
 
         // A supervisor failure does not invalidate a successful Windows OCR probe.
         signal2.Fill=Brush(ocrReady?"#0AC8B9":"#C8AA6E");
@@ -218,15 +232,15 @@ internal sealed partial class LeagueSkin {
         bool needsInstall=state=="missing"||state=="cancelled"||state=="denied"||state=="download"||state=="failed";
         OcrAction.Content=ocrReady?"":state=="installing"?"正在安装…":state=="checking"?"正在检测…":needsInstall?"安装 Windows 中文识别":"重新检测";
         OcrAction.BorderBrush=Brush(needsInstall?"#0AC8B9":"#C8AA6E");
-        OcrAction.Background=Brush(needsInstall?"#0A1E29":"#1E2328");
+        OcrAction.Background=Brush(needsInstall?"#0B191A":"#121419");
     }
     internal void CanPause(bool enabled) { Pause.IsEnabled=enabled; }
     internal void WindowModeStatus(int? mode) {
         string value = mode==2 ? "已开启" : mode==0 ? "未开启 · 全屏" : mode==1 ? "未开启 · 窗口" : "暂时无法确认";
         var label=Text("WindowModeValue");
-        if (label.Text==value) return;
         label.Text=value;
-        ((Ellipse)View.FindName("WindowModeDot")).Fill=Brush(mode==2 ? "#0AC8B9" : mode==0 || mode==1 ? "#C8AA6E" : "#A09B8C");
+        label.View.Foreground=Brush(mode==2 ? "#4CD8C8" : mode==0 || mode==1 ? "#E2B96F" : "#9E988C");
+        ((Ellipse)View.FindName("WindowModeDot")).Fill=Brush(mode==2 ? "#0AC8B9" : mode==0 || mode==1 ? "#E2B96F" : "#8F8A7F");
         Text("WindowModeAdvice").Text=mode==0 || mode==1
             ? "请切换到无边框模式，以便正常显示局内提示"
             : "暂未读到游戏设置，请在对局中确认是否已开启无边框模式";
@@ -238,15 +252,16 @@ internal sealed partial class LeagueSkin {
             ? "未找到 LeagueClient.exe。打开联盟后点「重新检测」。"
             : detail;
         autoLaunchDetail.ToolTip=autoLaunchDetail.Text;
-        autoLaunchDetail.Foreground=Brush(String.IsNullOrWhiteSpace(detail)?"#E4AE9B":"#B8B0A0");
+        autoLaunchDetail.Foreground=Brush(String.IsNullOrWhiteSpace(detail)?"#E49D8A":"#9E988C");
         autoLaunchBinding.Text=binding ?? (enabled?"已登记":"已关闭");
         bool checking=binding=="正在核验";
         bool confirmed=enabled && !error && !checking && !String.IsNullOrWhiteSpace(binding) && !String.IsNullOrWhiteSpace(detail);
         var summary=Text("LaunchValue");
-        summary.Text=checking?"检测中":error?"待检查":!enabled?"已关闭":confirmed?"已开启":String.IsNullOrWhiteSpace(detail)?"待识别客户端":"待确认";
+        summary.Text=checking?"检测中":error?"待检查":!enabled?"已关闭":confirmed?"已启用":String.IsNullOrWhiteSpace(detail)?"待识别客户端":"待确认";
+        summary.View.Foreground=Brush(confirmed?"#4CD8C8":!checking && !error && !enabled?"#9E988C":"#E2B96F");
         summary.View.ToolTip=autoLaunchBinding.Text;
-        ((Ellipse)View.FindName("LaunchDot")).Fill=Brush(confirmed?"#0AC8B9":!checking && !error && !enabled?"#A09B8C":"#C8AA6E");
-        autoLaunchBinding.Foreground=Brush(error?"#E4AE9B":enabled?"#77D3C6":"#B8B0A0");
+        ((Ellipse)View.FindName("LaunchDot")).Fill=Brush(confirmed?"#0AC8B9":!checking && !error && !enabled?"#8F8A7F":"#E2B96F");
+        autoLaunchBinding.Foreground=Brush(error?"#E49D8A":enabled?"#4CD8C8":"#9E988C");
     }
     internal void AutoExitStatus(bool enabled) {
         AutoExitToggle.IsChecked=enabled;
@@ -265,12 +280,16 @@ internal sealed partial class LeagueSkin {
         var data=(TextBlock)View.FindName("DataValue");
         label.Text=String.IsNullOrWhiteSpace(version) ? "数据版本待确认"
             : version + (String.IsNullOrEmpty(cutoff) || cutoff=="待确认"
-                ? "（时间待确认）" : "（时间截止到 " + cutoff + "）");
+                ? "" : " · " + cutoff);
         label.ToolTip=String.IsNullOrEmpty(detail)?"在「启动与诊断」中查看数据更新":detail;
         Text("DataPatch").Text=String.IsNullOrWhiteSpace(version)?"数据版本待确认":version;
-        data.Text=String.IsNullOrWhiteSpace(value)?"待确认":value;
+        bool ready = value=="已载入" || value=="已就绪";
+        string shortVer = String.IsNullOrWhiteSpace(version) ? "" : version.Replace("国服 ", "").Trim();
+        data.Text=ready && !String.IsNullOrWhiteSpace(shortVer) ? (shortVer + " 已就绪")
+            : (String.IsNullOrWhiteSpace(value) ? "待确认" : value);
+        data.Foreground=Brush(ready ? "#4CD8C8" : value=="读取失败" ? "#E49D8A" : "#E2B96F");
         data.ToolTip="在「启动与诊断」中查看数据更新";
-        ((Ellipse)View.FindName("DataDot")).Fill=Brush(value=="已载入"?"#0AC8B9":"#C8AA6E");
+        ((Ellipse)View.FindName("DataDot")).Fill=Brush(ready?"#0AC8B9":value=="读取失败"?"#E49D8A":"#E2B96F");
     }
     internal void DataOverview(string batch,string snapshot,string lastCheck,string result,string schedule,string warning) {
         Text("DataBatch").Text=batch;
