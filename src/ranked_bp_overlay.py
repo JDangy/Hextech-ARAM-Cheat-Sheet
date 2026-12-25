@@ -21,7 +21,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from ranked_counter_data import CANONICAL_LANES, LANE_FULL_LABELS_ZH, LANE_LABELS_ZH
-from ranked_stats_views import format_loading_tier, tier_color, wr_color
+from ranked_stats import resolve_display_winrate
+from ranked_stats_views import format_loading_tier, format_loading_tier_compact, tier_color, wr_color
 import panel_design as data
 import ranked_ui_style as hx
 
@@ -346,14 +347,13 @@ def _format_ally_header_segments(
 
     tier_txt = format_loading_tier(stats)
     t_col = tier_color(stats)
-    primary = stats.get('primaryRank') or {}
-    wr = primary.get('winRate') if isinstance(primary, dict) and primary.get('games', 0) > 0 else stats.get('recentWinRate')
+    wr, _games_n, _is_recent = resolve_display_winrate(stats)
     streak = str(stats.get('streakTag') or '').strip()
     kda = stats.get('kda')
 
     segs: list[tuple[str, bool, tuple[int, int, int, int]]] = [(tier_txt, True, t_col)]
     dot_col = (164, 162, 152, 225)
-    if isinstance(wr, (int, float)):
+    if wr is not None:
         segs.append((' · ', False, dot_col))
         segs.append((f'{wr * 100:.0f}%', True, wr_color(wr)))
     if not compact:
@@ -376,38 +376,62 @@ def _draw_fitted_segments(
     size: int,
     *,
     min_size: int = 10,
+    compact_head_text: str | None = None,
 ) -> None:
-    """Draw multi-colored segments left-aligned, dropping trailing optional groups or stepping size cleanly."""
+    """Draw multi-colored segments left-aligned with stroke budget, compact-tier fallback, then size/tail stepping."""
     if not segments or max_width <= 8:
         return
-    # Try full segments first, then progressively drop trailing ' · xxx' group if still tight.
-    candidates: list[list[tuple[str, bool, tuple[int, int, int, int]]]] = [segments]
-    if len(segments) >= 5:
-        candidates.append(segments[:3])
-    if len(segments) >= 3:
-        candidates.append(segments[:1])
+    stroke_w = 1
+    budget = max(8.0, float(max_width) - 2.0 * stroke_w)
+    floor_sz = max(min_size, size - 2)
 
-    chosen = candidates[-1]
-    chosen_sz = max(min_size, size - 2)
+    compact_segments: list[tuple[str, bool, tuple[int, int, int, int]]] | None = None
+    if compact_head_text and compact_head_text != segments[0][0]:
+        compact_segments = [(compact_head_text, segments[0][1], segments[0][2]), *segments[1:]]
+
+    # Build tier-level groups (keep all info first -> drop trailing optional group -> tier only).
+    groups: list[list[list[tuple[str, bool, tuple[int, int, int, int]]]]] = []
+    full_group = [segments]
+    if compact_segments is not None:
+        full_group.append(compact_segments)
+    groups.append(full_group)
+
+    if len(segments) >= 5:
+        mid_group = [segments[:3]]
+        if compact_segments is not None:
+            mid_group.append(compact_segments[:3])
+        groups.append(mid_group)
+    if len(segments) >= 3:
+        head_group = [segments[:1]]
+        if compact_segments is not None:
+            head_group.append(compact_segments[:1])
+        groups.append(head_group)
+
+    chosen = groups[-1][-1]
+    chosen_sz = floor_sz
     found = False
-    for cand in candidates:
-        for sz in range(size, max(min_size, size - 2) - 1, -1):
-            w_tot = sum(hx.measure_mixed(txt, sz, bold=b, numeric_ascii=True) for txt, b, _ in cand)
-            if w_tot <= max_width:
-                chosen = cand
-                chosen_sz = sz
-                found = True
+    for variants in groups:
+        # At each font size (starting full size), try full tier first then compact tier before shrinking font.
+        for sz in range(size, floor_sz - 1, -1):
+            for cand in variants:
+                w_tot = sum(hx.measure_mixed(txt, sz, bold=b, numeric_ascii=True) for txt, b, _ in cand)
+                if w_tot <= budget:
+                    chosen = cand
+                    chosen_sz = sz
+                    found = True
+                    break
+            if found:
                 break
         if found:
             break
 
-    cur_x = float(x)
-    remaining = float(max_width)
+    cur_x = float(x) + stroke_w
+    remaining = float(budget)
     for txt, is_bold, col in chosen:
         if remaining <= 4:
             break
         adv_need = hx.measure_mixed(txt, chosen_sz, bold=is_bold, numeric_ascii=True)
-        draw_txt = txt if adv_need <= remaining + 1 else hx.fit_mixed_text(
+        draw_txt = txt if adv_need <= remaining else hx.fit_mixed_text(
             txt, remaining, chosen_sz, bold=is_bold, numeric_ascii=True
         )
         adv = hx.draw_mixed_text(
@@ -419,7 +443,7 @@ def _draw_fitted_segments(
             col,
             bold=is_bold,
             numeric_ascii=True,
-            stroke_width=1,
+            stroke_width=stroke_w,
             stroke_fill=hx.TEXT_SHADOW,
         )
         cur_x += adv
@@ -610,15 +634,17 @@ def render_bp_counter_strip(
             _draw_chevron(draw, chev_cx, mid_y + (0.5 if not is_open else -0.3), chev_hw, chev_hh, btn_text, upward=is_open)
             header_bottom = max(header_bottom, by1)
 
-        right_limit = (btn_rect[0] - max(6, round(7 * scale))) if btn_rect is not None else (width - pad_x)
+        right_limit = (btn_rect[0] - max(8, round(9 * scale))) if btn_rect is not None else (width - pad_x)
         left_avail_w = max(12, right_limit - pad_x)
 
         # Left wing: concise ally ranked stats (non-anonymous only)
         if stats is not None:
             segs = _format_ally_header_segments(stats, compact=compact)
+            compact_head = format_loading_tier_compact(stats) if (isinstance(stats, dict) and stats.get('status') == 'ok') else None
             _draw_fitted_segments(
                 draw, pad_x, header_cy, segs, left_avail_w, stats_sz,
                 min_size=max(9, round(10.0 * scale)),
+                compact_head_text=compact_head,
             )
 
         # Right wing (or any slot with 14m personal ledger record): clean top-row left micro-badge

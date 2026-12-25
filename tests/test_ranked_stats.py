@@ -1189,5 +1189,363 @@ class RankedPremadeAndArchetypeTests(unittest.TestCase):
         self.assertEqual(ex_1v1['teamTwo'][0]['championId'], 22)
 
 
+class RankedLossesStrippedAndDisplayWinrateTests(unittest.TestCase):
+    @staticmethod
+    def _make_recent_games(puuid: str, wins: int, losses: int, *, queue_id=420, champ_id=157, summoner_id=None):
+        games = []
+        total = wins + losses
+        for idx in range(total):
+            is_win = idx < wins
+            player_obj = {'puuid': puuid}
+            if summoner_id is not None:
+                player_obj['summonerId'] = summoner_id
+            games.append({
+                'queueId': queue_id,
+                'gameId': 900000 + idx,
+                'gameCreation': 100000 - idx * 1000,
+                'gameDuration': 1800,
+                'participants': [
+                    {
+                        'participantId': 1,
+                        'teamId': 100,
+                        'championId': champ_id,
+                        'stats': {'win': is_win, 'kills': 8, 'deaths': 4, 'assists': 6},
+                    },
+                    {
+                        'participantId': 2,
+                        'teamId': 200,
+                        'championId': 64,
+                        'stats': {'win': not is_win, 'kills': 3, 'deaths': 6, 'assists': 4},
+                    },
+                ],
+                'participantIdentities': [
+                    {'participantId': 1, 'player': player_obj},
+                    {'participantId': 2, 'player': {'puuid': '99999999-9999-9999-9999-999999999999'}},
+                ],
+            })
+        return {'games': {'games': games}}
+
+    def test_parse_ranked_stats_distinguishes_missing_losses_from_int(self):
+        parsed = rs.parse_ranked_stats_response({
+            'queueMap': {
+                'RANKED_SOLO_5x5': {'tier': 'PLATINUM', 'division': 'II', 'leaguePoints': 41, 'wins': 45},
+                'RANKED_FLEX_SR': {'tier': 'GOLD', 'division': 'I', 'leaguePoints': 10, 'wins': 30, 'losses': 30},
+            }
+        })
+        self.assertIsNone(parsed['solo']['losses'])
+        self.assertFalse(parsed['solo']['lossesKnown'])
+        self.assertEqual(parsed['solo']['games'], 0)
+        self.assertIsNone(parsed['solo']['winRate'])
+        self.assertEqual(parsed['solo']['wins'], 45)
+
+        self.assertEqual(parsed['flex']['losses'], 30)
+        self.assertTrue(parsed['flex']['lossesKnown'])
+        self.assertEqual(parsed['flex']['games'], 60)
+        self.assertAlmostEqual(parsed['flex']['winRate'], 0.5, places=4)
+
+    def test_non_self_stripped_losses_zero_falls_back_to_recent_and_preserves_cache(self):
+        def handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {
+                            'tier': 'PLATINUM', 'division': 'II', 'leaguePoints': 41,
+                            'wins': 45, 'losses': 0,
+                        },
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse(self._make_recent_games(PUUID_B, 11, 9))
+            raise AssertionError(req.full_url)
+
+        opener = _FakeOpener(handler)
+        client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=opener,
+            jitter_range=(0.0, 0.0),
+        )
+        # Non-self teammate: Riot stripped losses=0 -> season WR scrubbed, falls back to recent 55% (20 games)
+        mate = client.query_player(puuid=PUUID_B, champion_id=157, queue_id=420, is_self=False)
+        self.assertEqual(mate['status'], 'ok')
+        self.assertEqual(mate['tierLabel'], '铂金II 41LP')
+        self.assertIsNone(mate['primaryRank']['winRate'])
+        self.assertEqual(mate['primaryRank']['games'], 0)
+        self.assertFalse(mate['primaryRank']['lossesKnown'])
+        self.assertEqual(mate['primaryRank']['wins'], 45)
+        self.assertEqual(rs.resolve_display_winrate(mate), (0.55, 20, True))
+
+        # Verify _puuid_cache raw dict was NOT mutated in place!
+        cached_ranked = client._puuid_cache[PUUID_B][2]
+        self.assertEqual(cached_ranked['solo']['games'], 45)
+        self.assertEqual(cached_ranked['solo']['winRate'], 1.0)
+        self.assertTrue(cached_ranked['solo']['lossesKnown'])
+
+        # Self with legitimate wins=30, losses=30 keeps season (0.5, 60, False)
+        def self_handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {
+                            'tier': 'PLATINUM', 'division': 'III', 'leaguePoints': 72,
+                            'wins': 30, 'losses': 30,
+                        },
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse(self._make_recent_games(PUUID_A, 12, 8))
+            raise AssertionError(req.full_url)
+
+        client_self = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(self_handler),
+            jitter_range=(0.0, 0.0),
+        )
+        me = client_self.query_player(puuid=PUUID_A, champion_id=81, queue_id=420, is_self=True)
+        self.assertEqual(rs.resolve_display_winrate(me), (0.5, 60, False))
+        self.assertTrue(me['primaryRank']['lossesKnown'])
+
+        # Self with wins=10, losses=0 BUT recent 420 matches contain a loss -> scrubbed & falls back to recent!
+        def self_contradict_handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {
+                            'tier': 'DIAMOND', 'division': 'IV', 'leaguePoints': 15,
+                            'wins': 10, 'losses': 0,
+                        },
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse(self._make_recent_games(PUUID_C, 7, 3))
+            raise AssertionError(req.full_url)
+
+        client_c = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(self_contradict_handler),
+            jitter_range=(0.0, 0.0),
+        )
+        me_c = client_c.query_player(puuid=PUUID_C, champion_id=81, queue_id=420, is_self=True)
+        self.assertIsNone(me_c['primaryRank']['winRate'])
+        self.assertFalse(me_c['primaryRank']['lossesKnown'])
+        self.assertEqual(rs.resolve_display_winrate(me_c), (0.7, 10, True))
+
+    def test_real_smurf_teammate_and_hidden_history_teammate_behavior(self):
+        # 1. Teammate smurf: wins=3, losses=0, recent 3 ranked wins -> returns real (1.0, 3, True)
+        def smurf_handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {'tier': 'PLATINUM', 'division': 'IV', 'leaguePoints': 60, 'wins': 3, 'losses': 0},
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                return _FakeJsonResponse(self._make_recent_games(PUUID_A, 3, 0))
+            raise AssertionError(req.full_url)
+
+        smurf_client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(smurf_handler),
+            jitter_range=(0.0, 0.0),
+        )
+        smurf = smurf_client.query_player(puuid=PUUID_A, champion_id=157, queue_id=420, is_self=False)
+        self.assertIsNone(smurf['primaryRank']['winRate'])
+        self.assertEqual(rs.resolve_display_winrate(smurf), (1.0, 3, True))
+
+        # 2. Teammate hidden history (403) with wins=45, losses=0 -> keeps tier LP, NO 100% anywhere!
+        def hidden_hist_handler(req):
+            if '/lol-ranked/v1/ranked-stats/' in req.full_url:
+                return _FakeJsonResponse({
+                    'queueMap': {
+                        'RANKED_SOLO_5x5': {'tier': 'PLATINUM', 'division': 'II', 'leaguePoints': 41, 'wins': 45, 'losses': 0},
+                    }
+                })
+            if '/lol-match-history/' in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+            raise AssertionError(req.full_url)
+
+        hh_client = rs.LocalRankedClient(
+            port_token_fn=lambda: ('55555', 'tok'),
+            opener=_FakeOpener(hidden_hist_handler),
+            jitter_range=(0.0, 0.0),
+        )
+        hidden_mate = hh_client.query_player(puuid=PUUID_B, champion_id=64, queue_id=420, is_self=False)
+        self.assertEqual(hidden_mate['status'], 'ok')
+        self.assertEqual(hidden_mate['tierLabel'], '铂金II 41LP')
+        self.assertEqual(rs.resolve_display_winrate(hidden_mate), (None, 0, False))
+
+        import ranked_bp_overlay as bp_ui
+        import ranked_stats_views as rv
+
+        # BP header: tier LP only, zero '100%' or dangling ' · '
+        bp_segs = bp_ui._format_ally_header_segments(hidden_mate, compact=False)
+        bp_text = ''.join(t for t, _, _ in bp_segs)
+        self.assertEqual(bp_text, '铂金II 41')
+        self.assertNotIn('100%', bp_text)
+
+        # Loading subline: empty (no fake 100%)
+        self.assertEqual(rv.format_loading_subline_parts(hidden_mate), [])
+
+        # Compact summary: tier LP only, no fake 100%
+        headline, subline = rv.format_compact_summary(hidden_mate)
+        self.assertEqual(headline, '铂金II 41LP')
+        self.assertNotIn('100%', headline)
+        self.assertEqual(subline, '近期暂无排位记录')
+
+        # Loading subline with recent-only fallback (no streak/kda/archetype) marks 近N场
+        recent_only = dict(hidden_mate)
+        recent_only['recentGames'] = 20
+        recent_only['recentWinRate'] = 0.55
+        self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(recent_only)), '55% · 近20场')
+        season_only = {
+            'status': 'ok',
+            'isSelf': True,
+            'tierLabel': '铂金III 72LP',
+            'primaryRank': {'tier': 'PLATINUM', 'division': 'III', 'lp': 72, 'wins': 30, 'losses': 30, 'games': 60, 'winRate': 0.5, 'lossesKnown': True},
+        }
+        self.assertEqual(''.join(t for t, _ in rv.format_loading_subline_parts(season_only)), '50% · 60场')
+
+    def test_extract_participant_case_insensitive_puuid_summoner_id_and_string_queue_id(self):
+        upper_puuid = '11111111-AAAA-BBBB-CCCC-111111111111'
+        lower_puuid = upper_puuid.lower()
+        raw_case = self._make_recent_games(upper_puuid, 2, 1, queue_id='420', champ_id=157)
+        summary_case = rs.parse_match_history_response(raw_case, f'  {lower_puuid}  ', champion_id=157)
+        self.assertEqual(summary_case['recentGames'], 3)
+        self.assertEqual(summary_case['recentWins'], 2)
+        self.assertAlmostEqual(summary_case['recentWinRate'], round(2 / 3, 4), places=4)
+
+        # Missing puuid in participantIdentities, matched via summonerId fallback
+        raw_sid = self._make_recent_games('', 3, 1, queue_id='440', champ_id=64, summoner_id=778899)
+        summary_sid = rs.parse_match_history_response(raw_sid, PUUID_A, champion_id=64, summoner_id=778899)
+        self.assertEqual(summary_sid['recentGames'], 4)
+        self.assertEqual(summary_sid['recentWins'], 3)
+        self.assertAlmostEqual(summary_sid['recentWinRate'], 0.75, places=4)
+
+    def test_bp_header_and_tab_board_no_fake_100_no_mismatch_and_no_overflow(self):
+        from unittest.mock import patch
+        import ranked_bp_overlay as bp_ui
+        import ranked_stats_views as rv
+
+        self_player = {
+            'status': 'ok',
+            'isSelf': True,
+            'championId': 81,
+            'position': 'bottom',
+            'tierLabel': '铂金III 72LP',
+            'primaryRank': {
+                'tier': 'PLATINUM', 'division': 'III', 'lp': 72,
+                'wins': 30, 'losses': 30, 'lossesKnown': True, 'games': 60, 'winRate': 0.50,
+            },
+            'recentGames': 20,
+            'recentWinRate': 0.55,
+            'kda': 3.2,
+            'streakTag': '',
+        }
+        teammate_recent = {
+            'status': 'ok',
+            'isSelf': False,
+            'championId': 64,
+            'position': 'jungle',
+            'tierLabel': '钻石IV 99LP',
+            'primaryRank': {
+                'tier': 'DIAMOND', 'division': 'IV', 'lp': 99,
+                'wins': 45, 'losses': 0, 'lossesKnown': False, 'games': 0, 'winRate': None,
+            },
+            'recentGames': 20,
+            'recentWinRate': 0.55,
+            'kda': 3.5,
+            'champGames': 6,
+            'champWinRate': 0.67,
+            'streakTag': '3连胜',
+        }
+        teammate_hidden = {
+            'status': 'ok',
+            'isSelf': False,
+            'championId': 122,
+            'position': 'top',
+            'tierLabel': '铂金II 41LP',
+            'primaryRank': {
+                'tier': 'PLATINUM', 'division': 'II', 'lp': 41,
+                'wins': 52, 'losses': 0, 'lossesKnown': False, 'games': 0, 'winRate': None,
+            },
+            'recentGames': 0,
+            'recentWinRate': None,
+            'kda': None,
+            'streakTag': '',
+        }
+
+        # 1. BP strip in BOTH wide ('outer') and compact ('clamped-compact') modes
+        monitor = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        slots = [
+            {
+                'slot': i, 'championId': cid, 'locked': True, 'isSelf': i == 0,
+                'lane': lane, 'laneLabel': lbl,
+                'counters': [{'championId': 10, 'delta': 0.03, 'consensus': True}],
+            }
+            for i, (cid, lane, lbl) in enumerate((
+                (81, 'bottom', '下'),
+                (64, 'jungle', '野'),
+                (122, 'top', '上'),
+            ))
+        ] + [{'slot': i, 'locked': False, 'counters': []} for i in range(3, 5)]
+        allies_stats = [self_player, teammate_recent, teammate_hidden, None, None]
+
+        for client_rect in ((320, 180, 1600, 900), (0, 180, 1280, 900)):
+            geo = bp_ui.compute_strip_geometry(monitor, client_rect, 'left', has_stats_header=True)
+            drawn_bp: list[tuple[float, float, str, float]] = []
+            orig_bp_draw = bp_ui.hx.draw_mixed_text
+
+            def _spy_bp(draw, x, cy, text, size, fill, *args, **kwargs):
+                w = orig_bp_draw(draw, x, cy, text, size, fill, *args, **kwargs)
+                align = kwargs.get('align', 'left')
+                x0 = x - w if align == 'right' else (x - w / 2.0 if align == 'center' else x)
+                drawn_bp.append((x0, x0 + w, text, cy))
+                return w
+
+            with patch.object(bp_ui.hx, 'draw_mixed_text', side_effect=_spy_bp):
+                res = bp_ui.render_bp_counter_strip(
+                    slots, geo, teammate_stats=allies_stats, return_hotspots=True,
+                )
+            self.assertIsNotNone(res)
+            _img, hotspots = res
+            bp_texts = [t for _, _, t, _ in drawn_bp]
+            self.assertNotIn('100%', bp_texts)
+            self.assertIn('50%', bp_texts)
+            self.assertIn('55%', bp_texts)
+            # Every top-row text drawn left of the lane button stays strictly before btn_rect[0] - gap!
+            gap_min = max(8, round(9 * geo['scale']))
+            for slot_idx in range(3):
+                btn = hotspots[f'lane-btn:myTeam:{slot_idx}']
+                for x0, x1, txt, cy in drawn_bp:
+                    if btn[1] <= cy <= btn[3] and x0 < btn[0]:
+                        self.assertLessEqual(
+                            x1, btn[0] - gap_min + 1.0,
+                            f'Header text {txt!r} crowded lane button {btn} in mode={geo["mode"]}',
+                        )
+
+        # 2. Tab board blue + red: (60场) for self, (近20场) for recent teammate, '—' (no 100%) for hidden mate
+        drawn_tab: list[tuple[float, float, str, float]] = []
+        orig_tab_draw = rv.hx.draw_mixed_text
+
+        def _spy_tab(draw, x, cy, text, size, fill, *args, **kwargs):
+            w = orig_tab_draw(draw, x, cy, text, size, fill, *args, **kwargs)
+            align = kwargs.get('align', 'left')
+            x0 = x - w if align == 'right' else (x - w / 2.0 if align == 'center' else x)
+            drawn_tab.append((x0, x0 + w, text, cy))
+            return w
+
+        blue_team = [teammate_hidden, teammate_recent, self_player]
+        red_team = [dict(teammate_hidden, isSelf=False), dict(teammate_recent, isSelf=False), dict(self_player, isSelf=False)]
+        with patch.object(rv.hx, 'draw_mixed_text', side_effect=_spy_tab):
+            tab_out = rv.render_tab_ranked_board(blue_team, red_team, 1920, 1080, queue_id=420)
+        self.assertIsNotNone(tab_out)
+        tab_texts = [t for _, _, t, _ in drawn_tab]
+        self.assertNotIn('100%', tab_texts)
+        self.assertNotIn('(45)', tab_texts)
+        self.assertNotIn('(45场)', tab_texts)
+        self.assertIn('(60场)', tab_texts)
+        self.assertIn('(近20场)', tab_texts)
+        self.assertIn('—', tab_texts)
+
+
 if __name__ == '__main__':
     unittest.main()

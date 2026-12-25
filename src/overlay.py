@@ -1878,8 +1878,9 @@ class Shower:
 
         mon = p.mon if p is not None else self.mons[self.last_idx or 0]
         mon_rect = (mon['left'], mon['top'], mon['width'], mon['height'])
+        from ranked_stats import resolve_display_winrate
         stats_sig = tuple(
-            (s.get('status'), s.get('tierLabel'), s.get('recentWinRate'), s.get('streakTag'))
+            (s.get('status'), s.get('tierLabel'), resolve_display_winrate(s), s.get('streakTag'))
             for s in (allies_stats or ())
         )
         open_sig = (open_menu['side'], open_menu['slot']) if isinstance(open_menu, dict) else None
@@ -2045,10 +2046,11 @@ class Shower:
             return
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
+        from ranked_stats import resolve_display_winrate
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                p.get('recentWinRate'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                resolve_display_winrate(p), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
             ) for p in side)
             for side in teams
         )
@@ -2273,10 +2275,11 @@ class Shower:
         )
         if not team_one and not team_two:
             return
+        from ranked_stats import resolve_display_winrate
         stats_sig = tuple(
             tuple((
                 p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                p.get('recentWinRate'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                resolve_display_winrate(p), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
             ) for p in side)
             for side in (team_one, team_two)
         )

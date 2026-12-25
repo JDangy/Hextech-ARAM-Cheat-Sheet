@@ -185,9 +185,16 @@ def parse_ranked_stats_response(raw: Any) -> dict[str, dict[str, Any]]:
         wins = entry.get('wins')
         losses = entry.get('losses')
         wins_i = int(wins) if type(wins) is int and wins >= 0 else 0
-        losses_i = int(losses) if type(losses) is int and losses >= 0 else 0
-        games = wins_i + losses_i
-        wr = round(wins_i / games, 4) if games > 0 else None
+        if type(losses) is int and losses >= 0:
+            losses_i: int | None = int(losses)
+            losses_known = True
+            games = wins_i + losses_i
+            wr = round(wins_i / games, 4) if games > 0 else None
+        else:
+            losses_i = None
+            losses_known = False
+            games = 0
+            wr = None
         info = {
             'queueType': qtype,
             'tier': tier if tier and tier != 'UNRANKED' else 'NONE',
@@ -195,6 +202,7 @@ def parse_ranked_stats_response(raw: Any) -> dict[str, dict[str, Any]]:
             'lp': int(lp) if type(lp) is int and lp >= 0 else 0,
             'wins': wins_i,
             'losses': losses_i,
+            'lossesKnown': losses_known,
             'games': games,
             'winRate': wr,
         }
@@ -203,27 +211,138 @@ def parse_ranked_stats_response(raw: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _extract_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
+_QUEUE_TYPE_TO_ID = {
+    'RANKED_SOLO_5x5': RANKED_SOLO_QUEUE,
+    'RANKED_FLEX_SR': RANKED_FLEX_QUEUE,
+}
+
+
+def _sanitize_season_rank(
+    entry: dict[str, Any] | None,
+    *,
+    is_self: bool,
+    records: list[dict[str, Any]],
+    queue_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Shallow-copy a season rank entry and scrub Riot-stripped/unreliable losses (prevents fake 100%)."""
+    if not isinstance(entry, dict):
+        return None
+    out = dict(entry)
+    losses = out.get('losses')
+    wins = out.get('wins')
+    wins_i = int(wins) if type(wins) is int and wins >= 0 else 0
+    losses_known = out.get('lossesKnown', losses is not None)
+    unreliable = False
+    if losses is None or losses_known is False:
+        unreliable = True
+    elif type(losses) is int and losses == 0 and wins_i > 0:
+        if not is_self:
+            unreliable = True
+        else:
+            qtype = str(out.get('queueType') or '')
+            target_qid = _QUEUE_TYPE_TO_ID.get(qtype, queue_id)
+            if any(
+                isinstance(r, dict)
+                and r.get('win') is False
+                and (target_qid is None or r.get('queueId') == target_qid)
+                for r in (records or ())
+            ):
+                unreliable = True
+    if unreliable:
+        out['winRate'] = None
+        out['games'] = 0
+        out['lossesKnown'] = False
+    else:
+        out.setdefault('lossesKnown', True)
+    return out
+
+
+def resolve_display_winrate(player: dict[str, Any] | None) -> tuple[float | None, int, bool]:
+    """Single source of truth for displayable winrate: returns `(win_rate, games_count, is_recent)`.
+
+    Prefers verified season stats (`lossesKnown` not False, `games > 0`, `winRate` present);
+    otherwise falls back to recent ranked history (`recentGames > 0`);
+    returns `(None, 0, False)` when neither is available (never fabricating 100%).
+    """
+    if not isinstance(player, dict) or player.get('status') != 'ok':
+        return None, 0, False
+    primary = player.get('primaryRank')
+    if isinstance(primary, dict):
+        p_wr = primary.get('winRate')
+        p_games = primary.get('games')
+        p_losses = primary.get('losses')
+        losses_known = primary.get('lossesKnown', True)
+        if (
+            isinstance(p_wr, (int, float))
+            and not isinstance(p_wr, bool)
+            and isinstance(p_games, int)
+            and not isinstance(p_games, bool)
+            and p_games > 0
+            and losses_known is not False
+            and not (p_losses is None and 'losses' in primary)
+            and not (
+                p_losses == 0
+                and type(primary.get('wins')) is int
+                and primary['wins'] > 0
+                and player.get('isSelf') is False
+            )
+        ):
+            return float(p_wr), int(p_games), False
+    r_wr = player.get('recentWinRate')
+    r_games = player.get('recentGames')
+    if (
+        isinstance(r_wr, (int, float))
+        and not isinstance(r_wr, bool)
+        and isinstance(r_games, int)
+        and not isinstance(r_games, bool)
+        and r_games > 0
+    ):
+        return float(r_wr), int(r_games), True
+    return None, 0, False
+
+
+def _norm_puuid(value: Any) -> str:
+    return value.strip().casefold() if isinstance(value, str) else ''
+
+
+def _extract_participant(
+    game: dict[str, Any],
+    puuid: str,
+    *,
+    summoner_id: int | None = None,
+) -> dict[str, Any] | None:
     participants = game.get('participants')
     if not isinstance(participants, list) or not participants:
         return None
+    target_puuid = _norm_puuid(puuid)
+    target_sid = _positive_int(summoner_id)
     # M2: First check direct participant puuid match (present in modern LCU payloads).
-    for p in participants:
-        if isinstance(p, dict) and p.get('puuid') == puuid:
-            return p
+    if target_puuid:
+        for p in participants:
+            if isinstance(p, dict) and _norm_puuid(p.get('puuid')) == target_puuid:
+                return p
     identities = game.get('participantIdentities')
     target_pid = None
+    sid_fallback_pid = None
     if isinstance(identities, list):
         for ident in identities:
             if not isinstance(ident, dict):
                 continue
             player = ident.get('player') if isinstance(ident.get('player'), dict) else {}
-            if player.get('puuid') == puuid:
+            if target_puuid and _norm_puuid(player.get('puuid')) == target_puuid:
                 target_pid = ident.get('participantId')
                 break
-    if target_pid is not None:
+            if sid_fallback_pid is None and target_sid is not None:
+                if _positive_int(player.get('summonerId')) == target_sid:
+                    sid_fallback_pid = ident.get('participantId')
+    match_pid = target_pid if target_pid is not None else sid_fallback_pid
+    if match_pid is not None:
         for p in participants:
-            if isinstance(p, dict) and p.get('participantId') == target_pid:
+            if isinstance(p, dict) and p.get('participantId') == match_pid:
+                return p
+    if target_sid is not None:
+        for p in participants:
+            if isinstance(p, dict) and _positive_int(p.get('summonerId')) == target_sid:
                 return p
     # Only single-participant LCU per-PUUID history records may fall back to participants[0].
     if len(participants) == 1 and isinstance(participants[0], dict):
@@ -300,6 +419,7 @@ def parse_match_history_response(
     puuid: str,
     *,
     champion_id: int | None = None,
+    summoner_id: int | None = None,
     ranked_queues: frozenset[int] = RANKED_QUEUES,
     max_recent: int = 20,
 ) -> dict[str, Any]:
@@ -322,9 +442,15 @@ def parse_match_history_response(
     seen_same_team_gids: set[int] = set()
 
     for game in games_list:
-        qid = game.get('queueId')
+        qid_raw = game.get('queueId')
+        if type(qid_raw) is int:
+            qid: Any = qid_raw
+        elif isinstance(qid_raw, str) and qid_raw.strip().isdigit():
+            qid = int(qid_raw.strip())
+        else:
+            qid = qid_raw
         duration = game.get('gameDuration')
-        part = _extract_participant(game, puuid)
+        part = _extract_participant(game, puuid, summoner_id=summoner_id)
         if not part:
             continue
         stats = part.get('stats') if isinstance(part.get('stats'), dict) else {}
@@ -1338,8 +1464,18 @@ class LocalRankedClient:
                 puuid=puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=status,
             )
-        solo = ranked.get('solo')
-        flex = ranked.get('flex')
+        solo = _sanitize_season_rank(
+            ranked.get('solo'),
+            is_self=is_self,
+            records=records,
+            queue_id=RANKED_SOLO_QUEUE,
+        )
+        flex = _sanitize_season_rank(
+            ranked.get('flex'),
+            is_self=is_self,
+            records=records,
+            queue_id=RANKED_FLEX_QUEUE,
+        )
         # Pick primary display queue matching current mode, falling back to the other ranked queue.
         if queue_id == RANKED_FLEX_QUEUE:
             primary = flex if (flex and flex.get('tier') != 'NONE') else (solo or flex)
@@ -1352,7 +1488,7 @@ class LocalRankedClient:
         )
         tier_label = format_tier_short(primary) if primary else '未定级'
         has_any_data = bool(
-            (primary and (primary.get('tier') != 'NONE' or primary.get('games', 0) > 0))
+            (primary and (primary.get('tier') != 'NONE' or primary.get('games', 0) > 0 or primary.get('wins', 0) > 0))
             or summary['recentGames'] > 0
         )
         if not has_any_data:
@@ -1470,7 +1606,12 @@ class LocalRankedClient:
 
         ranked = parse_ranked_stats_response(r_data) if r_status == 200 else {}
         summary = (
-            parse_match_history_response(m_data, resolved_puuid, champion_id=champion_id)
+            parse_match_history_response(
+                m_data,
+                resolved_puuid,
+                champion_id=champion_id,
+                summoner_id=summoner_id,
+            )
             if m_status == 200 else {'records': [], 'recentSameTeamGames': ()}
         )
         records = summary.get('records') or []

@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 import panel_design as data
+from ranked_stats import resolve_display_winrate
 import ranked_ui_style as hx
 
 # Restrained low-saturation Hextech palette
@@ -221,15 +222,14 @@ def format_loading_subline_parts(player: dict[str, Any] | None) -> list[tuple[st
     """
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return []
-    primary = player.get('primaryRank') or {}
-    wr = primary.get('winRate') if isinstance(primary, dict) and primary.get('games', 0) > 0 else player.get('recentWinRate')
+    wr, games_n, is_recent = resolve_display_winrate(player)
     archetype = str(player.get('archetypeTag') or '').strip()
     if archetype not in ARCHETYPE_TAG_COLORS:
         archetype = ''
     streak = str(player.get('streakTag') or '').strip()
     kda = player.get('kda')
 
-    wr_part = (f'{wr * 100:.0f}%', _loading_wr_color(wr)) if isinstance(wr, (int, float)) else None
+    wr_part = (f'{wr * 100:.0f}%', _loading_wr_color(wr)) if wr is not None else None
     tail_part: tuple[str, tuple[int, int, int, int]] | None = None
     if archetype:
         tail_part = (archetype, archetype_tag_color(archetype))
@@ -242,6 +242,9 @@ def format_loading_subline_parts(player: dict[str, Any] | None) -> list[tuple[st
     if wr_part and tail_part:
         return [wr_part, (' · ', _LOAD_DOT_INK), tail_part]
     if wr_part:
+        if games_n > 0:
+            games_lbl = f'近{games_n}场' if is_recent else f'{games_n}场'
+            return [wr_part, (' · ', _LOAD_DOT_INK), (games_lbl, _LOAD_KDA_INK)]
         return [(f'{wr_part[0]} 胜率', wr_part[1])]
     if tail_part:
         return [tail_part]
@@ -317,18 +320,18 @@ def format_compact_summary(player: dict[str, Any] | None) -> tuple[str, str]:
     if not isinstance(player, dict) or player.get('status') != 'ok':
         return '隐藏/暂无', ''
     tier = player.get('tierLabel') or '未定级'
-    primary = player.get('primaryRank') or {}
-    season_wr = primary.get('winRate')
+    wr, games_n, is_recent = resolve_display_winrate(player)
     recent_wr = player.get('recentWinRate')
     recent_n = int(player.get('recentGames') or 0)
     kda = player.get('kda')
     streak = player.get('streakTag') or ''
 
     headline = tier
-    if season_wr is not None and primary.get('games', 0) > 0:
-        headline = f'{tier} · {season_wr * 100:.0f}%'
-    elif recent_wr is not None and recent_n > 0:
-        headline = f'{tier} · 近{recent_n}场{recent_wr * 100:.0f}%'
+    if wr is not None and games_n > 0:
+        if is_recent:
+            headline = f'{tier} · 近{games_n}场{wr * 100:.0f}%'
+        else:
+            headline = f'{tier} · {wr * 100:.0f}%'
 
     parts: list[str] = []
     if recent_n > 0 and recent_wr is not None:
@@ -1353,9 +1356,7 @@ def render_tab_ranked_board(
                     bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
                 # 2. Winrate + (games)
-                primary = p_blue.get('primaryRank') or {}
-                wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_blue.get('recentWinRate')
-                games_n = primary.get('games') or p_blue.get('recentGames') or 0
+                wr, games_n, is_recent = resolve_display_winrate(p_blue)
                 wr_x = safe_l + px(106)
                 wr_end_x = float(wr_x + px(48))
                 if wr is not None:
@@ -1365,8 +1366,9 @@ def render_tab_ranked_board(
                     )
                     wr_end_x = wr_x + w_adv
                     if games_n > 0:
+                        games_txt = f'(近{games_n}场)' if is_recent else f'({games_n}场)'
                         g_adv = hx.draw_mixed_text(
-                            draw, wr_x + w_adv + px(3), cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
+                            draw, wr_x + w_adv + px(3), cy + px(0.5), games_txt, sub_sz, HEX_MUTED,
                             bold=False, numeric_ascii=True,
                         )
                         wr_end_x = wr_x + w_adv + px(3) + g_adv
@@ -1382,7 +1384,7 @@ def render_tab_ranked_board(
                     meta_parts.append(f'{kda:.1f}')
                 if champ_g > 0 and isinstance(champ_wr, (int, float)):
                     meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
-                meta_x = safe_l + px(184)
+                meta_x = max(float(safe_l + px(184)), wr_end_x + px(6))
                 meta_end_x = wr_end_x
                 if meta_parts:
                     meta_w = hx.draw_mixed_text(
@@ -1462,16 +1464,15 @@ def render_tab_ranked_board(
                     bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
                 )
                 # 2. Winrate + (games) (mirrored, right-aligned to `safe_r - 106`)
-                primary = p_red.get('primaryRank') or {}
-                wr = primary.get('winRate') if primary.get('games', 0) > 0 else p_red.get('recentWinRate')
-                games_n = primary.get('games') or p_red.get('recentGames') or 0
+                wr, games_n, is_recent = resolve_display_winrate(p_red)
                 wr_rx = safe_r - px(106)
                 wr_left_x = float(wr_rx - px(48))
                 if wr is not None:
                     g_adv = 0.0
                     if games_n > 0:
+                        games_txt = f'(近{games_n}场)' if is_recent else f'({games_n}场)'
                         g_adv = hx.draw_mixed_text(
-                            draw, wr_rx, cy + px(0.5), f'({games_n})', sub_sz, HEX_MUTED,
+                            draw, wr_rx, cy + px(0.5), games_txt, sub_sz, HEX_MUTED,
                             bold=False, numeric_ascii=True, align='right',
                         ) + px(3)
                     w_adv = hx.draw_mixed_text(
@@ -1491,7 +1492,7 @@ def render_tab_ranked_board(
                     meta_parts.append(f'{kda:.1f}')
                 if champ_g > 0 and isinstance(champ_wr, (int, float)):
                     meta_parts.append(f'{champ_wr * 100:.0f}%/{champ_g}')
-                meta_rx = safe_r - px(184)
+                meta_rx = min(float(safe_r - px(184)), wr_left_x - px(6))
                 meta_left_x = wr_left_x
                 if meta_parts:
                     meta_w = hx.draw_mixed_text(
