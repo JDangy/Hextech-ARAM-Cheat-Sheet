@@ -704,10 +704,70 @@ def _draw_bot_synergy_cell(
     hx.draw_mixed_text(draw, info_x, line3_y, base_txt, sub_sz, hx.TEXT_SECONDARY, numeric_ascii=True)
 
 
+def _draw_matchup_jungler_footer(
+    img: Image.Image,
+    scout: dict[str, Any] | None,
+    *,
+    base_h: int,
+    footer_h: int,
+    scale: float,
+) -> None:
+    """Render the restrained bottom obsidian-gold enemy jungler scout intelligence row on `~` card."""
+    if not isinstance(scout, dict) or footer_h <= 0:
+        return
+    from ranked_stats_views import draw_jungler_scout_inline_content, fit_jungler_scout_groups
+
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    w = img.width
+    pad = px(18)
+    hx.draw_arch_hline(img, 2, w - 3, base_h, color=hx.ARCH_HAIRLINE, alpha=104, feather=px(14))
+
+    # Subtle obsidian-gold ambient tint along the footer strip
+    wash_h = max(4, footer_h - 2)
+    wash = Image.new('RGBA', (max(4, w - 4), wash_h), (16, 20, 26, 72))
+    img.alpha_composite(wash, (2, base_h + 1))
+
+    diamond_r = max(2.2, 2.8 * scale)
+    sep_w = max(10.0, 16.0 * scale)
+    lead_w = 2.0 * diamond_r + max(5.0, sep_w * 0.48)
+    start_sz = max(10, px(12.2))
+    min_sz = max(9, px(10.2))
+    avail_w = max(60.0, (w - 2 * pad) - lead_w)
+
+    fitted = fit_jungler_scout_groups(scout, avail_w, start_sz, min_sz, sep_w)
+    if fitted is None:
+        return
+    groups, font_sz, used_sep = fitted
+    draw_jungler_scout_inline_content(
+        img,
+        pad,
+        w - pad,
+        base_h + footer_h / 2.0,
+        groups,
+        font_sz,
+        used_sep,
+        centered=True,
+        div_half_h=max(4.0, footer_h * 0.24),
+        diamond_r=diamond_r,
+        stroke_width=1,
+    )
+
+
+def _has_renderable_scout(scout: dict[str, Any] | None) -> bool:
+    return (
+        isinstance(scout, dict)
+        and str(scout.get('status') or '').strip() in ('loading_details', 'ready', 'partial', 'insufficient')
+    )
+
+
 def _render_bot_duo_card(
     card_data: dict[str, Any],
     viewport_width: int,
     viewport_height: int,
+    *,
+    jungler_scout: dict[str, Any] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render the widescreen Bot-Duo panoramic `~` card: Left ADC | Right Support + Bottom Synergy & 2v2 Strip."""
     scale = max(0.65, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
@@ -715,8 +775,13 @@ def _render_bot_duo_card(
     def px(v: float) -> int:
         return round(v * scale)
 
+    scout = jungler_scout if _has_renderable_scout(jungler_scout) else (
+        card_data.get('junglerScout') if _has_renderable_scout(card_data.get('junglerScout')) else None
+    )
     w = px(BOT_DUO_CARD_WIDTH)
-    h = px(BOT_DUO_CARD_HEIGHT)
+    base_h = px(BOT_DUO_CARD_HEIGHT)
+    footer_h = max(30, px(38)) if scout is not None else 0
+    h = base_h + footer_h
 
     img = hx.render_arch_panel(
         w,
@@ -806,7 +871,7 @@ def _render_bot_duo_card(
     draw = ImageDraw.Draw(img)
 
     out_div_x = px(618)
-    hx.draw_arch_vline(img, out_div_x, upper_bot + px(12), h - px(12), color=hx.ARCH_HAIRLINE, alpha=88, feather=px(8))
+    hx.draw_arch_vline(img, out_div_x, upper_bot + px(12), base_h - px(12), color=hx.ARCH_HAIRLINE, alpha=88, feather=px(8))
 
     # Left & Middle: Synergy Header + Side-by-Side Ally & Enemy Synergy Cells
     syn_head_y = upper_bot + px(15)
@@ -817,8 +882,8 @@ def _render_bot_duo_card(
 
     syn_mid_x = (pad + (out_div_x - px(18))) // 2
     cell_top = upper_bot + px(32)
-    cell_h = h - cell_top - px(8)
-    hx.draw_arch_vline(img, syn_mid_x, cell_top + px(6), h - px(16), color=hx.ARCH_HAIRLINE, alpha=56, feather=px(6))
+    cell_h = base_h - cell_top - px(8)
+    hx.draw_arch_vline(img, syn_mid_x, cell_top + px(6), base_h - px(16), color=hx.ARCH_HAIRLINE, alpha=56, feather=px(6))
 
     _draw_bot_synergy_cell(
         img, '我方', HEX_MY_COLOR, 'ally',
@@ -838,7 +903,7 @@ def _render_bot_duo_card(
     spot_x1 = w - px(14)
     spot_cx = (spot_x0 + spot_x1) / 2.0
     spot_y0 = upper_bot + px(10)
-    spot_h = h - spot_y0 - px(10)
+    spot_h = base_h - spot_y0 - px(10)
 
     outlook = card_data.get('outlook2v2')
     if isinstance(outlook, dict) and isinstance(outlook.get('winRate'), (int, float)):
@@ -869,6 +934,9 @@ def _render_bot_duo_card(
         hx.draw_mixed_text(draw, spot_cx, spot_y0 + px(22), '2v2 综合估算', max(11, px(12.6)), HEX_GOLD, bold=True, align='center')
         hx.draw_mixed_text(draw, spot_cx, spot_y0 + px(54), '样本不足', max(13, px(15.0)), HEX_MUTED, bold=True, align='center')
         hx.draw_mixed_text(draw, spot_cx, spot_y0 + px(78), '不含跨位克制', max(9, px(11.0)), HEX_MUTED, align='center')
+
+    if scout is not None and footer_h > 0:
+        _draw_matchup_jungler_footer(img, scout, base_h=base_h, footer_h=footer_h, scale=scale)
 
     anchor = compute_matchup_card_anchor(viewport_width, viewport_height, (w, h))
     return img, anchor
@@ -990,6 +1058,8 @@ def render_matchup_card(
     card_data: dict[str, Any] | None,
     viewport_width: int,
     viewport_height: int,
+    *,
+    jungler_scout: dict[str, Any] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render the widescreen centered in-game Ranked `~` matchup card (`solo` 1v1, `bot_duo` panoramic, or 1v0 test hint).
 
@@ -1006,7 +1076,7 @@ def render_matchup_card(
     if card_data.get('kind') == 'bot_duo':
         if not (card_data.get('myChampionId') or card_data.get('allyAdcId') or card_data.get('allySupportId')):
             return None
-        return _render_bot_duo_card(card_data, viewport_width, viewport_height)
+        return _render_bot_duo_card(card_data, viewport_width, viewport_height, jungler_scout=jungler_scout)
     if not card_data.get('myChampionId'):
         return None
 
@@ -1015,8 +1085,13 @@ def render_matchup_card(
     def px(v: float) -> int:
         return round(v * scale)
 
+    scout = jungler_scout if _has_renderable_scout(jungler_scout) else (
+        card_data.get('junglerScout') if _has_renderable_scout(card_data.get('junglerScout')) else None
+    )
     w = px(CARD_WIDTH)
-    h = px(CARD_HEIGHT)
+    base_h = px(CARD_HEIGHT)
+    footer_h = max(30, px(38)) if scout is not None else 0
+    h = base_h + footer_h
 
     # Crisp 90-degree architectural obsidian panel (aligned with docs/images/playbook.png)
     img = hx.render_arch_panel(
@@ -1128,7 +1203,7 @@ def render_matchup_card(
     # Crisp 1px horizontal divider below header + vertical column split
     hx.draw_arch_hline(img, 2, w - 3, head_bot, color=hx.ARCH_HAIRLINE, alpha=94, feather=px(16))
     split_x = round(w * 0.515)
-    hx.draw_arch_vline(img, split_x, head_bot + px(12), h - px(14), color=hx.ARCH_HAIRLINE, alpha=84, feather=px(10))
+    hx.draw_arch_vline(img, split_x, head_bot + px(12), base_h - px(14), color=hx.ARCH_HAIRLINE, alpha=84, feather=px(10))
 
     # --- LEFT COLUMN: Oversized Solo-Kill Ratio + Tug-of-War + Big Matchup Delta + Conclusion ---
     lx0 = pad
@@ -1248,9 +1323,12 @@ def render_matchup_card(
 
     draw = ImageDraw.Draw(img)
     hx.draw_mixed_text(
-        draw, rx1, h - px(16), '50% 金线基准 · 高亮各阶段强势方', max(9, px(10.5)), (134, 138, 142, 188),
+        draw, rx1, base_h - px(16), '50% 金线基准 · 高亮各阶段强势方', max(9, px(10.5)), (134, 138, 142, 188),
         align='right',
     )
+
+    if scout is not None and footer_h > 0:
+        _draw_matchup_jungler_footer(img, scout, base_h=base_h, footer_h=footer_h, scale=scale)
 
     anchor = compute_matchup_card_anchor(viewport_width, viewport_height, (w, h))
     return img, anchor

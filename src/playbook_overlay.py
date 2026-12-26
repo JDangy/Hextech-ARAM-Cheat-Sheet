@@ -41,6 +41,7 @@ class GamePreferences(NamedTuple):
     draft_rank_frame_width: int = 2
     ranked_stats_enabled: bool = True
     ranked_sgp_enabled: bool = True
+    ranked_jungler_scout_enabled: bool = True
     ranked_bp_counter_enabled: bool = True
     ranked_bp_runes_enabled: bool = True
     ranked_bp_comp_enabled: bool = True
@@ -80,6 +81,7 @@ def read_game_settings(path):
         recommendation_volume=volume if type(volume) is int and 0 <= volume <= 100 else 100,
         ranked_stats_enabled=config.get('ranked_stats_enabled') is not False,
         ranked_sgp_enabled=config.get('ranked_sgp_enabled') is not False,
+        ranked_jungler_scout_enabled=config.get('ranked_jungler_scout_enabled') is not False,
         ranked_bp_counter_enabled=config.get('ranked_bp_counter_enabled') is not False,
         ranked_bp_runes_enabled=config.get('ranked_bp_runes_enabled') is not False,
         ranked_bp_comp_enabled=config.get('ranked_bp_comp_enabled') is not False,

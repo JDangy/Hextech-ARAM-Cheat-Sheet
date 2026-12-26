@@ -356,6 +356,7 @@ class Shower:
         self.draft_route = 0
         self.draft_bench_open = False
         self.ranked_stats = None
+        self.ranked_jungler_scout = None
         self.ranked_ledger = None
         self.ranked_bp_left = self.ranked_bp_right = self.ranked_bp_dropdown = None
         self.ranked_bp_runes = None
@@ -393,6 +394,7 @@ class Shower:
         self._bp_menu_just_opened = False
         self._bp_prev_keys = (False, False, False)
         self.ranked_loading_windows = [None, None]
+        self.ranked_loading_scout_window = None
         self.ranked_loading_key = None
         self.ranked_tab_panel = None
         self.ranked_tab_key = None
@@ -542,6 +544,10 @@ class Shower:
             self._choice_probe_worker = self._pending_choice_probe = None
         if self._choice_capture is not None:
             self._choice_capture.close();self._choice_capture=None
+        scout_svc = getattr(self, 'ranked_jungler_scout', None)
+        if scout_svc is not None:
+            scout_svc.close()
+            self.ranked_jungler_scout = None
         stats_svc = getattr(self, 'ranked_stats', None)
         if stats_svc is not None:
             stats_svc.close()
@@ -808,10 +814,54 @@ class Shower:
             svc = self.ranked_stats = RankedStatsService(client=client)
         return svc
 
+    def _ranked_jungler_scout_service(self):
+        svc = getattr(self, 'ranked_jungler_scout', None)
+        if svc is None:
+            from ranked_jungler_scout import JunglerScoutService
+            svc = self.ranked_jungler_scout = JunglerScoutService(
+                sgp_client_fn=lambda: self._ranked_stats_service().client._get_sgp_client(),
+                enabled_fn=lambda: bool(
+                    getattr(self.settings, 'ranked_sgp_enabled', True)
+                    and getattr(self.settings, 'ranked_jungler_scout_enabled', True)
+                ),
+                log_fn=log,
+            )
+        return svc
+
+    def _request_jungler_scout(self, match_sig, state, match_snap, team_one, team_two, resolved, live_pl):
+        enabled = bool(
+            getattr(self.settings, 'ranked_sgp_enabled', True)
+            and getattr(self.settings, 'ranked_jungler_scout_enabled', True)
+        )
+        if not enabled:
+            svc = getattr(self, 'ranked_jungler_scout', None)
+            if svc is not None:
+                svc.reset()
+            return None
+        if not isinstance(match_snap, dict) or match_snap.get('phase') != 'match':
+            return None
+        svc = self._ranked_jungler_scout_service()
+        qid = match_snap.get('queueId') if match_snap.get('queueId') is not None else (state.get('queueId') if isinstance(state, dict) else None)
+        return svc.request_scout(
+            match_sig,
+            team_one=team_one or [],
+            team_two=team_two or [],
+            queue_id=qid,
+            my_champion_id=state.get('heroId') if isinstance(state, dict) else None,
+            my_team=resolved.get('myTeam') if isinstance(resolved, dict) else None,
+            live_playerlist=live_pl,
+        )
+
     def reset_ranked_stats(self):
         svc = getattr(self, 'ranked_stats', None)
         if svc is not None:
             svc.reset()
+        scout_svc = getattr(self, 'ranked_jungler_scout', None)
+        if scout_svc is not None:
+            scout_svc.reset()
+        scout_win = getattr(self, 'ranked_loading_scout_window', None)
+        if scout_win is not None and scout_win.desired:
+            scout_win.hide()
 
     def _ranked_ledger_service(self):
         svc = getattr(self, 'ranked_ledger', None)
@@ -1290,6 +1340,9 @@ class Shower:
         for win in getattr(self, 'ranked_loading_windows', ()) or ():
             if win is not None:
                 win.close()
+        scout_win = getattr(self, 'ranked_loading_scout_window', None)
+        if scout_win is not None:
+            scout_win.close()
 
     def hide_ranked_tab_timers(self):
         panel = getattr(self, 'ranked_tab_timers_panel', None)
@@ -1322,6 +1375,9 @@ class Shower:
         for window in getattr(self, 'ranked_loading_windows', ()) or ():
             if window is not None and window.desired:
                 window.hide()
+        scout_win = getattr(self, 'ranked_loading_scout_window', None)
+        if scout_win is not None and scout_win.desired:
+            scout_win.hide()
         self.ranked_loading_key = None
 
     def _cached_work_area(self, mon):
@@ -2026,7 +2082,7 @@ class Shower:
 
     def refresh_ranked_loading(self, owner, ev, *, force=False):
         from ranked_insights import apply_authoritative_lanes_to_teams
-        from ranked_stats_views import render_loading_ranked_row
+        from ranked_stats_views import render_loading_jungler_scout_bar, render_loading_ranked_row
 
         if not _is_ranked_mode_active(ev, getattr(self, 'settings', None)) or not getattr(self.settings, 'ranked_stats_enabled', True):
             self.clear_ranked_loading()
@@ -2042,7 +2098,8 @@ class Shower:
         snapshot = svc.request_match(sig, self_champion_id=ev.get('heroId'))
         if not snapshot or snapshot.get('phase') != 'match':
             return
-        resolved = self._resolve_match_lanes(ev, snapshot, svc.current_live_playerlist())
+        live_pl = svc.current_live_playerlist()
+        resolved = self._resolve_match_lanes(ev, snapshot, live_pl)
         team_one, team_two = apply_authoritative_lanes_to_teams(
             snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
         )
@@ -2055,6 +2112,13 @@ class Shower:
                 and all(row.get('status') == 'hidden' for row in all_rows)):
             self.clear_ranked_loading()
             return
+        scout_snap = self._request_jungler_scout(sig, ev, snapshot, team_one, team_two, resolved, live_pl)
+        scout_sig = (
+            scout_snap.get('version'),
+            scout_snap.get('status'),
+            scout_snap.get('detailsSampleCount'),
+            scout_snap.get('summarySampleCount'),
+        ) if isinstance(scout_snap, dict) else None
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
         from ranked_stats import resolve_display_winrate
@@ -2070,7 +2134,7 @@ class Shower:
             ) for p in side)
             for side in teams
         )
-        key = (LOADING_LAYOUT_VERSION, owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig)
+        key = (LOADING_LAYOUT_VERSION, owner.target_hwnd, tuple(rect), card_rows_sig, stats_sig, scout_sig)
         if not force and key == getattr(self, 'ranked_loading_key', None):
             return
         width, height = rect[2] - rect[0], rect[3] - rect[1]
@@ -2093,6 +2157,22 @@ class Shower:
             window.view_kind = 'ranked-loading'
             window.inline_anchor = anchor
             window.show_decoration(image)
+
+        scout_rendered = render_loading_jungler_scout_bar(scout_snap, width, height) if isinstance(scout_snap, dict) else None
+        scout_win = getattr(self, 'ranked_loading_scout_window', None)
+        if scout_rendered is None:
+            if scout_win is not None and scout_win.desired:
+                scout_win.hide()
+        else:
+            s_img, s_anchor = scout_rendered
+            if scout_win is None:
+                scout_win = self.ranked_loading_scout_window = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+            scout_win.mon = owner.mon
+            scout_win.target_hwnd, scout_win.target_rect, scout_win.target_kind = owner.target_hwnd, rect, 'game'
+            scout_win.view_kind = 'ranked-loading-scout'
+            scout_win.inline_anchor = s_anchor
+            scout_win.show_decoration(s_img)
+
         self.ranked_loading_key = key
 
     @staticmethod
@@ -2250,9 +2330,17 @@ class Shower:
         svc = self._ranked_stats_service()
         hwnd = getattr(owner, 'target_hwnd', None) if owner is not None else None
         sig = (hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
-        svc.request_match(sig, self_champion_id=state.get('heroId'))
+        snap = svc.request_match(sig, self_champion_id=state.get('heroId'))
         if st in ('in_game', 'death'):
             svc.request_live_item_gold(min_interval=3.0)
+        if isinstance(snap, dict) and snap.get('phase') == 'match':
+            from ranked_insights import apply_authoritative_lanes_to_teams
+            live_pl = svc.current_live_playerlist()
+            resolved = self._resolve_match_lanes(state, snap, live_pl)
+            t1, t2 = apply_authoritative_lanes_to_teams(
+                snap.get('teamOne') or [], snap.get('teamTwo') or [], resolved
+            )
+            self._request_jungler_scout(sig, state, snap, t1, t2, resolved, live_pl)
         return True
 
     def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True, trigger='Tab'):
@@ -2372,12 +2460,23 @@ class Shower:
         svc.request_live_item_gold(min_interval=1.5)
         live_pl = svc.current_live_playerlist()
         match_snap = svc.current()
+        match_sig = (owner.target_hwnd, state.get('queueId'), hero_id, state.get('gameMode'), state.get('isCustomGame'))
         if not match_snap or match_snap.get('phase') != 'match':
-            match_snap = svc.request_match(
-                (owner.target_hwnd, state.get('queueId'), hero_id, state.get('gameMode'), state.get('isCustomGame')),
-                self_champion_id=hero_id,
-            )
+            match_snap = svc.request_match(match_sig, self_champion_id=hero_id)
         resolved = self._resolve_match_lanes(state, match_snap, live_pl)
+        scout_snap = None
+        if isinstance(match_snap, dict) and match_snap.get('phase') == 'match':
+            from ranked_insights import apply_authoritative_lanes_to_teams
+            t1_scout, t2_scout = apply_authoritative_lanes_to_teams(
+                match_snap.get('teamOne') or [], match_snap.get('teamTwo') or [], resolved
+            )
+            scout_snap = self._request_jungler_scout(match_sig, state, match_snap, t1_scout, t2_scout, resolved, live_pl)
+        scout_sig = (
+            scout_snap.get('version'),
+            scout_snap.get('status'),
+            scout_snap.get('detailsSampleCount'),
+            scout_snap.get('summarySampleCount'),
+        ) if isinstance(scout_snap, dict) else None
         my_lane = resolved.get('myLane')
         allies_by_lane = resolved.get('alliesByLane') or {}
         enemies_by_lane = resolved.get('enemiesByLane') or {}
@@ -2402,11 +2501,11 @@ class Shower:
                 owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
                 allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
                 enemies_by_lane.get('bottom'), enemies_by_lane.get('utility'),
-                data_rev,
+                data_rev, scout_sig,
             )
         else:
             mode_label = '训练模式'
-            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane, data_rev)
+            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane, data_rev, scout_sig)
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
@@ -2416,7 +2515,7 @@ class Shower:
             practice_test=is_test_mode,
             practice_mode_label=mode_label,
         )
-        rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1])
+        rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1], jungler_scout=scout_snap)
         if rendered is None:
             self.hide_ranked_matchup()
             return
@@ -2887,6 +2986,9 @@ class Shower:
                     for window in getattr(self, 'ranked_loading_windows', ()) or ():
                         if window and window.desired:
                             window.tick(allow_background=not focused)
+                    scout_win = getattr(self, 'ranked_loading_scout_window', None)
+                    if scout_win and scout_win.desired:
+                        scout_win.tick(allow_background=not focused)
                 elif not _is_non_kiwi_match_event(self.loading_event, settings) and not getattr(self, 'capture_dormant', False):
                     self.loading_readings.refresh(self.panel, self.loading_event, self.choice_capture,
                                                   Panel, time.monotonic(), table=self.loading_hero_table)

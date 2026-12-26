@@ -2098,7 +2098,7 @@ internal sealed class ShortcutSettings {
     internal int draftRankFrameWidth=2;
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
-    internal bool rankedStats=true, rankedSgp=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
+    internal bool rankedStats=true, rankedSgp=true, rankedJunglerScout=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
     internal bool rankedSpellStopwatch, rankedCustomPractice;
     internal string rankedCounterSource="dual";
     internal string effect="full";
@@ -2130,6 +2130,7 @@ internal sealed class ShortcutSettings {
         settings.shop=DefaultOn(root["shop_panel_enabled"]);
         settings.rankedStats=DefaultOn(root["ranked_stats_enabled"]);
         settings.rankedSgp=DefaultOn(root["ranked_sgp_enabled"]);
+        settings.rankedJunglerScout=DefaultOn(root["ranked_jungler_scout_enabled"]);
         settings.rankedBpCounter=DefaultOn(root["ranked_bp_counter_enabled"]);
         settings.rankedBpRunes=DefaultOn(root["ranked_bp_runes_enabled"]);
         settings.rankedBpComp=DefaultOn(root["ranked_bp_comp_enabled"]);
@@ -2178,6 +2179,7 @@ internal sealed class ShortcutSettings {
         SetValue("shop_panel_enabled","boolean",shop?"true":"false");
         SetValue("ranked_stats_enabled","boolean",rankedStats?"true":"false");
         SetValue("ranked_sgp_enabled","boolean",rankedSgp?"true":"false");
+        SetValue("ranked_jungler_scout_enabled","boolean",rankedJunglerScout?"true":"false");
         SetValue("ranked_bp_counter_enabled","boolean",rankedBpCounter?"true":"false");
         SetValue("ranked_bp_runes_enabled","boolean",rankedBpRunes?"true":"false");
         SetValue("ranked_bp_comp_enabled","boolean",rankedBpComp?"true":"false");

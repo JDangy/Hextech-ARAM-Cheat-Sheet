@@ -1317,13 +1317,13 @@ SOFTWARE.
          </Style.Triggers>
         </Style>
        </StackPanel.Style>
-       <Grid Margin="0,0,0,6">
-        <TextBlock Text="排位设置" Style="{StaticResource SettingsTitle}" FontSize="19" LineHeight="24" VerticalAlignment="Center"/>
+       <Grid Margin="0,0,0,4">
+        <TextBlock Text="排位设置" Style="{StaticResource SettingsTitle}" FontSize="18" LineHeight="22" VerticalAlignment="Center"/>
         <Button x:Name="ResetRanked" Content="恢复默认" Style="{StaticResource SectionAction}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="恢复排位默认设置"/>
        </Grid>
 
        <!-- WeGame Elevation Notice in Ranked Settings (same gated visibility) -->
-       <Border x:Name="RankedElevationBanner" Visibility="Collapsed" Margin="0,0,0,6" Background="#11100D" BorderBrush="#4A3C23" BorderThickness="1" CornerRadius="10" Padding="16,10">
+       <Border x:Name="RankedElevationBanner" Visibility="Collapsed" Margin="0,0,0,5" Background="#11100D" BorderBrush="#4A3C23" BorderThickness="1" CornerRadius="10" Padding="16,10">
         <Grid>
          <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*"/>
@@ -1342,52 +1342,52 @@ SOFTWARE.
        </Border>
 
        <!-- Card 1: 选人 -->
-       <Border Style="{StaticResource HextechCard}" Padding="16,7" Margin="0,0,0,6">
+       <Border Style="{StaticResource HextechCard}" Padding="15,5" Margin="0,0,0,5">
         <StackPanel>
-         <TextBlock Text="选人" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,3"/>
+         <TextBlock Text="选人" Style="{StaticResource CardSectionHeader}" FontSize="11.5" Margin="0,0,0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="克制推荐与分路切换" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="两侧显示 Top 3 克制，点分路可改摇摆位。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="克制推荐与分路切换" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="两侧显示 Top 3 克制，点分路可改摇摆位。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedBpCounter" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="克制推荐与分路切换"/>
          </Grid>
-         <Grid Margin="0,3,0,0">
+         <Grid Margin="0,2,0,0">
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-          <TextBlock Text="克制数据" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontSize="12" Margin="12,0,0,0"/>
-          <Border Grid.Column="1" Style="{StaticResource SegmentedShell}" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <TextBlock Text="克制数据" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontSize="11.5" Margin="12,0,0,0"/>
+          <Border Grid.Column="1" Style="{StaticResource SegmentedShell}" Padding="2" HorizontalAlignment="Right" VerticalAlignment="Center">
            <StackPanel Orientation="Horizontal">
-            <Button x:Name="CounterSrcDual" Content="国服 + 韩服" Style="{StaticResource EffectChoice}" Height="25" ToolTip="综合国服与韩服胜率（推荐）"/>
-            <Button x:Name="CounterSrcQq101" Content="仅国服" Style="{StaticResource EffectChoice}" Height="25" Margin="3,0" ToolTip="仅参考国服对位胜率"/>
-            <Button x:Name="CounterSrcOpgg" Content="仅韩服" Style="{StaticResource EffectChoice}" Height="25" ToolTip="仅参考韩服对位胜率"/>
+            <Button x:Name="CounterSrcDual" Content="国服 + 韩服" Style="{StaticResource EffectChoice}" Height="23" FontSize="12" ToolTip="综合国服与韩服胜率（推荐）"/>
+            <Button x:Name="CounterSrcQq101" Content="仅国服" Style="{StaticResource EffectChoice}" Height="23" FontSize="12" Margin="3,0" ToolTip="仅参考国服对位胜率"/>
+            <Button x:Name="CounterSrcOpgg" Content="仅韩服" Style="{StaticResource EffectChoice}" Height="23" FontSize="12" ToolTip="仅参考韩服对位胜率"/>
            </StackPanel>
           </Border>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="推荐符文与尾选" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="后手给出选人推荐，锁定后显示推荐符文。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="推荐符文与尾选" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="后手给出选人推荐，锁定后显示推荐符文。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedBpRunes" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="推荐符文与尾选"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="阵容与发力提醒" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="顶部提醒阵容短板和前中后期强势。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="阵容与发力提醒" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="顶部提醒阵容短板和前中后期强势。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedBpComp" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="阵容与发力提醒"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="个人对线记录" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="禁人提醒常输英雄，选人标出历史对线胜负。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="个人对线记录" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="禁人提醒常输英雄，选人标出历史对线胜负。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedLedger" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="个人对线记录"/>
          </Grid>
@@ -1395,41 +1395,50 @@ SOFTWARE.
        </Border>
 
        <!-- Card 2: 加载与对局 -->
-       <Border Style="{StaticResource HextechCard}" Padding="16,7" Margin="0,0,0,6">
+       <Border Style="{StaticResource HextechCard}" Padding="15,5" Margin="0,0,0,5">
         <StackPanel>
-         <TextBlock Text="加载与对局" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,3"/>
+         <TextBlock Text="加载与对局" Style="{StaticResource CardSectionHeader}" FontSize="11.5" Margin="0,0,0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="战绩与装备经济" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="加载与按 Tab 看段位、双排、绝活/补位、红温/核心和装备差。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="战绩与装备经济" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="加载与按 Tab 看段位、双排、绝活/补位、红温/核心和装备差。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedStats" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="战绩与装备经济"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="高速纯排位战绩（SGP）" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="直连国服战绩服务，只查纯排位 25 场不被大乱斗稀释；关闭后仅用本地客户端接口" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="高速纯排位战绩（SGP）" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="直连国服战绩服务，只查纯排位 25 场不被大乱斗稀释；关闭后仅用本地客户端接口" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedSgp" Grid.Column="1" IsChecked="True" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="高速纯排位战绩（SGP）"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="对线速查（~ 键）" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="按住 ~ 或 Alt+~ 看对线单杀、克制和下路组合配合。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="敌方打野开野与偏好" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="慢速渐进分析敌方打野近 30 局排位时间线，标注参考局数与开野/首抓习惯" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
+          </StackPanel>
+          <CheckBox x:Name="RankedJunglerScout" Grid.Column="1" IsChecked="True" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="敌方打野开野与偏好"/>
+         </Grid>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
+           <TextBlock Text="对线速查（~ 键）" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="按住 ~ 或 Alt+~ 看对线单杀、克制和下路组合配合。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedMatchupCard" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="对线速查（~ 键）"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="敌方技能手动秒表" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="默认关闭。按 Tab 点敌方技能或大招手动倒计时，右键清零。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="敌方技能手动秒表" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="默认关闭。按 Tab 点敌方技能或大招手动倒计时，右键清零。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedSpellStopwatch" Grid.Column="1" IsChecked="False" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="敌方技能手动秒表"/>
          </Grid>
@@ -1437,23 +1446,23 @@ SOFTWARE.
        </Border>
 
        <!-- Card 3: 数据 -->
-       <Border Style="{StaticResource HextechCard}" Padding="16,7">
+       <Border Style="{StaticResource HextechCard}" Padding="15,5">
         <StackPanel>
-         <TextBlock Text="数据" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,3"/>
+         <TextBlock Text="数据" Style="{StaticResource CardSectionHeader}" FontSize="11.5" Margin="0,0,0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="随版本自动更新" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="游戏更新后在空闲时自动刷新排位数据。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="随版本自动更新" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="游戏更新后在空闲时自动刷新排位数据。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedAutoUpdate" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="随版本自动更新"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}" Margin="0,3"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,2"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="自定义与训练模式测试" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="18"/>
-           <TextBlock Text="默认关闭。开启后在召唤师峡谷自定义或训练模式也可体验排位浮窗。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="16" Margin="0,1,0,0"/>
+           <TextBlock Text="自定义与训练模式测试" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
+           <TextBlock Text="默认关闭。开启后在召唤师峡谷自定义或训练模式也可体验排位浮窗。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedCustomPractice" Grid.Column="1" IsChecked="False" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="自定义与训练模式测试"/>
          </Grid>

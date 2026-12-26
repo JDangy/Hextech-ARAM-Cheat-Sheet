@@ -382,6 +382,30 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
             10: 4000, 234: 4900, 126: 4600, 51: 3800, 111: 2500,
         },
     }
+    jungler_scout = {
+        'status': 'ready',
+        'version': 3,
+        'wave': 3,
+        'enemyChampionId': 234,
+        'enemyChampionName': '佛耶戈',
+        'enemyTeamSide': 'red',
+        'enemyTeamId': 200,
+        'summarySampleCount': 30,
+        'detailsSampleCount': 28,
+        'totalTargetCount': 30,
+        'sameSideCount': 14,
+        'sameChampCount': 7,
+        'openingText': '红方 79% 下往上刷(蓝开)',
+        'sameChampText': '佛耶戈7局 86%蓝开',
+        'gankText': '前4.5m偏抓上 58%',
+        'styleTag': '偏前期抓人',
+        'invadeTag': '爱反野42%',
+        'objectiveTag': '偏控巢虫',
+        'traitText': '偏前期抓人 · 爱反野42% · 偏控巢虫',
+        'sampleLabel': '参考 28 局 · 红方 14 局',
+        'fullLine': '敌方打野 · 佛耶戈 ｜ 红方 79% 下往上刷(蓝开) · 佛耶戈7局 86%蓝开 ｜ 前4.5m偏抓上 58% ｜ 偏前期抓人 · 爱反野42% ｜ 参考 28 局 · 红方 14 局',
+        'truncatedReason': None,
+    }
     return {
         'queueId': 420,
         'teamOne': team_one,
@@ -394,6 +418,7 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
         'myChampionId': 122,
         'enemyChampionId': 10,
         'lane': 'top',
+        'junglerScout': jungler_scout,
     }
 
 
@@ -411,7 +436,7 @@ class RankedPreviewController:
 
     PANEL_ATTRS = (
         'bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
-        'loading_top', 'loading_bot',
+        'loading_top', 'loading_bot', 'loading_scout',
         'ingame_tab', 'ingame_tab_timers', 'ingame_matchup',
     )
 
@@ -434,7 +459,7 @@ class RankedPreviewController:
 
         self.bp_left = self.bp_right = self.bp_dropdown = None
         self.bp_runes = self.bp_rune_tip = self.bp_top = None
-        self.loading_top = self.loading_bot = None
+        self.loading_top = self.loading_bot = self.loading_scout = None
         self.ingame_tab = self.ingame_tab_timers = self.ingame_matchup = None
 
         self.active_scene: str | None = None
@@ -713,7 +738,7 @@ class RankedPreviewController:
         )
         from ranked_runes import get_champion_base_winrate, get_recommended_runes
 
-        self._hide_panels(('loading_top', 'loading_bot', 'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
+        self._hide_panels(('loading_top', 'loading_bot', 'loading_scout', 'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
 
         primary_mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         if client_target and client_target[2] == 'client' and client_target[1]:
@@ -897,7 +922,11 @@ class RankedPreviewController:
         self._keep_popups_above()
 
     def _render_loading(self, *, force: bool = False) -> None:
-        from ranked_stats_views import LOADING_LAYOUT_VERSION, render_loading_ranked_row
+        from ranked_stats_views import (
+            LOADING_LAYOUT_VERSION,
+            render_loading_jungler_scout_bar,
+            render_loading_ranked_row,
+        )
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
                            'ingame_tab', 'ingame_tab_timers', 'ingame_matchup'))
@@ -928,6 +957,21 @@ class RankedPreviewController:
             panel.view_kind = 'ranked-loading'
             panel.inline_anchor = anchor
             panel.show_decoration(img)
+
+        scout_rendered = render_loading_jungler_scout_bar(snap.get('junglerScout'), width, height)
+        if scout_rendered is None:
+            if self.loading_scout is not None and getattr(self.loading_scout, 'desired', False):
+                self.loading_scout.hide()
+        else:
+            s_img, s_anchor = scout_rendered
+            if self.loading_scout is None:
+                self.loading_scout = self._make_panel(mon, decorative=True)
+            self.loading_scout.mon = mon
+            self.loading_scout.target_hwnd, self.loading_scout.target_rect, self.loading_scout.target_kind = None, rect, 'game'
+            self.loading_scout.view_kind = 'ranked-loading-scout'
+            self.loading_scout.inline_anchor = s_anchor
+            self.loading_scout.show_decoration(s_img)
+
         self._render_key = key
 
     def _render_ingame(self, settings: Any = None, *, force: bool = False, cursor_pos: tuple[int, int] | None = None) -> None:
@@ -946,7 +990,7 @@ class RankedPreviewController:
         )
 
         self._hide_panels(('bp_left', 'bp_right', 'bp_dropdown', 'bp_runes', 'bp_rune_tip', 'bp_top',
-                           'loading_top', 'loading_bot'))
+                           'loading_top', 'loading_bot', 'loading_scout'))
         mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
         key = ('ingame', rect)
@@ -973,7 +1017,8 @@ class RankedPreviewController:
                 self.ingame_tab.show_decoration(img)
 
             card_data = build_matchup_card_data(snap['myChampionId'], snap['enemyChampionId'], snap['lane'])
-            matchup_rendered = render_matchup_card(card_data, width, height)
+            scout_for_preview = snap.get('junglerScout') if getattr(settings, 'ranked_jungler_scout_enabled', True) else None
+            matchup_rendered = render_matchup_card(card_data, width, height, jungler_scout=scout_for_preview)
             if matchup_rendered is not None:
                 img, anchor = matchup_rendered
                 # When previewing Tab and ~ card simultaneously, place the centered ~ card cleanly below Tab.

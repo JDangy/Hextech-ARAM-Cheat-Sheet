@@ -76,7 +76,7 @@ class WpfRankedModeXamlAndCompileTests(unittest.TestCase):
         self.assertIsNotNone(ranked_settings_node)
         ranked_settings_names = _named_descendants(ranked_settings_node)
         expected_ranked_controls = {
-            'RankedStats', 'RankedSgp', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
+            'RankedStats', 'RankedSgp', 'RankedJunglerScout', 'RankedBpCounter', 'CounterSrcDual', 'CounterSrcQq101', 'CounterSrcOpgg',
             'RankedBpRunes', 'RankedBpComp', 'RankedMatchupCard', 'RankedSpellStopwatch',
             'RankedLedger', 'RankedAutoUpdate', 'RankedCustomPractice', 'ResetRanked',
         }
@@ -172,6 +172,7 @@ $checks = @{
     'ResetRanked' = 'System.Windows.Controls.Button'
     'RankedStats' = 'System.Windows.Controls.CheckBox'
     'RankedSgp' = 'System.Windows.Controls.CheckBox'
+    'RankedJunglerScout' = 'System.Windows.Controls.CheckBox'
     'RankedBpCounter' = 'System.Windows.Controls.CheckBox'
     'CounterSrcDual' = 'System.Windows.Controls.Button'
     'CounterSrcQq101' = 'System.Windows.Controls.Button'
@@ -228,9 +229,9 @@ Write-Output 'XAML_LOAD_OK'
         self.assertNotIn('ranked', reset_draft_line.lower())
         for aram_field in ('draftRankEnabled', 'team', 'routes', 'loading', 'draftRankFrame'):
             self.assertIn(aram_field, reset_draft_line)
-        # ResetRanked must reset all 11 ranked fields (including rankedSgp=true, rankedSpellStopwatch=false & rankedCustomPractice=false)
+        # ResetRanked must reset all 12 ranked fields (including rankedSgp=true, rankedJunglerScout=true, rankedSpellStopwatch=false & rankedCustomPractice=false)
         for ranked_field in (
-            'rankedStats', 'rankedSgp', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
+            'rankedStats', 'rankedSgp', 'rankedJunglerScout', 'rankedBpCounter', 'rankedBpRunes', 'rankedBpComp',
             'rankedMatchupCard', 'rankedLedger', 'rankedAutoUpdate', 'rankedSpellStopwatch',
             'rankedCustomPractice', 'rankedCounterSource',
         ):
@@ -240,10 +241,10 @@ Write-Output 'XAML_LOAD_OK'
         for aram_field in ('draftRankEnabled', 'draftRankFrame', 's.team', 's.routes', 's.loading', 's.tab', 's.shop'):
             self.assertNotIn(aram_field, reset_ranked_line)
 
-        # Verify all 11 JSON keys remain 100% intact in RuneDesktop.cs
+        # Verify all 12 JSON keys remain 100% intact in RuneDesktop.cs
         desktop_src = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
         for key in (
-            'ranked_stats_enabled', 'ranked_sgp_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
+            'ranked_stats_enabled', 'ranked_sgp_enabled', 'ranked_jungler_scout_enabled', 'ranked_bp_counter_enabled', 'ranked_bp_runes_enabled',
             'ranked_bp_comp_enabled', 'ranked_matchup_card_enabled', 'ranked_ledger_enabled',
             'ranked_auto_update_enabled', 'ranked_spell_stopwatch_enabled',
             'ranked_custom_practice_enabled', 'ranked_counter_source',

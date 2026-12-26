@@ -2482,3 +2482,360 @@ def render_tab_stopwatch_strip(
     strip_x = max(4, min(width - panel_w - 4, strip_x))
 
     return img, (strip_x, anchor_y), hotspots
+
+
+# ---------------------------------------------------------------------------
+# Enemy Jungler Scout Bar (Loading Bottom Capsule + Shared Inline Strip Craft)
+# ---------------------------------------------------------------------------
+
+_SCOUT_GOLD = (228, 198, 126, 255)
+_SCOUT_IVORY = (242, 234, 216, 255)
+_SCOUT_CYAN = (108, 214, 200, 255)
+_SCOUT_CORAL = (232, 134, 128, 255)
+_SCOUT_AMBER = (236, 186, 108, 255)
+_SCOUT_SAMPLE = (196, 174, 126, 242)
+_SCOUT_DIV = (146, 124, 80, 152)
+_SCOUT_DOT = (156, 146, 124, 210)
+
+
+def _scout_sample_label(scout: dict[str, Any]) -> str:
+    """Guarantee a non-empty mandatory reference sample count label for every scout status."""
+    raw = str(scout.get('sampleLabel') or '').strip()
+    if raw:
+        return raw
+    status = str(scout.get('status') or '')
+    sn = int(scout.get('summarySampleCount') or 0)
+    dk = int(scout.get('detailsSampleCount') or 0)
+    tn = max(sn, int(scout.get('totalTargetCount') or sn))
+    if status == 'insufficient':
+        return f'仅 {sn} 局打野样本'
+    if status == 'loading_details':
+        if dk > 0:
+            return f'参考 {dk}/{tn} 局 · 补拉中'
+        return f'汇总参考 {sn} 局 · 正在补齐开野...'
+    if dk > 0:
+        return f'参考 {dk} 局'
+    return f'汇总参考 {sn} 局'
+
+
+def build_jungler_scout_display_groups(
+    scout: dict[str, Any] | None,
+) -> list[list[tuple[str, tuple[int, int, int, int], bool]]]:
+    """Build ordered color-coded display groups for the enemy jungler scout bar.
+
+    Each group is a list of `(text, rgba, bold)` runs separated visually by subtle gold hairlines.
+    Always preserves the leading `敌方打野 · <英雄>` group and the trailing sample-count group.
+    """
+    if not isinstance(scout, dict):
+        return []
+    status = str(scout.get('status') or '').strip()
+    if status not in ('loading_details', 'ready', 'partial', 'insufficient'):
+        return []
+
+    champ = str(scout.get('enemyChampionName') or '打野').strip() or '打野'
+    head_group: list[tuple[str, tuple[int, int, int, int], bool]] = [
+        ('敌方打野', _SCOUT_GOLD, True),
+        (' · ', _SCOUT_DOT, False),
+        (champ, _SCOUT_IVORY, True),
+    ]
+
+    if status == 'insufficient':
+        sn = int(scout.get('summarySampleCount') or 0)
+        msg = str(scout.get('openingText') or f'仅 {sn} 局打野样本，暂无开野偏好').strip()
+        return [
+            head_group,
+            [(msg, _SCOUT_SAMPLE, False)],
+        ]
+
+    groups: list[list[tuple[str, tuple[int, int, int, int], bool]]] = [head_group]
+
+    opening = str(scout.get('openingText') or '').strip()
+    same_champ = str(scout.get('sameChampText') or '').strip()
+    if opening:
+        g_open: list[tuple[str, tuple[int, int, int, int], bool]] = [(opening, _SCOUT_IVORY, True)]
+        if same_champ:
+            g_open.append((' · ', _SCOUT_DOT, False))
+            g_open.append((same_champ, _SCOUT_CYAN, True))
+        groups.append(g_open)
+
+    gank = str(scout.get('gankText') or '').strip()
+    if gank:
+        g_col = _SCOUT_AMBER if '偏抓' in gank else (_SCOUT_CORAL if '野区' in gank else _SCOUT_SAMPLE)
+        groups.append([(gank, g_col, True)])
+
+    style_tag = str(scout.get('styleTag') or '').strip()
+    invade_tag = str(scout.get('invadeTag') or '').strip()
+    obj_tag = str(scout.get('objectiveTag') or '').strip()
+    trait_runs: list[tuple[str, tuple[int, int, int, int], bool]] = []
+    for tag, col, is_b in (
+        (style_tag, _SCOUT_IVORY, False),
+        (invade_tag, _SCOUT_CORAL, True),
+        (obj_tag, _SCOUT_CYAN, False),
+    ):
+        if not tag:
+            continue
+        if trait_runs:
+            trait_runs.append((' · ', _SCOUT_DOT, False))
+        trait_runs.append((tag, col, is_b))
+    if not trait_runs:
+        raw_trait = str(scout.get('traitText') or '').strip()
+        if raw_trait:
+            trait_runs.append((raw_trait, _SCOUT_IVORY, False))
+    if trait_runs:
+        groups.append(trait_runs)
+
+    sample_lbl = _scout_sample_label(scout)
+    groups.append([(sample_lbl, _SCOUT_SAMPLE, False)])
+    return groups
+
+
+def _measure_scout_groups(
+    groups: list[list[tuple[str, tuple[int, int, int, int], bool]]],
+    font_size: int,
+    sep_w: float,
+) -> float:
+    if not groups:
+        return 0.0
+    total = 0.0
+    for idx, grp in enumerate(groups):
+        if idx > 0:
+            total += sep_w
+        for txt, _, is_b in grp:
+            total += hx.measure_mixed(txt, font_size, bold=is_b, numeric_ascii=True)
+    return total
+
+
+def fit_jungler_scout_groups(
+    scout: dict[str, Any] | None,
+    max_width: float,
+    start_size: int,
+    min_size: int,
+    sep_w: float,
+) -> tuple[list[list[tuple[str, tuple[int, int, int, int], bool]]], int, float] | None:
+    """Fit color-coded scout groups into `max_width` via graceful compaction without dropping head or sample count."""
+    base_groups = build_jungler_scout_display_groups(scout)
+    if not base_groups:
+        return None
+    hi = max(9, int(start_size))
+    lo = max(9, min(hi, int(min_size)))
+    limit = max(40.0, float(max_width))
+
+    # Build progressive compaction candidates: full -> trim sameChamp -> trim objective -> drop traits -> drop gank
+    candidates: list[list[list[tuple[str, tuple[int, int, int, int], bool]]]] = [base_groups]
+    if len(base_groups) >= 3:
+        # Candidate 2: drop same-champ suffix from opening group if present
+        c2 = [list(g) for g in base_groups]
+        if len(c2[1]) >= 3:
+            c2[1] = [c2[1][0]]
+            candidates.append(c2)
+
+        # Candidate 3: keep only first trait run if multiple traits exist
+        base_c3 = c2 if len(candidates) > 1 else [list(g) for g in base_groups]
+        if len(base_c3) >= 4:
+            # Find trait group (immediately before sample group)
+            t_idx = len(base_c3) - 2
+            if t_idx >= 2 and len(base_c3[t_idx]) >= 3:
+                c3 = [list(g) for g in base_c3]
+                c3[t_idx] = [c3[t_idx][0]]
+                candidates.append(c3)
+
+        # Candidate 4: drop trait group while keeping head + opening + gank + sample
+        if len(base_c3) >= 4:
+            c4 = [list(g) for g in base_c3[:-2]] + [list(base_c3[-1])]
+            candidates.append(c4)
+
+        # Candidate 5: keep head + opening + sample
+        if len(base_c3) >= 3:
+            c5 = [list(base_c3[0]), list(base_c3[1]), list(base_c3[-1])]
+            candidates.append(c5)
+
+    for cand in candidates:
+        for sz in range(hi, lo - 1, -1):
+            sw = max(6.0, sep_w * (0.82 if sz < hi else 1.0))
+            w = _measure_scout_groups(cand, sz, sw)
+            if w <= limit:
+                return cand, sz, sw
+
+    # Final safety fallback at min_size: preserve head + sample intact, ellipsize middle if needed.
+    sw = max(6.0, sep_w * 0.78)
+    head = list(base_groups[0])
+    sample = list(base_groups[-1])
+    if len(base_groups) == 2:
+        head_w = _measure_scout_groups([head], lo, sw)
+        rem = max(24.0, limit - head_w - sw)
+        clipped = hx.fit_mixed_text(sample[0][0], rem, lo, bold=sample[0][2], numeric_ascii=True)
+        return [head, [(clipped, sample[0][1], sample[0][2])]], lo, sw
+
+    mid_txt = base_groups[1][0][0]
+    mid_col = base_groups[1][0][1]
+    mid_b = base_groups[1][0][2]
+    fixed_w = _measure_scout_groups([head], lo, sw) + _measure_scout_groups([sample], lo, sw) + 2.0 * sw
+    rem = limit - fixed_w
+    if rem >= 28.0:
+        clipped_mid = hx.fit_mixed_text(mid_txt, rem, lo, bold=mid_b, numeric_ascii=True)
+        return [head, [(clipped_mid, mid_col, mid_b)], sample], lo, sw
+    return [head, sample], lo, sw
+
+
+def draw_jungler_scout_inline_content(
+    img: Image.Image,
+    x0: float,
+    x1: float,
+    cy: float,
+    groups: list[list[tuple[str, tuple[int, int, int, int], bool]]],
+    font_size: int,
+    sep_w: float,
+    *,
+    centered: bool = True,
+    div_half_h: float = 5.5,
+    diamond_r: float = 2.6,
+    stroke_width: int = 1,
+) -> None:
+    """Render fitted enemy jungler scout groups with subtle gold dividers onto `img`."""
+    if not groups:
+        return
+    draw = ImageDraw.Draw(img)
+    lead_w = (2.0 * diamond_r + max(5.0, sep_w * 0.48)) if diamond_r > 0 else 0.0
+    content_w = _measure_scout_groups(groups, font_size, sep_w)
+    total_w = lead_w + content_w
+    if centered:
+        cur_x = (x0 + x1) / 2.0 - total_w / 2.0
+    else:
+        cur_x = float(x0)
+
+    if diamond_r > 0:
+        hx.draw_hex_diamond(draw, cur_x + diamond_r, cy, diamond_r, _SCOUT_GOLD)
+        cur_x += lead_w
+
+    for idx, grp in enumerate(groups):
+        if idx > 0:
+            div_x = round(cur_x + sep_w / 2.0)
+            draw.line((div_x, round(cy - div_half_h), div_x, round(cy + div_half_h)), fill=_SCOUT_DIV, width=1)
+            cur_x += sep_w
+        for txt, col, is_b in grp:
+            cur_x += hx.draw_mixed_text(
+                draw, cur_x, cy, txt, font_size, col,
+                bold=is_b, numeric_ascii=True,
+                stroke_width=stroke_width, stroke_fill=_LOAD_STROKE,
+            )
+
+
+def compute_loading_jungler_scout_rect(width: int, height: int) -> dict[str, Any] | None:
+    """Compute non-overlapping bottom-center safe rect below the lower 5 loading cards.
+
+    Strictly guarantees `top > bottom_card_bottom` and `bottom <= height` across 1280x720,
+    1600x900, 1920x1080, 2560x1440, 2560x1080 (21:9), and 1920x1200 (16:10).
+    """
+    slots_bot = loading_slot_rects(width, height, 1)
+    if not slots_bot:
+        return None
+    scale = float(slots_bot[0]['scale'])
+    card_bot = int(slots_bot[0]['card'][3])
+    grid_l = int(slots_bot[0]['card'][0])
+    grid_r = int(slots_bot[-1]['card'][2])
+    grid_cx = (grid_l + grid_r) / 2.0
+    grid_w = max(120, grid_r - grid_l)
+
+    avail_bot = height - card_bot
+    if avail_bot < 16:
+        return None
+
+    pref_h = max(17, round(52.0 * scale))
+    max_h = max(15, avail_bot - 2)
+    cap_h = min(pref_h, max_h)
+    top_gap = min(max(1, round(10.0 * scale)), max(1, (avail_bot - cap_h) // 2))
+    cap_y = card_bot + top_gap
+    if cap_y + cap_h > height:
+        cap_y = max(card_bot + 1, height - cap_h)
+    if cap_y <= card_bot or cap_y + cap_h > height:
+        return None
+
+    max_w = min(width - 12, grid_w)
+    return {
+        'scale': scale,
+        'cardBot': card_bot,
+        'gridLeft': grid_l,
+        'gridRight': grid_r,
+        'gridCx': grid_cx,
+        'maxWidth': max_w,
+        'top': cap_y,
+        'height': cap_h,
+        'bottom': cap_y + cap_h,
+    }
+
+
+def render_loading_jungler_scout_bar(
+    scout: dict[str, Any] | None,
+    width: int,
+    height: int,
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """Render the bottom-center translucent obsidian-gold enemy jungler scout capsule on loading screen."""
+    if not isinstance(scout, dict):
+        return None
+    geo = compute_loading_jungler_scout_rect(width, height)
+    if geo is None:
+        return None
+
+    scale = float(geo['scale'])
+    cap_h = int(geo['height'])
+    max_w = int(geo['maxWidth'])
+
+    pad_x = max(10, round(24.0 * scale))
+    diamond_r = max(2.0, round(4.8 * scale))
+    lead_w = 2.0 * diamond_r + max(5.0, round(12.0 * scale))
+    sep_w = max(10.0, round(26.0 * scale))
+
+    start_sz = max(10, min(cap_h - 6, round(25.0 * scale)))
+    min_sz = max(9, min(start_sz, round(18.0 * scale)))
+    avail_text_w = max(40.0, max_w - 2.0 * pad_x - lead_w)
+
+    fitted = fit_jungler_scout_groups(scout, avail_text_w, start_sz, min_sz, sep_w)
+    if fitted is None:
+        return None
+    groups, font_sz, used_sep = fitted
+
+    content_w = lead_w + _measure_scout_groups(groups, font_sz, used_sep)
+    cap_w = min(max_w, max(120, int(round(content_w + 2.0 * pad_x))))
+
+    # Build translucent obsidian pill with fine antique-gold 1px border & top highlight
+    y_t = np.linspace(0.0, 1.0, cap_h, dtype=np.float32)[:, None]
+    arr = np.zeros((cap_h, cap_w, 4), dtype=np.uint8)
+    for ch, (t_v, b_v) in enumerate(((10.0, 5.0), (16.0, 9.0), (26.0, 16.0))):
+        arr[:, :, ch] = np.rint(t_v + (b_v - t_v) * y_t).astype(np.uint8)
+    arr[:, :, 3] = np.rint(224.0 + 14.0 * y_t).astype(np.uint8)
+
+    radius = max(4, min(cap_h // 2, round(10.0 * scale)))
+    mask = Image.new('L', (cap_w, cap_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, cap_w - 1, cap_h - 1), radius=radius, fill=255)
+    img = Image.fromarray(arr, mode='RGBA')
+    img.putalpha(ImageChops.multiply(img.getchannel('A'), mask))
+
+    border_layer = Image.new('RGBA', (cap_w, cap_h), (0, 0, 0, 0))
+    bdraw = ImageDraw.Draw(border_layer)
+    bdraw.rounded_rectangle(
+        (0, 0, cap_w - 1, cap_h - 1),
+        radius=radius,
+        outline=(200, 170, 110, 198),
+        width=1,
+    )
+    img.alpha_composite(border_layer)
+    if cap_w > 2 * radius + 12 and cap_h >= 6:
+        hx.draw_arch_hline(img, radius + 2, cap_w - radius - 3, 1, color=hx.GOLD_SPECULAR, alpha=46, feather=max(6, cap_w // 8))
+
+    draw_jungler_scout_inline_content(
+        img,
+        pad_x,
+        cap_w - pad_x,
+        cap_h / 2.0,
+        groups,
+        font_sz,
+        used_sep,
+        centered=True,
+        div_half_h=max(3.5, cap_h * 0.24),
+        diamond_r=diamond_r,
+        stroke_width=1,
+    )
+
+    cap_x = round(float(geo['gridCx']) - cap_w / 2.0)
+    cap_x = max(4, min(width - cap_w - 4, cap_x))
+    return img, (cap_x, int(geo['top']))

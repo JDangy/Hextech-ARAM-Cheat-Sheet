@@ -1,19 +1,23 @@
 """Strictly read-only CN SGP (Service Gateway Proxy) pure-ranked match-history channel.
 
 Design & safety redlines:
-  1. HTTP GET only to built-in CN SGP `SUMMARY` endpoint (`.../player/{puuid}/SUMMARY`).
-     Strictly forbids `DETAILS`, `replay`, `leagues-ledge`, or any write/mutation endpoint.
+  1. HTTP GET only to built-in CN SGP `SUMMARY` endpoint (`.../player/{puuid}/SUMMARY`) and,
+     exclusively for single-target enemy jungler scouting via `JunglerScoutService`, read-only
+     `DETAILS` timeline (`.../products/lol/{match_id}/DETAILS`).
+     Strictly forbids `replay`, `leagues-ledge`, or any write/mutation endpoint.
   2. Read-only local LCU discovery for region (`platformId`) and entitlements token (`accessToken`).
      Tokens and PUUIDs are kept strictly in memory (short ~120s TTL), NEVER written to disk,
      and NEVER emitted into logs or error messages.
   3. Direct connection (`ProxyHandler({})`) bypassing system proxy/Clash, with standard public CA
      TLS verification (`ssl.create_default_context()`, `tlsInsecure=False`), no redirects.
-  4. Ultra-restrained rate limiting: max_workers=2, >=120ms spacing between requests, 6.0s timeout,
-     401 single retry after token refresh, and 429 exponential backoff with seamless LCU fallback.
+  4. Ultra-restrained rate limiting: max_workers=2, >=120ms spacing between requests, 6.0s SUMMARY
+     timeout / 6.5s DETAILS timeout, 401 single retry after token refresh, and 429 exponential
+     backoff with seamless LCU fallback.
 """
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import http.client
 import inspect
 import json
@@ -51,6 +55,10 @@ _ALLOWED_SGP_NETLOCS: frozenset[str] = frozenset(
 _ALLOWED_SGP_SUMMARY_RE = re.compile(
     r'^/match-history-query/v1/products/lol/player/[0-9A-Za-z._~%-]+/SUMMARY$'
 )
+_ALLOWED_SGP_DETAILS_RE = re.compile(
+    r'^/match-history-query/v1/products/lol/[0-9A-Za-z_-]{3,64}/DETAILS$'
+)
+_VALID_MATCH_ID_RE = re.compile(r'^[0-9A-Za-z_-]{3,64}$')
 _LOCAL_HOSTS = frozenset(('127.0.0.1', 'localhost'))
 _ALLOWED_LCU_SGP_PATHS = frozenset((
     '/lol-chat/v1/me',
@@ -62,7 +70,10 @@ _ALLOWED_LCU_SGP_PATHS = frozenset((
 DEFAULT_SGP_MAX_WORKERS = 2
 DEFAULT_SGP_MIN_INTERVAL = 0.12     # 120ms spacing between consecutive SGP requests
 DEFAULT_SGP_TIMEOUT = 6.0
+DEFAULT_SGP_DETAILS_TIMEOUT = 6.5
 DEFAULT_SGP_TOKEN_TTL = 120.0
+DEFAULT_SGP_SUMMARY_CACHE_TTL = 120.0
+DEFAULT_SGP_SUMMARY_CACHE_MAX = 32
 DEFAULT_SGP_LCU_TIMEOUT = 1.5
 DEFAULT_SGP_BACKOFF_BASE = 2.0
 DEFAULT_SGP_BACKOFF_MAX = 60.0
@@ -173,6 +184,38 @@ def validate_sgp_remote_url(url: str, method: str = 'GET') -> str:
             raise ValueError('Refusing forbidden SGP endpoint')
     if not _ALLOWED_SGP_SUMMARY_RE.fullmatch(path):
         raise ValueError('Refusing non-SUMMARY SGP endpoint')
+    return url
+
+
+def validate_sgp_details_url(url: str, method: str = 'GET') -> str:
+    """Enforce strict GET-only CN SGP `DETAILS` endpoint allowlist (exclusively for enemy jungler scout).
+
+    Strictly forbids `replay`, `leagues-ledge`, `/player/`, traversal, or non-allowlisted hosts.
+    """
+    if str(method).upper() != 'GET':
+        raise ValueError(f'Refusing non-GET SGP details request: {method}')
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != 'https':
+        raise ValueError(f'Refusing non-https SGP details url: {parts.scheme}')
+    if parts.username or parts.password:
+        raise ValueError('Refusing SGP details url with userinfo')
+    if parts.netloc.lower() not in _ALLOWED_SGP_NETLOCS:
+        raise ValueError(f'Refusing non-allowlisted SGP details host: {parts.netloc}')
+    path = parts.path or ''
+    unquoted = urllib.parse.unquote(path)
+    double_unquoted = urllib.parse.unquote(unquoted)
+    if (
+        '..' in path or '..' in unquoted or '..' in double_unquoted
+        or '\\' in unquoted or '\\' in double_unquoted
+        or '%2f' in path.lower() or '%5c' in path.lower()
+    ):
+        raise ValueError('Refusing unsafe SGP details path')
+    lower_path = unquoted.lower()
+    for forbidden in ('/replay', 'leagues-ledge', '/player/'):
+        if forbidden in lower_path:
+            raise ValueError('Refusing forbidden SGP details endpoint')
+    if not _ALLOWED_SGP_DETAILS_RE.fullmatch(path):
+        raise ValueError('Refusing non-DETAILS SGP endpoint')
     return url
 
 
@@ -467,6 +510,7 @@ class SgpClient:
         max_workers: int = DEFAULT_SGP_MAX_WORKERS,
         min_interval: float = DEFAULT_SGP_MIN_INTERVAL,
         timeout: float = DEFAULT_SGP_TIMEOUT,
+        details_timeout: float = DEFAULT_SGP_DETAILS_TIMEOUT,
         lcu_timeout: float = DEFAULT_SGP_LCU_TIMEOUT,
         token_ttl: float = DEFAULT_SGP_TOKEN_TTL,
         backoff_base: float = DEFAULT_SGP_BACKOFF_BASE,
@@ -482,6 +526,7 @@ class SgpClient:
         self.max_workers = max(1, min(2, int(max_workers)))
         self.min_interval = max(0.0, float(min_interval))
         self.timeout = max(0.5, float(timeout))
+        self.details_timeout = max(0.5, float(details_timeout))
         self.lcu_timeout = max(0.2, float(lcu_timeout))
         self.token_ttl = max(5.0, float(token_ttl))
         self.backoff_base = float(backoff_base)
@@ -503,6 +548,8 @@ class SgpClient:
         self._platform_checked: bool = False
         self._cached_token: str | None = None
         self._token_expires_at: float = 0.0
+        # Short in-memory raw SUMMARY cache so JunglerScoutService reuses page-0 without duplicate requests.
+        self._summary_cache: OrderedDict[tuple[str, str, int, int], tuple[float, dict[str, Any]]] = OrderedDict()
 
     def _get_lcu_credentials(self) -> tuple[str, str] | None:
         if self._port_token_fn is not None:
@@ -527,6 +574,7 @@ class SgpClient:
             self._platform_checked = False
             self._cached_token = None
             self._token_expires_at = 0.0
+            self._summary_cache.clear()
 
     def invalidate_token(self) -> None:
         with self._lock:
@@ -542,6 +590,7 @@ class SgpClient:
             self._token_expires_at = 0.0
             self._backoff_until = 0.0
             self._consecutive_429 = 0
+            self._summary_cache.clear()
 
     def in_backoff(self) -> bool:
         with self._lock:
@@ -646,14 +695,108 @@ class SgpClient:
                 now = self._clock()
             self._last_request_at = now
 
+    def get_cached_ranked_summary(
+        self,
+        puuid: str,
+        *,
+        queue_id: int | None = None,
+        count: int = DEFAULT_SGP_COUNT,
+        start_index: int = 0,
+    ) -> dict[str, Any] | None:
+        """Return a fresh in-memory cached raw SUMMARY response if available (zero network I/O)."""
+        norm_p = _norm_puuid(puuid)
+        if not norm_p:
+            return None
+        tag = sgp_tag_for_queue(queue_id)
+        cnt = max(1, min(DEFAULT_SGP_COUNT, int(count)))
+        start_idx = max(0, min(50, int(start_index)))
+        cache_key = (norm_p, tag, start_idx, cnt)
+        now = self._clock()
+        with self._lock:
+            entry = self._summary_cache.get(cache_key)
+            if entry is None:
+                return None
+            exp, payload = entry
+            if exp <= now:
+                self._summary_cache.pop(cache_key, None)
+                return None
+            self._summary_cache.move_to_end(cache_key)
+            return payload
+
+    def _put_cached_summary(
+        self,
+        puuid: str,
+        tag: str,
+        start_idx: int,
+        cnt: int,
+        payload: dict[str, Any],
+    ) -> None:
+        norm_p = _norm_puuid(puuid)
+        if not norm_p:
+            return
+        cache_key = (norm_p, tag, start_idx, cnt)
+        with self._lock:
+            self._summary_cache[cache_key] = (self._clock() + DEFAULT_SGP_SUMMARY_CACHE_TTL, payload)
+            self._summary_cache.move_to_end(cache_key)
+            while len(self._summary_cache) > DEFAULT_SGP_SUMMARY_CACHE_MAX:
+                self._summary_cache.popitem(last=False)
+
+    def _sgp_get_json_with_auth(
+        self,
+        url: str,
+        creds: tuple[str, str],
+        *,
+        timeout: float,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Execute one authenticated read-only SGP GET with 401 single refresh retry and 429 backoff."""
+        for attempt in range(2):
+            if self.in_backoff():
+                return 429, None
+            access_token = self.get_access_token(creds, force_refresh=(attempt == 1))
+            if not access_token:
+                return 0, None
+
+            req = urllib.request.Request(
+                url,
+                headers={
+                    'Authorization': 'Bearer ' + access_token,
+                    'Accept': 'application/json',
+                },
+                method='GET',
+            )
+            with self._semaphore:
+                self._pace_request()
+                try:
+                    with self._sgp_opener.open(req, timeout=timeout) as resp:
+                        status = int(getattr(resp, 'status', 200) or 200)
+                        raw_bytes = resp.read()
+                        data = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else None
+                    if status == 200 and isinstance(data, dict):
+                        self._note_success()
+                        return 200, data
+                    return status, None
+                except urllib.error.HTTPError as err:
+                    code = int(getattr(err, 'code', 0) or 0)
+                    if code == 401 and attempt == 0:
+                        self.invalidate_token()
+                        continue
+                    if code == 429:
+                        self._note_429()
+                        return 429, None
+                    return code, None
+                except (OSError, http.client.HTTPException, ValueError, TypeError):
+                    return 0, None
+        return 401, None
+
     def fetch_ranked_summary(
         self,
         puuid: str,
         *,
         queue_id: int | None = None,
         count: int = DEFAULT_SGP_COUNT,
+        start_index: int = 0,
     ) -> tuple[int, dict[str, Any] | None]:
-        """Query CN SGP pure-ranked `SUMMARY` (up to 25 games).
+        """Query CN SGP pure-ranked `SUMMARY` (up to 25 games per page, startIndex in [0, 50]).
 
         Returns `(http_status, parsed_json_or_none)`:
           - `200`: success with decoded JSON dict
@@ -676,46 +819,48 @@ class SgpClient:
 
         tag = sgp_tag_for_queue(queue_id)
         cnt = max(1, min(DEFAULT_SGP_COUNT, int(count)))
+        start_idx = max(0, min(50, int(start_index)))
         quoted_puuid = urllib.parse.quote(puuid.strip(), safe='-')
-        url = f'{sgp_host}/match-history-query/v1/products/lol/player/{quoted_puuid}/SUMMARY?startIndex=0&count={cnt}&tag={tag}'
+        url = (
+            f'{sgp_host}/match-history-query/v1/products/lol/player/{quoted_puuid}/SUMMARY'
+            f'?startIndex={start_idx}&count={cnt}&tag={tag}'
+        )
         validate_sgp_remote_url(url, method='GET')
 
-        # Attempt 0: cached token; on HTTP 401 refresh token once and retry once (attempt 1).
-        for attempt in range(2):
-            if self.in_backoff():
-                return 429, None
-            access_token = self.get_access_token(creds, force_refresh=(attempt == 1))
-            if not access_token:
-                return 0, None
+        status, data = self._sgp_get_json_with_auth(url, creds, timeout=self.timeout)
+        if status == 200 and isinstance(data, dict):
+            self._put_cached_summary(puuid, tag, start_idx, cnt, data)
+        return status, data
 
-            req = urllib.request.Request(
-                url,
-                headers={
-                    'Authorization': 'Bearer ' + access_token,
-                    'Accept': 'application/json',
-                },
-                method='GET',
-            )
-            with self._semaphore:
-                self._pace_request()
-                try:
-                    with self._sgp_opener.open(req, timeout=self.timeout) as resp:
-                        status = int(getattr(resp, 'status', 200) or 200)
-                        raw_bytes = resp.read()
-                        data = json.loads(raw_bytes.decode('utf-8')) if raw_bytes else None
-                    if status == 200 and isinstance(data, dict):
-                        self._note_success()
-                        return 200, data
-                    return status, None
-                except urllib.error.HTTPError as err:
-                    code = int(getattr(err, 'code', 0) or 0)
-                    if code == 401 and attempt == 0:
-                        self.invalidate_token()
-                        continue
-                    if code == 429:
-                        self._note_429()
-                        return 429, None
-                    return code, None
-                except (OSError, http.client.HTTPException, ValueError, TypeError):
-                    return 0, None
-        return 401, None
+    def fetch_game_details(
+        self,
+        match_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Strictly read-only CN SGP `DETAILS` timeline fetch for single-target enemy jungler scout.
+
+        Calls `GET {sgp_host}/match-history-query/v1/products/lol/{match_id}/DETAILS` with
+        independent 6.5s timeout, cached entitlements token, 401 single refresh, standard public CA
+        TLS, direct proxy bypass, and 429 backoff. Strictly forbids `replay` and never logs secrets.
+        """
+        if not isinstance(match_id, str):
+            return 0, None
+        cleaned_mid = match_id.strip()
+        if not cleaned_mid or not _VALID_MATCH_ID_RE.fullmatch(cleaned_mid):
+            return 0, None
+        if self.in_backoff():
+            return 429, None
+
+        creds = self._get_lcu_credentials()
+        if not creds:
+            return 0, None
+        platform = self.discover_platform(creds)
+        sgp_host = sgp_host_for_platform(platform) if platform else None
+        if not sgp_host:
+            return 0, None
+
+        url = f'{sgp_host}/match-history-query/v1/products/lol/{cleaned_mid}/DETAILS'
+        validate_sgp_details_url(url, method='GET')
+        req_timeout = self.details_timeout if timeout is None else max(0.5, float(timeout))
+        return self._sgp_get_json_with_auth(url, creds, timeout=req_timeout)

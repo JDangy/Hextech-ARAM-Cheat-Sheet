@@ -18,7 +18,7 @@ from tools.bundle_unpack import Resource
 
 ROOT = Path(__file__).resolve().parent
 DESKTOP = ROOT / 'desktop'
-BUILD = ROOT / 'build'
+BUILD = Path(os.environ['HEXTECH_BUILD_DIR']) if os.environ.get('HEXTECH_BUILD_DIR') else (ROOT / 'build')
 MARKER = b'RuneBundle-Zstd-v1'
 SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
 RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
@@ -28,6 +28,7 @@ RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_counter.py',
     'mvp/vision/ranked_stats.py',
     'mvp/vision/ranked_sgp.py',
+    'mvp/vision/ranked_jungler_scout.py',
     'mvp/vision/ranked_stats_views.py',
     'mvp/vision/ranked_bp_overlay.py',
     'mvp/vision/ranked_runes.py',

@@ -1621,7 +1621,10 @@ def extract_gameflow_players(
             live_pos = normalize_lane(live_match.get('position')) if isinstance(live_match, dict) else None
             gf_pos = normalize_lane(member.get('selectedPosition') or member.get('assignedPosition'))
             position = live_pos or gf_pos
-            rows.append({
+            s1 = _positive_int(member.get('spell1Id'))
+            s2 = _positive_int(member.get('spell2Id'))
+            live_spells = live_match.get('summonerSpells') if isinstance(live_match, dict) and isinstance(live_match.get('summonerSpells'), dict) else None
+            row_entry: dict[str, Any] = {
                 'slot': idx,
                 'side': side_name,
                 'puuid': puuid,
@@ -1632,7 +1635,14 @@ def extract_gameflow_players(
                 'isSelf': is_self,
                 'isBot': is_bot,
                 'liveMatched': live_match is not None,
-            })
+            }
+            if s1 is not None:
+                row_entry['spell1Id'] = s1
+            if s2 is not None:
+                row_entry['spell2Id'] = s2
+            if live_spells is not None:
+                row_entry['summonerSpells'] = live_spells
+            rows.append(row_entry)
         return rows
 
     team_one = _parse_side(game_data.get('teamOne'), 'teamOne')
@@ -2485,6 +2495,9 @@ class LocalRankedClient:
                         item['archetypeTag'] = classify_player_archetype(item)
                 if p.get('positionSource') and 'positionSource' not in item:
                     item['positionSource'] = p['positionSource']
+                for spell_key in ('spell1Id', 'spell2Id', 'summonerSpells'):
+                    if p.get(spell_key) is not None and spell_key not in item:
+                        item[spell_key] = p[spell_key]
                 results[idx] = item
         if _diags_out is not None:
             _diags_out.extend(diags)
