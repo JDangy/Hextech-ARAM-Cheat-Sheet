@@ -381,6 +381,14 @@ def build_enemy_stopwatch_rows(
     snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build 5 row specs aligned 1:1 with the enemy team rows in `render_tab_ranked_board`."""
+    raw_team = list(enemy_team or ())[:5]
+    valid_team = [p for p in raw_team if isinstance(p, dict)]
+    if len(valid_team) >= 2 or any(p is None for p in raw_team):
+        from ranked_stats_views import align_team_to_canonical_slots
+        aligned_team: list[dict[str, Any] | None] = align_team_to_canonical_slots(raw_team)
+    else:
+        aligned_team = [valid_team[0] if valid_team else None, None, None, None, None]
+
     live_by_cid: dict[int, dict[str, Any]] = {}
     target_team = str(enemy_live_team or '').upper()
     if isinstance(live_playerlist, list):
@@ -396,7 +404,7 @@ def build_enemy_stopwatch_rows(
 
     rows: list[dict[str, Any]] = []
     for row_idx in range(5):
-        player = enemy_team[row_idx] if row_idx < len(enemy_team) else None
+        player = aligned_team[row_idx] if row_idx < len(aligned_team) else None
         if not isinstance(player, dict):
             rows.append({
                 'rowIndex': row_idx,

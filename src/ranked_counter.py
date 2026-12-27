@@ -301,6 +301,65 @@ def queue_metadata(
     }
 
 
+def order_bp_team_members(
+    members: Any,
+    actions: Any = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Order up to 5 BP team members by real client visual 1-5 pick order.
+
+    Supports both Riot LCU pick-order swap semantics:
+      - Mode A (`pickOrderSwaps`): `myTeam`/`theirTeam` array order stays unchanged while
+        `actions` (`type == 'pick'`) swap `actorCellId` across pick turns.
+      - Mode B (reordered team array / early phase without pick actions): falls back to
+        the team array's own order when pick actions are absent for those cells.
+
+    Always preserves each member's original `cellId`; returns `[(visual_slot_idx, member), ...]`.
+    """
+    if not isinstance(members, list):
+        return []
+    indexed: list[tuple[int, dict[str, Any]]] = [
+        (orig_idx, member)
+        for orig_idx, member in enumerate(members[:5])
+        if isinstance(member, dict)
+    ]
+    if not indexed:
+        return []
+
+    member_cells = {
+        m.get('cellId')
+        for _, m in indexed
+        if type(m.get('cellId')) is int
+    }
+
+    pick_rank_by_cell: dict[int, tuple[int, int, int]] = {}
+    if member_cells and isinstance(actions, list):
+        for group_idx, group in enumerate(actions):
+            if not isinstance(group, list):
+                continue
+            for act_idx, action in enumerate(group):
+                if not isinstance(action, dict) or action.get('type') != 'pick':
+                    continue
+                actor = action.get('actorCellId')
+                if type(actor) is not int or actor not in member_cells:
+                    continue
+                if actor in pick_rank_by_cell:
+                    continue
+                raw_turn = action.get('pickTurn')
+                turn_key = raw_turn if type(raw_turn) is int else 0
+                pick_rank_by_cell[actor] = (group_idx, turn_key, act_idx)
+
+    if pick_rank_by_cell:
+        indexed.sort(
+            key=lambda pair: (
+                0 if pair[1].get('cellId') in pick_rank_by_cell else 1,
+                pick_rank_by_cell.get(pair[1].get('cellId'), (9999, 9999, 9999)),
+                pair[0],
+            )
+        )
+
+    return [(visual_idx, member) for visual_idx, (_, member) in enumerate(indexed)]
+
+
 def parse_bp_session(
     session: dict[str, Any] | None,
     *,
@@ -315,6 +374,7 @@ def parse_bp_session(
     Determines locked champions strictly from completed pick actions (`completed: true`)
     or finalization/game-starting phase with `championId > 0`. Hovered/intent champions
     with `completed: false` are NOT marked as locked.
+    Orders both teams by real client visual 1-5 pick order (`actions` pick turns -> team array fallback).
     """
     if not isinstance(session, dict):
         return None
@@ -364,11 +424,7 @@ def parse_bp_session(
 
     def _parse_team(members: Any, *, allow_self: bool) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        if not isinstance(members, list):
-            return rows
-        for idx, member in enumerate(members[:5]):
-            if not isinstance(member, dict):
-                continue
+        for idx, member in order_bp_team_members(members, actions):
             cell = member.get('cellId')
             cell_id = cell if type(cell) is int else None
             member_cid = _positive_int(member.get('championId'))
@@ -393,6 +449,7 @@ def parse_bp_session(
             assigned = normalize_lane(member.get('assignedPosition'))
             rows.append({
                 'slot': idx,
+                'pickOrder': idx,
                 'cellId': cell_id,
                 'championId': cid,
                 'locked': locked,
@@ -492,22 +549,24 @@ def _normalize_side_name(side: Any) -> str | None:
     return None
 
 
-def _unpack_manual_entry(value: Any) -> tuple[int | None, str | None, int | None]:
-    """Accept `(champion_id, lane)`, `{'championId', 'lane', 'cellId'}`, or bare lane string."""
+def _unpack_manual_entry(value: Any) -> tuple[int | None, str | None, int | None, str | None]:
+    """Accept `(champion_id, lane)`, `{'championId', 'lane', 'cellId', 'baseAssignedPosition'}`, or bare lane string."""
     if isinstance(value, str):
-        return None, normalize_lane(value), None
+        return None, normalize_lane(value), None, None
     if isinstance(value, (tuple, list)) and len(value) >= 2:
         cid = _positive_int(value[0])
         lane = normalize_lane(value[1])
         cell_id = value[2] if len(value) >= 3 and type(value[2]) is int else None
-        return cid, lane, cell_id
+        base_pos = normalize_lane(value[3]) if len(value) >= 4 else None
+        return cid, lane, cell_id, base_pos
     if isinstance(value, dict):
         cid = _positive_int(value.get('championId'))
         lane = normalize_lane(value.get('lane'))
         raw_cell = value.get('cellId')
         cell_id = raw_cell if type(raw_cell) is int else None
-        return cid, lane, cell_id
-    return None, None, None
+        base_pos = normalize_lane(value.get('baseAssignedPosition'))
+        return cid, lane, cell_id, base_pos
+    return None, None, None, None
 
 
 def prune_manual_lanes(
@@ -516,13 +575,17 @@ def prune_manual_lanes(
 ) -> dict[tuple[str, int], dict[str, Any]]:
     """Keep only valid manual lane overrides matching currently locked slots & championIds.
 
+    Tracks players across pick-order swaps by `cellId` (or unique `championId`) FIRST before
+    falling back to `slot`, automatically migrating the override to the player's new slot.
     Automatically drops overrides when a slot unlocks, swaps to a different championId,
-    or belongs to a different cellId/lobby.
+    belongs to a different cellId/lobby, or receives a genuinely new `assignedPosition`
+    (e.g. via `positionSwaps`).
     """
     if not isinstance(manual_lanes, dict) or not isinstance(bp_state, dict):
         return {}
     by_side_slot: dict[tuple[str, int], dict[str, Any]] = {}
     by_side_cell: dict[tuple[str, int], dict[str, Any]] = {}
+    by_side_champ: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for side in ('myTeam', 'theirTeam'):
         for idx, slot in enumerate((bp_state.get(side) or [])[:5]):
             if not isinstance(slot, dict):
@@ -532,6 +595,9 @@ def prune_manual_lanes(
             cid_cell = slot.get('cellId')
             if type(cid_cell) is int:
                 by_side_cell[(side, cid_cell)] = slot
+            cur_c = _positive_int(slot.get('championId'))
+            if cur_c is not None:
+                by_side_champ.setdefault((side, cur_c), []).append(slot)
 
     cleaned: dict[tuple[str, int], dict[str, Any]] = {}
     for raw_key, raw_val in manual_lanes.items():
@@ -541,12 +607,26 @@ def prune_manual_lanes(
         if side is None or type(raw_key[1]) is not int:
             continue
         slot_ref = raw_key[1]
-        saved_cid, lane, saved_cell = _unpack_manual_entry(raw_val)
+        saved_cid, lane, saved_cell, saved_base_pos = _unpack_manual_entry(raw_val)
         if lane not in CANONICAL_LANES:
             continue
-        slot = by_side_slot.get((side, slot_ref))
-        if slot is None and (side, slot_ref) in by_side_cell:
-            slot = by_side_cell[(side, slot_ref)]
+        slot = None
+        if saved_cell is not None:
+            # Identity-first lookup: follows the player cleanly when pick order swaps!
+            slot = by_side_cell.get((side, saved_cell))
+        else:
+            slot = by_side_slot.get((side, slot_ref))
+            if slot is None and (side, slot_ref) in by_side_cell:
+                slot = by_side_cell[(side, slot_ref)]
+            # If slot_ref now holds a different champion (pick-order swap without saved_cell),
+            # try locating the same locked champion uniquely on that side.
+            if (
+                saved_cid is not None
+                and (slot is None or _positive_int(slot.get('championId')) != saved_cid)
+            ):
+                champ_matches = by_side_champ.get((side, saved_cid)) or ()
+                if len(champ_matches) == 1:
+                    slot = champ_matches[0]
         if slot is None or not slot.get('locked'):
             continue
         cur_cid = _positive_int(slot.get('championId'))
@@ -557,12 +637,24 @@ def prune_manual_lanes(
         cur_cell = slot.get('cellId') if type(slot.get('cellId')) is int else None
         if saved_cell is not None and cur_cell is not None and saved_cell != cur_cell:
             continue
+        cur_assigned = normalize_lane(slot.get('assignedPosition'))
+        if (
+            side == 'myTeam'
+            and saved_base_pos is not None
+            and cur_assigned is not None
+            and cur_assigned != saved_base_pos
+        ):
+            # Official assignedPosition changed via positionSwaps: clear stale manual override.
+            continue
         slot_idx = int(slot.get('slot', slot_ref))
-        cleaned[(side, slot_idx)] = {
+        entry_out: dict[str, Any] = {
             'championId': cur_cid,
             'lane': lane,
             'cellId': cur_cell,
         }
+        if cur_assigned is not None:
+            entry_out['baseAssignedPosition'] = cur_assigned
+        cleaned[(side, slot_idx)] = entry_out
     return cleaned
 
 
@@ -575,6 +667,7 @@ def _extract_side_manual_lanes(
         return {}
     by_slot: dict[int, dict[str, Any]] = {}
     by_cell: dict[int, dict[str, Any]] = {}
+    by_champ: dict[int, list[dict[str, Any]]] = {}
     for idx, slot in enumerate(team_slots[:5]):
         if not isinstance(slot, dict):
             continue
@@ -583,15 +676,26 @@ def _extract_side_manual_lanes(
         cell = slot.get('cellId')
         if type(cell) is int:
             by_cell[cell] = slot
+        cur_c = _positive_int(slot.get('championId'))
+        if cur_c is not None:
+            by_champ.setdefault(cur_c, []).append(slot)
 
     resolved: dict[int, str] = {}
     for raw_key, raw_val in manual_lanes.items():
         if type(raw_key) is not int:
             continue
-        saved_cid, lane, saved_cell = _unpack_manual_entry(raw_val)
+        saved_cid, lane, saved_cell, saved_base_pos = _unpack_manual_entry(raw_val)
         if lane not in CANONICAL_LANES:
             continue
-        slot = by_slot.get(raw_key) or by_cell.get(raw_key)
+        slot = by_cell.get(saved_cell) if saved_cell is not None else (by_slot.get(raw_key) or by_cell.get(raw_key))
+        if (
+            saved_cell is None
+            and saved_cid is not None
+            and (slot is None or _positive_int(slot.get('championId')) != saved_cid)
+        ):
+            champ_matches = by_champ.get(saved_cid) or ()
+            if len(champ_matches) == 1:
+                slot = champ_matches[0]
         if not slot or not slot.get('locked'):
             continue
         cur_cid = _positive_int(slot.get('championId'))
@@ -599,6 +703,9 @@ def _extract_side_manual_lanes(
             continue
         cur_cell = slot.get('cellId') if type(slot.get('cellId')) is int else None
         if saved_cell is not None and cur_cell is not None and saved_cell != cur_cell:
+            continue
+        cur_assigned = normalize_lane(slot.get('assignedPosition'))
+        if saved_base_pos is not None and cur_assigned is not None and cur_assigned != saved_base_pos:
             continue
         resolved[int(slot.get('slot', raw_key))] = lane
     return resolved
@@ -858,10 +965,12 @@ def compute_bp_counters(
             )
             out.append({
                 'slot': idx,
+                'pickOrder': slot.get('pickOrder', idx),
                 'cellId': slot.get('cellId'),
                 'championId': cid,
                 'locked': locked,
                 'isSelf': bool(slot.get('isSelf')),
+                'assignedPosition': slot.get('assignedPosition'),
                 'lane': lane,
                 'laneLabel': LANE_LABELS_ZH.get(lane, '') if lane else '',
                 'laneFullLabel': LANE_FULL_LABELS_ZH.get(lane, '') if lane else '',

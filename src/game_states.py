@@ -1357,7 +1357,10 @@ def _loading_roster(players, me, *, own_first=False):
         if team in ('ORDER', 'CHAOS'):
             side = 'allies' if team == own_team else 'enemies'
             if len(teams[side]) < 5:
-                teams[side].append(_champion_key(player)[2])
+                cid_val = _champion_key(player)[2]
+                if cid_val is None and type(player.get('championId')) is int and player['championId'] > 0:
+                    cid_val = player['championId']
+                teams[side].append(cid_val)
                 (ally_members if side == 'allies' else enemy_members).append(player)
     # Live Client groups the physical loading rows by ORDER (top) and CHAOS
     # (bottom). Keep that order separate from the sidebars' local-player sides.
@@ -1377,6 +1380,34 @@ def _loading_roster(players, me, *, own_first=False):
             teams['localCardRow'] = 0 if own_team == 'ORDER' else 1
         else:
             del columns['allies']
+    elif not own_first:
+        # Summoner's Rift / Ranked loading cards are physically arranged left-to-right
+        # in canonical lane order (TOP, JUNGLE, MIDDLE, BOTTOM, UTILITY). Sort by
+        # live 2999 `position` when available so post-swap `allPlayers` lobby order
+        # never scrambles the loading-screen columns!
+        try:
+            from ranked_counter_data import CANONICAL_LANES, normalize_lane
+        except Exception:
+            CANONICAL_LANES, normalize_lane = None, None
+        if CANONICAL_LANES and normalize_lane:
+            lane_idx_map = {ln: i for i, ln in enumerate(CANONICAL_LANES)}
+            for side, members_list in (('allies', ally_members), ('enemies', enemy_members)):
+                if side not in columns or len(members_list) != 5:
+                    continue
+                pos_list = [normalize_lane(m.get('position')) for m in members_list]
+                known = [p for p in pos_list if p in lane_idx_map]
+                if len(known) >= 3:
+                    slots = [None] * 5
+                    unassigned = []
+                    for cid_val, pos_val in zip(columns[side], pos_list):
+                        if pos_val in lane_idx_map and slots[lane_idx_map[pos_val]] is None:
+                            slots[lane_idx_map[pos_val]] = cid_val
+                        else:
+                            unassigned.append(cid_val)
+                    empty_idx = [i for i in range(5) if slots[i] is None]
+                    for cid_val, target_i in zip(unassigned, empty_idx):
+                        slots[target_i] = cid_val
+                    columns[side] = slots
     if columns:
         sides = ('allies', 'enemies') if own_team == 'ORDER' else ('enemies', 'allies')
         teams['cardRows'] = [columns.get(side, [None] * 5) for side in sides]
@@ -1711,9 +1742,9 @@ class ChampSelectTracker:
                 bp.get('anonymous'),
                 bp.get('hasPendingBans'),
                 tuple(bp.get('bans') or ()),
-                tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
+                tuple((s.get('slot'), s.get('cellId'), s.get('pickOrder'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
                       for s in (bp.get('myTeam') or ())),
-                tuple((s.get('slot'), s.get('championId'), s.get('locked'))
+                tuple((s.get('slot'), s.get('cellId'), s.get('pickOrder'), s.get('championId'), s.get('locked'))
                       for s in (bp.get('theirTeam') or ())),
             )
         key = (p['heroId'], p['hero'],

@@ -408,13 +408,104 @@ def _circle_portrait(champion_id: int, size: int) -> Image.Image | None:
 _circle_portrait_at = hx.circle_portrait_at
 
 
+_CANONICAL_LANES_TUPLE = ('top', 'jungle', 'middle', 'bottom', 'utility')
+
+
+def align_team_to_canonical_slots(
+    players: list[dict[str, Any] | None],
+    *,
+    lane_map: dict[int, str] | None = None,
+) -> list[dict[str, Any] | None]:
+    """Shared 5-slot canonical lane aligner (`top, jungle, middle, bottom, utility`) for Tab, Loading, and Stopwatch.
+
+    Guarantees:
+      - Players with known canonical lanes ALWAYS land in their exact canonical slot (`0..4`).
+      - When 4 players have known lanes and 1 player has an empty/unknown lane (e.g. hidden/streamer-mode
+        Top laner), that 5th player is automatically placed into the sole empty canonical slot (`top`)
+        instead of sinking to index 4 and shifting the other 4 lanes!
+      - When a team truly has fewer than 5 players (e.g. 4v5 missing Top), empty canonical slots remain
+        `None` so the remaining 4 lanes stay 100% aligned with the opposing team / physical loading cards.
+      - Never mutates caller dicts.
+    """
+    raw = list(players or ())[:5]
+    if not raw:
+        return [None, None, None, None, None]
+
+    valid: list[tuple[int, dict[str, Any]]] = [
+        (idx, p) for idx, p in enumerate(raw) if isinstance(p, dict)
+    ]
+    if not valid:
+        return [None, None, None, None, None]
+
+    def _eff_lane(p: dict[str, Any]) -> str | None:
+        cid = p.get('championId')
+        if isinstance(lane_map, dict) and type(cid) is int and cid > 0:
+            mapped = _normalize_pos(lane_map.get(cid))
+            if mapped is not None:
+                return mapped
+        return _normalize_pos(p.get('position'))
+
+    lanes_of = [(idx, p, _eff_lane(p)) for idx, p in valid]
+    has_any_lane = any(ln is not None for _, _, ln in lanes_of)
+    if not has_any_lane:
+        slots: list[dict[str, Any] | None] = [None, None, None, None, None]
+        if len(raw) == 5 and any(item is None for item in raw):
+            for idx, p in valid:
+                slots[idx] = p
+        else:
+            for out_idx, (_, p) in enumerate(valid):
+                slots[out_idx] = p
+        return slots
+
+    slots = [None, None, None, None, None]
+    unassigned: list[tuple[int, dict[str, Any]]] = []
+    for orig_idx, p, ln in lanes_of:
+        if ln in _LANE_ORDER:
+            s_idx = _LANE_ORDER[ln]
+            if slots[s_idx] is None:
+                slots[s_idx] = p
+            else:
+                unassigned.append((orig_idx, p))
+        else:
+            unassigned.append((orig_idx, p))
+
+    if unassigned:
+        empty_indices = [i for i in range(5) if slots[i] is None]
+        # Sole unknown-lane player + sole empty canonical slot -> deduce exact missing lane (e.g. hidden Top!).
+        if len(unassigned) == 1 and len(empty_indices) == 1:
+            target_idx = empty_indices[0]
+            _, player = unassigned[0]
+            if not _normalize_pos(player.get('position')):
+                player = {**player, 'position': _CANONICAL_LANES_TUPLE[target_idx]}
+            slots[target_idx] = player
+        else:
+            remaining: list[tuple[int, dict[str, Any]]] = []
+            # If the input was already a 5-slot list with explicit None gaps, respect preserved empty index first.
+            preserve_idx = len(raw) == 5 and any(item is None for item in raw)
+            if preserve_idx:
+                for orig_idx, player in unassigned:
+                    if orig_idx in empty_indices:
+                        slots[orig_idx] = player
+                        empty_indices.remove(orig_idx)
+                    else:
+                        remaining.append((orig_idx, player))
+            else:
+                remaining = list(unassigned)
+            for (_, player), target_idx in zip(remaining, empty_indices):
+                slots[target_idx] = player
+
+    return slots
+
+
 def order_loading_team_players(
-    players: list[dict[str, Any]],
+    players: list[dict[str, Any] | None],
     *,
     card_row: list[int | None] | None = None,
+    lane_map: dict[int, str] | None = None,
 ) -> list[dict[str, Any] | None]:
-    """Order 5 team players to match physical loading-screen columns (I5)."""
-    valid = [p for p in (players or ()) if isinstance(p, dict)]
+    """Order 5 team players to match physical loading-screen columns (shared 5-slot canonical aligner)."""
+    raw = list(players or ())[:5]
+    valid = [p for p in raw if isinstance(p, dict)]
     if not valid:
         return []
     if card_row and len(card_row) == 5 and any(card_row):
@@ -435,14 +526,12 @@ def order_loading_team_players(
                     ordered[idx] = remaining.pop(0)
             return ordered
 
-    positions = [p.get('position') for p in valid]
-    known = [pos for pos in positions if pos in _LANE_ORDER]
-    if len(known) >= 3 and len(set(known)) == len(known):
-        return sorted(
-            valid,
-            key=lambda p: (_LANE_ORDER.get(p.get('position') or '', 99), p.get('slot') if p.get('slot') is not None else 99),
-        )[:5]
-    return list(valid[:5])
+    # Single-player Practice Tool / Custom (no canonical opponent row): keep at slot 0 unless explicitly slot-padded.
+    if len(valid) == 1 and not (len(raw) == 5 and any(item is None for item in raw)):
+        return [valid[0]]
+
+    aligned = align_team_to_canonical_slots(raw, lane_map=lane_map)
+    return aligned if any(item is not None for item in aligned) else []
 
 
 def tier_color(player: dict[str, Any] | None) -> tuple[int, int, int, int]:
@@ -828,12 +917,67 @@ def _measure_loading_premade_pill(
     scale: float,
     *,
     tight: bool = False,
+    stroke: int = 1,
 ) -> tuple[float, float, float, float]:
-    pad_x = max(2.8, (5.5 if tight else 8.0) * scale)
-    dot_r = max(1.4, (3.2 if tight else 3.8) * scale)
-    dot_gap = max(1.8, (3.8 if tight else 5.2) * scale)
-    tw = hx.measure_mixed(label, font_size, bold=True, numeric_ascii=True)
+    pad_x = max(2.8, (5.2 if tight else 7.8) * scale)
+    dot_r = max(1.4, (3.0 if tight else 3.6) * scale)
+    dot_gap = max(2.2, (3.6 if tight else 4.8) * scale)
+    tw = hx.measure_mixed(label, font_size, bold=True, numeric_ascii=True) + 2.0 * max(0, int(stroke))
     return pad_x + 2.0 * dot_r + dot_gap + tw + pad_x, pad_x, dot_r, dot_gap
+
+
+def _reserve_loading_premade_pill(
+    cell: Image.Image,
+    cy: float,
+    premade_label: str,
+    premade_gid: Any,
+    *,
+    left_x: float,
+    right_x: float,
+    scale: float,
+    max_height: float | None = None,
+) -> float:
+    """Measure, reserve, and draw the right-aligned `[• 双排]`/`[• 3黑]` capsule; returns remaining `avail_right`."""
+    lbl = str(premade_label or '').strip()
+    if not lbl:
+        return float(right_x)
+    span = max(24.0, float(right_x - left_x))
+    base_sz = max(9, round(19.0 * scale))
+    pm_h = max(12.5, round(30.0 * scale))
+    if max_height is not None:
+        pm_h = min(pm_h, max(11.0, float(max_height)))
+    pm_gap = max(4.0, 9.0 * scale)
+    max_pm_share = span * 0.48
+
+    chosen: tuple[float, float, float, float, int, float] | None = None
+    tight_first = span < max(155.0, 320.0 * scale)
+    tight_order = (True,) if tight_first else (False, True)
+    for tight_try in tight_order:
+        for sz_try in range(base_sz, 8, -1):
+            gap_try = pm_gap if not tight_try else max(3.5, pm_gap * 0.8)
+            pm_w, pad_x, dot_r, dot_gap = _measure_loading_premade_pill(lbl, sz_try, scale, tight=tight_try, stroke=1)
+            if pm_w + gap_try <= max_pm_share:
+                chosen = (pm_w, pad_x, dot_r, dot_gap, sz_try, gap_try)
+                break
+        if chosen is not None:
+            break
+
+    if chosen is None:
+        sz_try = 9
+        gap_try = max(3.0, pm_gap * 0.72)
+        pm_w, pad_x, dot_r, dot_gap = _measure_loading_premade_pill(lbl, sz_try, scale, tight=True, stroke=1)
+        if pm_w + gap_try >= span * 0.60:
+            return float(right_x)
+        chosen = (pm_w, pad_x, dot_r, dot_gap, sz_try, gap_try)
+
+    pm_w, pad_x, dot_r, dot_gap, sz_use, gap_use = chosen
+    pm_x0 = max(float(left_x) + 12.0, float(right_x) - pm_w)
+    _draw_tab_premade_pill(
+        cell, pm_x0, cy, pm_w, pm_h,
+        lbl, premade_gid, sz_use, scale * 1.45,
+        pad_x=pad_x, dot_r=dot_r, dot_gap=dot_gap,
+    )
+    return pm_x0 - gap_use
 
 
 def _draw_loading_band_line1(
@@ -848,31 +992,18 @@ def _draw_loading_band_line1(
     stroke: int = 1,
 ) -> None:
     """Draw Line 1 of the above-name loading band: Tier+LP + Unified WR/Games on left, Premade pill on right."""
-    draw = ImageDraw.Draw(cell)
     premade_label = str(player.get('premadeLabel') or '').strip()
     premade_gid = player.get('premadeGroupId')
 
-    # 1) Reserve right-aligned premade capsule first so Line 1 never overlaps it.
-    avail_right = float(right_x)
-    pm_spec: tuple[float, float, float, float, int, float] | None = None
-    if premade_label:
-        pm_sz = max(9, round(19.0 * scale))
-        pm_h = max(12.5, round(30.0 * scale))
-        tight_pm = (right_x - left_x) < max(155.0, 320.0 * scale)
-        pm_w, pad_x, dot_r, dot_gap = _measure_loading_premade_pill(premade_label, pm_sz, scale, tight=tight_pm)
-        pm_gap = max(4.0, 9.0 * scale)
-        if pm_w + pm_gap < (right_x - left_x) * 0.44:
-            pm_x0 = right_x - pm_w
-            pm_spec = (pm_x0, pm_w, pad_x, dot_r, pm_sz, pm_h)
-            avail_right = pm_x0 - pm_gap
-            _draw_tab_premade_pill(
-                cell, pm_x0, cy, pm_w, pm_h,
-                premade_label, premade_gid, pm_sz, scale * 1.45,
-                pad_x=pad_x, dot_r=dot_r, dot_gap=dot_gap,
-            )
-            draw = ImageDraw.Draw(cell)
+    # 1) Measure & reserve right-aligned premade capsule FIRST so Line 1 NEVER overlaps or clips it.
+    avail_right = _reserve_loading_premade_pill(
+        cell, cy, premade_label, premade_gid,
+        left_x=left_x, right_x=right_x, scale=scale,
+    )
+    draw = ImageDraw.Draw(cell)
 
-    avail_w = max(24.0, avail_right - left_x)
+    # Subtract 2 * stroke_width from available text width so outlined glyphs stay strictly left of avail_right.
+    avail_w = max(20.0, avail_right - left_x - 2.0 * max(0, int(stroke)))
 
     # 2) Build progressive Tier + WR/Games candidate waterfall (never drops tier or WR%).
     tier_lp = _format_loading_tier_with_lp(player)
@@ -940,12 +1071,12 @@ def _draw_loading_band_line1(
         sz = sz_lo
         g_try = max(3.0, sep_gap * 0.65)
         ww = sum(hx.measure_mixed(st, _seg_size(sz, sd), bold=(sd == 0), numeric_ascii=True) for st, _, sd in w_segs)
-        rem_t = max(16.0, avail_w - (g_try + ww if w_segs else 0.0))
+        rem_t = max(14.0, avail_w - (g_try + ww if w_segs else 0.0))
         t_txt = hx.fit_mixed_text(tier_levels[-1], rem_t, sz, bold=True, numeric_ascii=True)
         chosen = (t_txt, w_segs, sz, g_try)
 
     t_txt, w_segs, sz, g_use = chosen
-    cur_x = float(left_x)
+    cur_x = float(left_x) + float(stroke)
     adv = hx.draw_mixed_text(
         draw, cur_x, cy, t_txt, sz, tier_col,
         bold=True, numeric_ascii=True, stroke_width=stroke, stroke_fill=_LOAD_STROKE,
@@ -1135,8 +1266,9 @@ def render_loading_ranked_row(
     """
     if side_index not in (0, 1) or width < 800 or height < 600:
         return None
-    ordered = order_loading_team_players([p for p in players if p is not None], card_row=card_row)
-    if not ordered:
+    # Preserve explicit None slots when players is already 5-slot aligned!
+    ordered = order_loading_team_players(list(players or ()), card_row=card_row)
+    if not ordered or not any(p is not None for p in ordered):
         return None
 
     slots = loading_slot_rects(width, height, side_index)
@@ -1178,17 +1310,35 @@ def render_loading_ranked_row(
             cell = _render_loading_band_plate(
                 hw, hh, side_index, is_self=False, is_hidden=True, scale=scale,
             )
-            cdraw = ImageDraw.Draw(cell)
-            placeholder = '人机' if (player.get('isBot') or player.get('status') == 'bot') else '隐藏/暂无'
-            h_sz, h_text = _fit_mixed_size(
-                placeholder, max(16.0, hw - pad_l - pad_r), hidden_sz_hi, hidden_sz_lo,
-                bold=False, stroke=stroke,
-            )
-            hx.draw_mixed_text(
-                cdraw, hw / 2.0, hh * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
-                bold=False, numeric_ascii=True, align='center',
-                stroke_width=stroke, stroke_fill=_LOAD_STROKE,
-            )
+            is_bot_p = bool(player.get('isBot') or player.get('status') == 'bot')
+            placeholder = '人机' if is_bot_p else '隐藏/暂无'
+            pm_label = '' if is_bot_p else str(player.get('premadeLabel') or '').strip()
+            if pm_label:
+                avail_r = _reserve_loading_premade_pill(
+                    cell, hh * 0.5, pm_label, player.get('premadeGroupId'),
+                    left_x=pad_l, right_x=hw - pad_r, scale=scale, max_height=max(11.0, hh - 4.0),
+                )
+                cdraw = ImageDraw.Draw(cell)
+                h_sz, h_text = _fit_mixed_size(
+                    placeholder, max(16.0, avail_r - pad_l), hidden_sz_hi, hidden_sz_lo,
+                    bold=False, stroke=stroke,
+                )
+                hx.draw_mixed_text(
+                    cdraw, float(pad_l) + float(stroke), hh * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
+                    bold=False, numeric_ascii=True, align='left',
+                    stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+                )
+            else:
+                cdraw = ImageDraw.Draw(cell)
+                h_sz, h_text = _fit_mixed_size(
+                    placeholder, max(16.0, hw - pad_l - pad_r), hidden_sz_hi, hidden_sz_lo,
+                    bold=False, stroke=stroke,
+                )
+                hx.draw_mixed_text(
+                    cdraw, hw / 2.0, hh * 0.5, h_text, h_sz, _LOAD_HIDDEN_INK,
+                    bold=False, numeric_ascii=True, align='center',
+                    stroke_width=stroke, stroke_fill=_LOAD_STROKE,
+                )
             image.alpha_composite(cell, (hl - strip_left, ht - strip_top))
             continue
 
@@ -1302,7 +1452,9 @@ def order_team_players_by_lane(
     """Stably order up to 5 team players by canonical lane (TOP -> JUNGLE -> MID -> BOTTOM -> SUPPORT).
 
     Prefers authoritative `lane_map[championId]` when supplied, falling back to `player['position']`.
-    Missing or duplicate lanes stably preserve their original relative order.
+    When 4 of 5 players have unique canonical lanes and 1 has an empty/unknown lane (e.g. hidden
+    streamer-mode Top laner), places that 5th player into the sole missing canonical lane instead
+    of sinking them to index 4. Duplicate lanes stably preserve their original relative order.
     """
     valid = [p for p in (players or ()) if isinstance(p, dict)][:5]
     if len(valid) <= 1:
@@ -1315,6 +1467,12 @@ def order_team_players_by_lane(
             if mapped is not None:
                 return mapped
         return _normalize_pos(player.get('position'))
+
+    lanes = [_effective_lane(p) for p in valid]
+    known = [ln for ln in lanes if ln in _LANE_ORDER]
+    if len(valid) == 5 and len(known) == 4 and len(set(known)) == 4:
+        aligned = align_team_to_canonical_slots(valid, lane_map=lane_map)
+        return [p for p in aligned if p is not None]
 
     indexed = list(enumerate(valid))
     indexed.sort(key=lambda pair: (_LANE_ORDER.get(_effective_lane(pair[1]) or '', 99), pair[0]))
@@ -1775,15 +1933,44 @@ def render_tab_ranked_board(
         19px Beaufort personal equipment values + normalized horizontal gold bars + per-lane diffs.
     """
     geo = tab_ranked_board_geometry(width, height)
-    if geo is None or (not team_one and not team_two):
+    raw_one = list(team_one or ())[:5]
+    raw_two = list(team_two or ())[:5]
+    valid_one = [p for p in raw_one if isinstance(p, dict)]
+    valid_two = [p for p in raw_two if isinstance(p, dict)]
+    if geo is None or (not valid_one and not valid_two):
         return None
     from ranked_insights import format_gold_compact
 
-    team_one = order_team_players_by_lane(team_one)
-    team_two = order_team_players_by_lane(team_two)
+    use_canonical_slots = (
+        len(valid_one) >= 2
+        or len(valid_two) >= 2
+        or any(p is None for p in raw_one)
+        or any(p is None for p in raw_two)
+    )
+    if use_canonical_slots:
+        blue_slots = align_team_to_canonical_slots(raw_one)
+        red_slots = align_team_to_canonical_slots(raw_two)
+    else:
+        blue_slots = [valid_one[0] if valid_one else None, None, None, None, None]
+        red_slots = [valid_two[0] if valid_two else None, None, None, None, None]
 
-    blue_golds = [_player_visible_gold(p, 'ORDER', item_gold) for p in team_one[:5]]
-    red_golds = [_player_visible_gold(p, 'CHAOS', item_gold) for p in team_two[:5]]
+    has_any_blue = any(p is not None for p in blue_slots)
+    has_any_red = any(p is not None for p in red_slots)
+
+    def _slot_gold(player: dict[str, Any] | None, team_key: str, slot_idx: int) -> int | None:
+        if player is not None:
+            g = _player_visible_gold(player, team_key, item_gold)
+            if g is not None:
+                return g
+        if isinstance(item_gold, dict) and 0 <= slot_idx < 5:
+            by_tp = item_gold.get('byTeamPosition')
+            lane_key = _CANONICAL_LANES_TUPLE[slot_idx]
+            if isinstance(by_tp, dict) and (team_key, lane_key) in by_tp and by_tp[(team_key, lane_key)] is not None:
+                return max(0, int(round(float(by_tp[(team_key, lane_key)]))))
+        return None
+
+    blue_golds = [_slot_gold(blue_slots[i], 'ORDER', i) for i in range(5)]
+    red_golds = [_slot_gold(red_slots[i], 'CHAOS', i) for i in range(5)]
     has_gold = bool(
         any(g is not None for g in blue_golds)
         or any(g is not None for g in red_golds)
@@ -1958,8 +2145,13 @@ def render_tab_ranked_board(
     for idx in range(5):
         ry = y0 + idx * row_h
         cy = ry + row_h / 2.0
-        p_blue = team_one[idx] if idx < len(team_one) else None
-        p_red = team_two[idx] if idx < len(team_two) else None
+        p_blue = blue_slots[idx]
+        p_red = red_slots[idx]
+        # In extreme 4v5 where one side is missing a canonical lane slot while the opposing team has that lane
+        # (and this side is non-empty, i.e. not 1v0 Practice Tool), render an explicit `隐藏/暂无` placeholder
+        # so the remaining 4 lanes stay 100% locked to their opposing lanes!
+        render_missing_blue = (p_blue is None and p_red is not None and has_any_blue and use_canonical_slots)
+        render_missing_red = (p_red is None and p_blue is not None and has_any_red and use_canonical_slots)
 
         # Ultra-faint horizontal row hairline
         if idx > 0:
@@ -1969,16 +2161,16 @@ def render_tab_ranked_board(
 
         # --- BLUE SIDE (Left -> Right converging toward center axis) ---
         blue_g: int | None = None
-        opp_for_blue = p_red if p_red is not None else (_find_lane_opponent(p_blue, team_two, idx) if p_blue is not None else None)
-        opp_blue_g = _player_visible_gold(opp_for_blue, 'CHAOS', item_gold) if has_gold else None
+        opp_for_blue = p_red if p_red is not None else (_find_lane_opponent(p_blue, valid_two, idx) if p_blue is not None else None)
+        opp_blue_g = red_golds[idx] if (has_gold and red_golds[idx] is not None) else (_player_visible_gold(opp_for_blue, 'CHAOS', item_gold) if has_gold else None)
 
-        if p_blue is not None:
-            is_self = bool(p_blue.get('isSelf'))
+        if p_blue is not None or render_missing_blue:
+            is_self = bool(p_blue and p_blue.get('isSelf'))
             if is_self:
                 _draw_self_row_wash(img, safe_l - px(4), ry + px(2), (axis_l - safe_l) + px(2), row_h - px(4))
                 draw = ImageDraw.Draw(img)
 
-            cid = p_blue.get('championId')
+            cid = p_blue.get('championId') if p_blue is not None else None
             ax = safe_l + px(2)
             ay = ry + (row_h - avatar_sz) // 2
             hx.composite_metallic_circle(
@@ -1989,7 +2181,7 @@ def render_tab_ranked_board(
 
             # Personal equipment gold bar + oversized Beaufort numeral (ALWAYS shown even if stats hidden!)
             if has_gold:
-                blue_g = _player_visible_gold(p_blue, 'ORDER', item_gold)
+                blue_g = blue_golds[idx]
                 if isinstance(blue_g, int) and blue_g > 0:
                     bar_len = max(px(14), round(max_bar_w * (blue_g / float(max_player_gold))))
                     leads = (opp_blue_g is not None and blue_g >= opp_blue_g + 300)
@@ -2007,8 +2199,8 @@ def render_tab_ranked_board(
                 )
 
             tier_x = safe_l + px(34)
-            if p_blue.get('status') != 'ok':
-                blue_placeholder = '人机' if (p_blue.get('isBot') or p_blue.get('status') == 'bot') else '隐藏/暂无'
+            if p_blue is None or p_blue.get('status') != 'ok':
+                blue_placeholder = '人机' if (p_blue and (p_blue.get('isBot') or p_blue.get('status') == 'bot')) else '隐藏/暂无'
                 hx.draw_mixed_text(
                     draw, tier_x, cy, blue_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
@@ -2076,17 +2268,17 @@ def render_tab_ranked_board(
 
         # --- RED SIDE (Exact Mirror: Center Axis -> Right) ---
         red_g: int | None = None
-        opp_for_red = p_blue if p_blue is not None else (_find_lane_opponent(p_red, team_one, idx) if p_red is not None else None)
-        opp_red_g = _player_visible_gold(opp_for_red, 'ORDER', item_gold) if has_gold else None
+        opp_for_red = p_blue if p_blue is not None else (_find_lane_opponent(p_red, valid_one, idx) if p_red is not None else None)
+        opp_red_g = blue_golds[idx] if (has_gold and blue_golds[idx] is not None) else (_player_visible_gold(opp_for_red, 'ORDER', item_gold) if has_gold else None)
 
-        if p_red is not None:
-            is_self = bool(p_red.get('isSelf'))
+        if p_red is not None or render_missing_red:
+            is_self = bool(p_red and p_red.get('isSelf'))
             if is_self:
                 _draw_self_row_wash(img, axis_r + px(2), ry + px(2), (safe_r - axis_r) + px(2), row_h - px(4),
                                     anchor_right=True)
                 draw = ImageDraw.Draw(img)
 
-            cid = p_red.get('championId')
+            cid = p_red.get('championId') if p_red is not None else None
             ax = safe_r - px(2) - avatar_sz
             ay = ry + (row_h - avatar_sz) // 2
             hx.composite_metallic_circle(
@@ -2097,7 +2289,7 @@ def render_tab_ranked_board(
 
             # Personal equipment gold bar (growing rightward from center axis) + oversized Beaufort numeral
             if has_gold:
-                red_g = _player_visible_gold(p_red, 'CHAOS', item_gold)
+                red_g = red_golds[idx]
                 if isinstance(red_g, int) and red_g > 0:
                     bar_len = max(px(14), round(max_bar_w * (red_g / float(max_player_gold))))
                     leads = (opp_red_g is not None and red_g >= opp_red_g + 300)
@@ -2115,8 +2307,8 @@ def render_tab_ranked_board(
                 )
 
             tier_rx = safe_r - px(34)
-            if p_red.get('status') != 'ok':
-                red_placeholder = '人机' if (p_red.get('isBot') or p_red.get('status') == 'bot') else '隐藏/暂无'
+            if p_red is None or p_red.get('status') != 'ok':
+                red_placeholder = '人机' if (p_red and (p_red.get('isBot') or p_red.get('status') == 'bot')) else '隐藏/暂无'
                 hx.draw_mixed_text(
                     draw, tier_rx, cy, red_placeholder, tier_sz, (148, 152, 158, 210),
                     bold=False, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,

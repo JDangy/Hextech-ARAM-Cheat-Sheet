@@ -2245,6 +2245,9 @@ def apply_authoritative_lanes_to_teams(
         patched: list[dict[str, Any]] = []
         any_lane_changed = False
         for row in rows or ():
+            if row is None:
+                patched.append(None)
+                continue
             if not isinstance(row, dict):
                 continue
             cid = _positive_int(row.get('championId'))

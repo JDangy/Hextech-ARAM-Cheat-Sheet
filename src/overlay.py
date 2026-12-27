@@ -862,6 +862,7 @@ class Shower:
         scout_win = getattr(self, 'ranked_loading_scout_window', None)
         if scout_win is not None and scout_win.desired:
             scout_win.hide()
+        self.ranked_loading_roster_cache = None
 
     def _ranked_ledger_service(self):
         svc = getattr(self, 'ranked_ledger', None)
@@ -1050,15 +1051,27 @@ class Shower:
                     choice = action.removeprefix('lane-select:')
                     menu = getattr(self, 'ranked_bp_open_menu', None)
                     if isinstance(menu, dict):
-                        key = (menu['side'], int(menu['slot']))
+                        side_k = menu['side']
+                        key = (side_k, int(menu['slot']))
+                        menu_cell = menu.get('cellId')
                         if choice == 'auto':
                             self.ranked_bp_manual_lanes.pop(key, None)
+                            if menu_cell is not None:
+                                for mk in [
+                                    k for k, v in list(self.ranked_bp_manual_lanes.items())
+                                    if isinstance(k, tuple) and len(k) == 2 and k[0] == side_k
+                                    and isinstance(v, dict) and v.get('cellId') == menu_cell
+                                ]:
+                                    self.ranked_bp_manual_lanes.pop(mk, None)
                         elif choice in CANONICAL_LANES:
-                            self.ranked_bp_manual_lanes[key] = {
+                            entry = {
                                 'championId': int(menu['championId']),
                                 'lane': choice,
-                                'cellId': menu.get('cellId'),
+                                'cellId': menu_cell,
                             }
+                            if menu.get('assignedPosition') is not None:
+                                entry['baseAssignedPosition'] = menu['assignedPosition']
+                            self.ranked_bp_manual_lanes[key] = entry
                     self.close_ranked_bp_dropdown()
                     self.ranked_bp_key = None
                     changed = True
@@ -1089,6 +1102,7 @@ class Shower:
                         'slot': slot_idx,
                         'championId': int(slot['championId']),
                         'cellId': slot.get('cellId'),
+                        'assignedPosition': slot.get('assignedPosition'),
                     }
                     self.ranked_bp_hover_item = None
                     self.ranked_bp_dropdown_key = None
@@ -1772,8 +1786,9 @@ class Shower:
             return
 
         # Detect new BP lobby / phase reset so manual overrides never leak across games.
-        my_cells = tuple(s.get('cellId') for s in (bp.get('myTeam') or ()) if s.get('cellId') is not None)
-        their_cells = tuple(s.get('cellId') for s in (bp.get('theirTeam') or ()) if s.get('cellId') is not None)
+        # Use unordered frozensets of cellIds so in-lobby pick-order swaps NEVER reset stats or manual lanes!
+        my_cells = frozenset(s.get('cellId') for s in (bp.get('myTeam') or ()) if s.get('cellId') is not None)
+        their_cells = frozenset(s.get('cellId') for s in (bp.get('theirTeam') or ()) if s.get('cellId') is not None)
         session_sig = (getattr(self, 'visit', None), bp.get('queueId'), my_cells, their_cells)
         prev_sig = getattr(self, 'ranked_bp_session_sig', None)
         if prev_sig is not None and prev_sig != session_sig:
@@ -1921,19 +1936,51 @@ class Shower:
 
         allies_stats = None
         if stats_enabled:
-            sig = (bp.get('queueId'), tuple((s.get('cellId'), s.get('championId')) for s in bp.get('myTeam') or ()))
+            bp_my_team = bp.get('myTeam') or ()
+            sig = (
+                bp.get('queueId'),
+                tuple((s.get('slot'), s.get('cellId'), s.get('championId'), s.get('assignedPosition')) for s in bp_my_team),
+            )
             snapshot = self._ranked_stats_service().request_champ_select(
-                bp.get('queueId'), sig, anonymous=bool(bp.get('anonymous'))
+                bp.get('queueId'), sig, anonymous=bool(bp.get('anonymous')),
+                bp_team=list(bp_my_team),
             )
             if snapshot and snapshot.get('phase') == 'champ_select' and not snapshot.get('anonymous'):
-                allies_stats = snapshot.get('allies')
+                raw_allies = snapshot.get('allies')
+                if isinstance(raw_allies, list) and raw_allies and bp_my_team:
+                    # Strictly align teammate_stats[idx] to bp['myTeam'][idx] by cellId whenever available.
+                    by_cell = {
+                        r['cellId']: r
+                        for r in raw_allies
+                        if isinstance(r, dict) and type(r.get('cellId')) is int
+                    }
+                    if by_cell and all(
+                        isinstance(s, dict) and type(s.get('cellId')) is int and s['cellId'] in by_cell
+                        for s in bp_my_team
+                    ):
+                        allies_stats = [by_cell[s['cellId']] for s in bp_my_team]
+                    else:
+                        allies_stats = raw_allies
+                else:
+                    allies_stats = raw_allies
 
-        # Auto-close dropdown if its target slot unlocked or changed champion.
+        # Track open dropdown across pick-order swaps by cellId; auto-close if slot unlocked or swapped champ.
         open_menu = getattr(self, 'ranked_bp_open_menu', None)
         if isinstance(open_menu, dict):
             side_slots = counters.get(open_menu.get('side')) or ()
             s_idx = int(open_menu.get('slot', -1))
             cur_slot = side_slots[s_idx] if 0 <= s_idx < len(side_slots) else None
+            m_cell = open_menu.get('cellId')
+            if (not cur_slot or cur_slot.get('championId') != open_menu.get('championId')) and type(m_cell) is int:
+                relocated = next(
+                    (
+                        (i, s) for i, s in enumerate(side_slots)
+                        if isinstance(s, dict) and s.get('cellId') == m_cell
+                    ),
+                    None,
+                )
+                if relocated is not None:
+                    open_menu['slot'], cur_slot = relocated
             if not cur_slot or not cur_slot.get('locked') or cur_slot.get('championId') != open_menu.get('championId'):
                 self.close_ranked_bp_dropdown()
                 open_menu = None
@@ -1943,7 +1990,7 @@ class Shower:
         from ranked_stats import resolve_display_winrate
         stats_sig = tuple(
             (
-                s.get('status'), s.get('tierLabel'), resolve_display_winrate(s),
+                s.get('cellId'), s.get('status'), s.get('tierLabel'), resolve_display_winrate(s),
                 s.get('kda'), s.get('streakTag'), s.get('premadeGroupId'), s.get('premadeLabel'),
                 s.get('archetypeTag'), s.get('tiltTag'), s.get('coreTag'), s.get('dataSource'),
                 bool(s.get('historyPending')),
@@ -1955,9 +2002,9 @@ class Shower:
         key = (
             target, mon_rect, bp.get('queueId'), bp_enabled, stats_enabled, source,
             bans_sig,
-            tuple((s.get('slot'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
+            tuple((s.get('slot'), s.get('cellId'), s.get('pickOrder'), s.get('championId'), s.get('locked'), s.get('assignedPosition'))
                   for s in bp.get('myTeam') or ()),
-            tuple((s.get('slot'), s.get('championId'), s.get('locked'))
+            tuple((s.get('slot'), s.get('cellId'), s.get('pickOrder'), s.get('championId'), s.get('locked'))
                   for s in bp.get('theirTeam') or ()),
             stats_sig, manual_sig, open_sig, hover_btn, personal_matchup_sig,
             ranked_data_revision(),
@@ -2082,7 +2129,17 @@ class Shower:
 
     def refresh_ranked_loading(self, owner, ev, *, force=False):
         from ranked_insights import apply_authoritative_lanes_to_teams
-        from ranked_stats_views import render_loading_jungler_scout_bar, render_loading_ranked_row
+        from ranked_stats import (
+            resolve_display_winrate,
+            supplement_teams_from_live_playerlist,
+            supplement_teams_from_loading_roster,
+        )
+        from ranked_stats_views import (
+            LOADING_LAYOUT_VERSION,
+            order_team_players_by_lane,
+            render_loading_jungler_scout_bar,
+            render_loading_ranked_row,
+        )
 
         if not _is_ranked_mode_active(ev, getattr(self, 'settings', None)) or not getattr(self.settings, 'ranked_stats_enabled', True):
             self.clear_ranked_loading()
@@ -2100,11 +2157,25 @@ class Shower:
             return
         live_pl = svc.current_live_playerlist()
         resolved = self._resolve_match_lanes(ev, snapshot, live_pl)
-        team_one, team_two = apply_authoritative_lanes_to_teams(
-            snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
-        )
-        teams = (team_one, team_two)
-        if not any(teams):
+        team_one = list(snapshot.get('teamOne') or [])
+        team_two = list(snapshot.get('teamTwo') or [])
+        if isinstance(live_pl, list) and live_pl:
+            team_one, team_two = supplement_teams_from_live_playerlist(
+                team_one, team_two, live_pl, self_champion_id=ev.get('heroId'),
+            )
+        loading_roster = ev.get('loadingRoster') or getattr(self, 'ranked_loading_roster_cache', None)
+        if isinstance(loading_roster, dict):
+            team_one, team_two = supplement_teams_from_loading_roster(
+                team_one, team_two, loading_roster,
+                my_team=resolved.get('myTeam') if isinstance(resolved, dict) else None,
+            )
+        team_one, team_two = apply_authoritative_lanes_to_teams(team_one, team_two, resolved)
+        t1_lmap = resolved.get('teamOneLanesByChamp') if isinstance(resolved, dict) else None
+        t2_lmap = resolved.get('teamTwoLanesByChamp') if isinstance(resolved, dict) else None
+        team_one_aligned = order_team_players_by_lane(team_one, lane_map=t1_lmap)
+        team_two_aligned = order_team_players_by_lane(team_two, lane_map=t2_lmap)
+        teams = (team_one_aligned, team_two_aligned)
+        if not any(any(p is not None for p in side) for side in teams):
             return
         all_rows = [row for side in teams for row in side if isinstance(row, dict)]
         if (ev.get('lcuBlockedReason') == 'elevated_lockfile_empty'
@@ -2112,7 +2183,12 @@ class Shower:
                 and all(row.get('status') == 'hidden' for row in all_rows)):
             self.clear_ranked_loading()
             return
-        scout_snap = self._request_jungler_scout(sig, ev, snapshot, team_one, team_two, resolved, live_pl)
+        scout_snap = self._request_jungler_scout(
+            sig, ev, snapshot,
+            [p for p in team_one_aligned if isinstance(p, dict)],
+            [p for p in team_two_aligned if isinstance(p, dict)],
+            resolved, live_pl,
+        )
         scout_sig = (
             scout_snap.get('version'),
             scout_snap.get('status'),
@@ -2120,17 +2196,19 @@ class Shower:
             scout_snap.get('summarySampleCount'),
         ) if isinstance(scout_snap, dict) else None
         card_rows = (ev.get('loadingRoster') or {}).get('cardRows') or ()
+        eff_qid = ev.get('queueId') if ev.get('queueId') is not None else snapshot.get('queueId')
+        is_ranked_q = eff_qid in (420, 440)
         card_rows_sig = tuple(tuple(row) for row in card_rows) if len(card_rows) == 2 else ()
-        from ranked_stats import resolve_display_winrate
-        from ranked_stats_views import LOADING_LAYOUT_VERSION
         stats_sig = tuple(
             tuple((
-                p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                bool(p.get('isSelf')), bool(p.get('isBot')),
-                resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
-                p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'),
-                p.get('archetypeTag'), p.get('tiltTag'), p.get('coreTag'),
-                p.get('dataSource'), bool(p.get('historyPending')),
+                (
+                    p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
+                    bool(p.get('isSelf')), bool(p.get('isBot')),
+                    resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
+                    p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'),
+                    p.get('archetypeTag'), p.get('tiltTag'), p.get('coreTag'),
+                    p.get('dataSource'), bool(p.get('historyPending')),
+                ) if isinstance(p, dict) else None
             ) for p in side)
             for side in teams
         )
@@ -2142,7 +2220,15 @@ class Shower:
         if windows is None:
             windows = self.ranked_loading_windows = [None, None]
         for idx, team in enumerate(teams):
-            row_ids = list(card_rows[idx]) if len(card_rows) == 2 and len(card_rows[idx]) == 5 else None
+            has_canonical_lanes = sum(
+                1 for p in team if isinstance(p, dict) and p.get('position') in ('top', 'jungle', 'middle', 'bottom', 'utility')
+            ) >= 3
+            # In Ranked (420/440), physical loading cards are strictly TOP..UTILITY left-to-right;
+            # never let an unsorted card_row scramble canonical 5-slot alignment!
+            row_ids = (
+                None if (is_ranked_q and has_canonical_lanes)
+                else (list(card_rows[idx]) if len(card_rows) == 2 and len(card_rows[idx]) == 5 else None)
+            )
             rendered = render_loading_ranked_row(team, width, height, idx, card_row=row_ids)
             window = windows[idx]
             if rendered is None:
@@ -2211,11 +2297,11 @@ class Shower:
             my_champion_id=state.get('heroId'),
         )
         enemy_team = team_two if enemy_key == 'teamTwo' else team_one
-        if not enemy_team:
+        if not enemy_team or not any(isinstance(p, dict) for p in enemy_team):
             self.hide_ranked_tab_timers()
             return
 
-        enemy_cids = tuple(p.get('championId') for p in enemy_team[:5] if isinstance(p, dict))
+        enemy_cids = tuple(p.get('championId') if isinstance(p, dict) else None for p in enemy_team[:5])
         match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key, enemy_cids)
         sw.sync_match(match_key, active=True)
 
@@ -2346,6 +2432,11 @@ class Shower:
     def refresh_ranked_tab(self, owner, state, focused, tab_held, *, fresh=True, trigger='Tab'):
         from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import apply_authoritative_lanes_to_teams
+        from ranked_stats import (
+            attach_live_item_gold,
+            resolve_display_winrate,
+            supplement_teams_from_live_playerlist,
+        )
         from ranked_stats_views import order_team_players_by_lane, render_tab_ranked_board
 
         if (not focused or not tab_held or not fresh
@@ -2368,31 +2459,32 @@ class Shower:
             item_gold = snapshot.get('itemGold')
         live_pl = svc.current_live_playerlist()
         resolved = self._resolve_match_lanes(state, snapshot, live_pl)
-        team_one, team_two = apply_authoritative_lanes_to_teams(
-            snapshot.get('teamOne') or [], snapshot.get('teamTwo') or [], resolved
-        )
-        team_one = order_team_players_by_lane(
-            team_one,
-            lane_map=resolved.get('teamOneLanesByChamp') if isinstance(resolved, dict) else None,
-        )
-        team_two = order_team_players_by_lane(
-            team_two,
-            lane_map=resolved.get('teamTwoLanesByChamp') if isinstance(resolved, dict) else None,
-        )
-        if not team_one and not team_two:
-            return
-        from ranked_stats import attach_live_item_gold, resolve_display_winrate
+        team_one = list(snapshot.get('teamOne') or [])
+        team_two = list(snapshot.get('teamTwo') or [])
+        if isinstance(live_pl, list) and live_pl:
+            team_one, team_two = supplement_teams_from_live_playerlist(
+                team_one, team_two, live_pl, self_champion_id=state.get('heroId'),
+            )
+        team_one, team_two = apply_authoritative_lanes_to_teams(team_one, team_two, resolved)
         if isinstance(item_gold, dict) or (isinstance(live_pl, list) and live_pl):
             team_one, team_two, item_gold = attach_live_item_gold(
                 team_one, team_two, live_playerlist=live_pl, item_gold=item_gold,
             )
+        t1_lmap = resolved.get('teamOneLanesByChamp') if isinstance(resolved, dict) else None
+        t2_lmap = resolved.get('teamTwoLanesByChamp') if isinstance(resolved, dict) else None
+        team_one = order_team_players_by_lane(team_one, lane_map=t1_lmap)
+        team_two = order_team_players_by_lane(team_two, lane_map=t2_lmap)
+        if not any(isinstance(p, dict) for p in team_one) and not any(isinstance(p, dict) for p in team_two):
+            return
         stats_sig = tuple(
             tuple((
-                p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
-                resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
-                p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
-                p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
-                bool(p.get('historyPending')), p.get('itemGold'),
+                (
+                    p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
+                    resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
+                    p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
+                    p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
+                    bool(p.get('historyPending')), p.get('itemGold'),
+                ) if isinstance(p, dict) else None
             ) for p in side)
             for side in (team_one, team_two)
         )
@@ -2430,7 +2522,9 @@ class Shower:
                 self.ranked_tab_key = key
                 if not was_visible:
                     mode_tag = eff_qid if eff_qid is not None else (state.get('gameMode') or 'unknown')
-                    log(f'排位计分板已显示：队列={mode_tag} 触发={trigger} 队伍=蓝{len(team_one)}/红{len(team_two)}')
+                    b_cnt = sum(1 for p in team_one if isinstance(p, dict))
+                    r_cnt = sum(1 for p in team_two if isinstance(p, dict))
+                    log(f'排位计分板已显示：队列={mode_tag} 触发={trigger} 队伍=蓝{b_cnt}/红{r_cnt}')
 
         # Opt-in companion manual stopwatch strip: zero creation & zero click interception when disabled!
         if getattr(self.settings, 'ranked_spell_stopwatch_enabled', False):

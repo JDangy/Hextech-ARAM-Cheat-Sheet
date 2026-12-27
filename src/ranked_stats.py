@@ -34,6 +34,7 @@ from ranked_counter import (
     RANKED_QUEUES,
     RANKED_SOLO_QUEUE,
     is_champ_select_anonymous,
+    order_bp_team_members,
     queue_metadata,
 )
 from ranked_counter_data import CANONICAL_LANES, normalize_lane
@@ -1448,6 +1449,9 @@ def attach_live_item_gold(
     def _enrich_side(rows: list[dict[str, Any]], team_key: str) -> list[dict[str, Any]]:
         out_rows: list[dict[str, Any]] = []
         for row in rows or ():
+            if row is None:
+                out_rows.append(None)  # Preserve explicit 5-slot alignment placeholders
+                continue
             if not isinstance(row, dict):
                 continue
             cid = _positive_int(row.get('championId'))
@@ -1487,6 +1491,8 @@ def extract_champ_select_teammates(
 ) -> dict[str, Any]:
     """Extract public non-anonymous teammate identifiers from `/lol-champ-select/v1/session`.
 
+    Orders teammates by real client visual 1-5 pick order (`order_bp_team_members`) so
+    left-wing stats always align 1:1 with `parse_bp_session()['myTeam']` after pick-order swaps.
     Dynamically respects ChampSelect anonymity based solely on read-only LCU fields:
     when all non-self teammates are `HIDDEN` or lack valid `puuid` and `summonerId`,
     returns `anonymous=True, players=[]` (zero lookups). For partially hidden lobbies,
@@ -1498,10 +1504,9 @@ def extract_champ_select_teammates(
         return {'anonymous': False, 'queueId': queue_id, 'players': []}
 
     local_cell = session.get('localPlayerCellId')
+    actions = session.get('actions') if isinstance(session.get('actions'), list) else None
     players: list[dict[str, Any]] = []
-    for idx, member in enumerate((session.get('myTeam') or ())[:5]):
-        if not isinstance(member, dict):
-            continue
+    for idx, member in order_bp_team_members(session.get('myTeam'), actions):
         cell_id = member.get('cellId') if type(member.get('cellId')) is int else None
         is_self = type(local_cell) is int and cell_id == local_cell
         is_hidden = not is_self and str(member.get('nameVisibilityType') or '').upper() == 'HIDDEN'
@@ -1511,7 +1516,8 @@ def extract_champ_select_teammates(
         summoner_id = None if (is_hidden or is_bot) else (sid if type(sid) is int and sid > 0 else None)
         cid = member.get('championId')
         champ_id = cid if type(cid) is int and cid > 0 else None
-        players.append({
+        assigned = normalize_lane(member.get('assignedPosition'))
+        row: dict[str, Any] = {
             'slot': idx,
             'side': 'allies',
             'cellId': cell_id,
@@ -1520,8 +1526,18 @@ def extract_champ_select_teammates(
             'championId': champ_id,
             'isSelf': is_self,
             'isBot': is_bot,
-        })
+        }
+        if assigned is not None:
+            row['position'] = assigned
+        players.append(row)
     return {'anonymous': False, 'queueId': queue_id, 'players': players}
+
+
+def _live_row_champion_id(lp: dict[str, Any], champion_key_fn: Any = None) -> int | None:
+    lcid = lp.get('championId') if type(lp.get('championId')) is int and lp['championId'] > 0 else None
+    if lcid is None and champion_key_fn is not None:
+        lcid = champion_key_fn(lp)[2]
+    return lcid if type(lcid) is int and lcid > 0 else None
 
 
 def extract_gameflow_players(
@@ -1534,20 +1550,23 @@ def extract_gameflow_players(
     """Extract all 10 players from `/lol-gameflow/v1/session` (+ optional 2999 playerlist).
 
     Authoritative lane priority per player:
-      1. Live 2999 `playerlist[].position` (matched by riotId/summonerName or (team, championId))
+      1. Live 2999 `playerlist[].position` (matched by riotId/summonerName or (team, championId) or (team, position))
       2. Gameflow `selectedPosition` / `assignedPosition`
-    When LCU `gameflow_session` is missing or both `teamOne`/`teamTwo` are empty, falls back to
-    building `teamOne` (ORDER) & `teamTwo` (CHAOS) directly from `live_playerlist` so Practice Tool
-    1v0/1v1 and WeGame LCU-delay scenarios still render Tab equipment gold and enemy stopwatch cleanly.
+
+    Always supplements any player omitted by `gameflow/session` (e.g. streamer mode / privacy /
+    Practice Tool / Custom / WeGame LCU delay) from `live_playerlist` using `(team, championId)`
+    and `(team, position)` — NEVER deduplicating on empty/None `puuid`.
     """
     meta = queue_metadata(session)
     game_data = session.get('gameData') if isinstance(session, dict) and isinstance(session.get('gameData'), dict) else {}
 
-    # Index liveclientdata/playerlist by riotId/summonerName and (team, championId) for exact lane matching.
-    live_by_riot: dict[str, dict[str, Any]] = {}
-    live_by_team_champ: dict[tuple[str, int], dict[str, Any]] = {}
+    # Index liveclientdata/playerlist by riotId/summonerName, (team, championId), and (team, position).
+    live_entries: list[dict[str, Any]] = []
+    live_by_riot: dict[str, int] = {}
+    live_by_team_champ: dict[tuple[str, int], int] = {}
+    live_by_team_pos_raw: dict[tuple[str, str], list[int]] = {}
     live_champ_counts: dict[int, int] = {}
-    live_by_champ: dict[int, dict[str, Any]] = {}
+    live_by_champ: dict[int, int] = {}
     try:
         from game_states import _champion_key
     except Exception:
@@ -1556,25 +1575,31 @@ def extract_gameflow_players(
         for p in live_playerlist:
             if not isinstance(p, dict):
                 continue
+            l_idx = len(live_entries)
+            live_entries.append(p)
             for key in ('riotId', 'summonerName'):
                 val = p.get(key)
                 if isinstance(val, str) and val.strip():
-                    live_by_riot[val.strip().casefold()] = p
+                    live_by_riot[val.strip().casefold()] = l_idx
             gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
             if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
-                live_by_riot[f'{gn.strip()}#{tl.strip()}'.casefold()] = p
-            cid_live = p.get('championId') if type(p.get('championId')) is int and p['championId'] > 0 else None
-            if cid_live is None and _champion_key is not None:
-                cid_live = _champion_key(p)[2]
-            if type(cid_live) is int and cid_live > 0:
-                team_u = str(p.get('team') or '').upper()
+                live_by_riot[f'{gn.strip()}#{tl.strip()}'.casefold()] = l_idx
+            cid_live = _live_row_champion_id(p, _champion_key)
+            team_u = str(p.get('team') or '').upper()
+            if cid_live is not None:
                 if team_u in ('ORDER', 'CHAOS'):
-                    live_by_team_champ[(team_u, cid_live)] = p
+                    live_by_team_champ[(team_u, cid_live)] = l_idx
                 live_champ_counts[cid_live] = live_champ_counts.get(cid_live, 0) + 1
-                live_by_champ[cid_live] = p
+                live_by_champ[cid_live] = l_idx
+            pos_live = normalize_lane(p.get('position'))
+            if team_u in ('ORDER', 'CHAOS') and pos_live:
+                live_by_team_pos_raw.setdefault((team_u, pos_live), []).append(l_idx)
+    live_by_team_pos = {k: idxs[0] for k, idxs in live_by_team_pos_raw.items() if len(idxs) == 1}
 
-    if not isinstance(session, dict) and not (isinstance(live_playerlist, list) and live_playerlist):
+    if not isinstance(session, dict) and not live_entries:
         return {'queueId': None, 'isRanked': False, 'teamOne': [], 'teamTwo': [], 'players': []}
+
+    matched_live_indices: set[int] = set()
 
     def _parse_side(raw_team: Any, side_name: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -1587,6 +1612,7 @@ def extract_gameflow_players(
                 continue
             cid = member.get('championId')
             champ_id = cid if type(cid) is int and cid > 0 else None
+            gf_pos = normalize_lane(member.get('selectedPosition') or member.get('assignedPosition'))
             riot_candidates = []
             for key in ('riotId', 'summonerName'):
                 val = member.get(key)
@@ -1595,17 +1621,27 @@ def extract_gameflow_players(
             gn, tl = member.get('riotIdGameName'), member.get('riotIdTagLine')
             if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
                 riot_candidates.append(f'{gn.strip()}#{tl.strip()}'.casefold())
-            live_match = next((live_by_riot[rk] for rk in riot_candidates if rk in live_by_riot), None)
-            if live_match is None and champ_id is not None:
-                live_match = live_by_team_champ.get((expected_live_team, champ_id))
-            if live_match is None and champ_id is not None and live_champ_counts.get(champ_id) == 1:
-                live_match = live_by_champ.get(champ_id)
+            live_idx = next(
+                (live_by_riot[rk] for rk in riot_candidates if rk in live_by_riot and live_by_riot[rk] not in matched_live_indices),
+                None,
+            )
+            if live_idx is None and champ_id is not None:
+                cand_idx = live_by_team_champ.get((expected_live_team, champ_id))
+                if cand_idx is not None and cand_idx not in matched_live_indices:
+                    live_idx = cand_idx
+            if live_idx is None and champ_id is not None and live_champ_counts.get(champ_id) == 1:
+                cand_idx = live_by_champ.get(champ_id)
+                if cand_idx is not None and cand_idx not in matched_live_indices:
+                    live_idx = cand_idx
+            if live_idx is None and gf_pos is not None:
+                cand_idx = live_by_team_pos.get((expected_live_team, gf_pos))
+                if cand_idx is not None and cand_idx not in matched_live_indices:
+                    live_idx = cand_idx
+            live_match = live_entries[live_idx] if live_idx is not None else None
+            if live_idx is not None:
+                matched_live_indices.add(live_idx)
             if champ_id is None and isinstance(live_match, dict):
-                lcid = live_match.get('championId')
-                if type(lcid) is int and lcid > 0:
-                    champ_id = lcid
-                elif _champion_key is not None:
-                    champ_id = _champion_key(live_match)[2]
+                champ_id = _live_row_champion_id(live_match, _champion_key)
             is_bot = is_bot_player(
                 member,
                 live_match=live_match,
@@ -1619,7 +1655,6 @@ def extract_gameflow_players(
                 or (self_champion_id and champ_id == self_champion_id and not self_puuid)
             )
             live_pos = normalize_lane(live_match.get('position')) if isinstance(live_match, dict) else None
-            gf_pos = normalize_lane(member.get('selectedPosition') or member.get('assignedPosition'))
             position = live_pos or gf_pos
             s1 = _positive_int(member.get('spell1Id'))
             s2 = _positive_int(member.get('spell2Id'))
@@ -1648,33 +1683,32 @@ def extract_gameflow_players(
     team_one = _parse_side(game_data.get('teamOne'), 'teamOne')
     team_two = _parse_side(game_data.get('teamTwo'), 'teamTwo')
 
-    # Fallback when LCU gameflow is absent / has empty teams, or supplement missing bots in Practice/Custom.
-    need_live_build = (not team_one and not team_two)
-    need_live_supplement = bool(meta.get('isPracticeTool') or meta.get('isCustomGame'))
-    if (need_live_build or need_live_supplement) and isinstance(live_playerlist, list) and live_playerlist:
-        human_count = sum(1 for lp in live_playerlist if isinstance(lp, dict) and lp.get('isBot') is not True)
+    # Always supplement any missing players (streamer mode / omitted by gameflow / Practice / Custom)
+    # from 2999 live_playerlist by (team, championId) / (team, position). Never dedupe on empty puuid!
+    if live_entries:
+        human_count = sum(1 for lp in live_entries if lp.get('isBot') is not True)
         for side_name, live_team, target_rows in (('teamOne', 'ORDER', team_one), ('teamTwo', 'CHAOS', team_two)):
-            existing_cids = {r.get('championId') for r in target_rows if r.get('championId')}
-            for lp in live_playerlist:
-                if len(target_rows) >= 5 or not isinstance(lp, dict):
+            existing_cids = {r.get('championId') for r in target_rows if _positive_int(r.get('championId'))}
+            for l_idx, lp in enumerate(live_entries):
+                if len(target_rows) >= 5:
                     break
+                if l_idx in matched_live_indices:
+                    continue
                 if str(lp.get('team') or '').upper() != live_team:
                     continue
-                lcid = lp.get('championId') if type(lp.get('championId')) is int and lp['championId'] > 0 else None
-                if lcid is None and _champion_key is not None:
-                    lcid = _champion_key(lp)[2]
-                if not lcid:
-                    continue
-                if not need_live_build and lcid in existing_cids:
+                lcid = _live_row_champion_id(lp, _champion_key)
+                if not lcid or lcid in existing_cids:
                     continue
                 existing_cids.add(lcid)
+                matched_live_indices.add(l_idx)
                 l_is_bot = bool(lp.get('isBot') is True)
                 l_pos = normalize_lane(lp.get('position'))
                 l_is_self = (not l_is_bot) and bool(
                     (self_champion_id and lcid == self_champion_id)
-                    or (self_champion_id is None and human_count == 1)
+                    or (self_champion_id is None and human_count == 1 and not any(r.get('isSelf') for r in target_rows))
                 )
-                target_rows.append({
+                l_spells = lp.get('summonerSpells') if isinstance(lp.get('summonerSpells'), dict) else None
+                sup_row: dict[str, Any] = {
                     'slot': len(target_rows),
                     'side': side_name,
                     'puuid': None,
@@ -1685,7 +1719,10 @@ def extract_gameflow_players(
                     'isSelf': l_is_self,
                     'isBot': l_is_bot,
                     'liveMatched': True,
-                })
+                }
+                if l_spells is not None:
+                    sup_row['summonerSpells'] = l_spells
+                target_rows.append(sup_row)
 
     return {
         'queueId': meta['queueId'],
@@ -1697,6 +1734,156 @@ def extract_gameflow_players(
         'teamTwo': team_two,
         'players': team_one + team_two,
     }
+
+
+def supplement_teams_from_live_playerlist(
+    team_one: list[dict[str, Any]],
+    team_two: list[dict[str, Any]],
+    live_playerlist: list[dict[str, Any]] | None,
+    *,
+    self_champion_id: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Merge any 2999 live players missing from cached `team_one`/`team_two` (e.g. streamer mode omitted in gameflow).
+
+    Creates complete `hidden_player_stats` (or `bot_player_stats`) placeholders carrying authentic
+    `championId`, `position`, and `summonerSpells`. Never deduplicates by empty/None `puuid`.
+    """
+    t1 = [dict(r) for r in (team_one or ()) if isinstance(r, dict)]
+    t2 = [dict(r) for r in (team_two or ()) if isinstance(r, dict)]
+    if not isinstance(live_playerlist, list) or not live_playerlist:
+        return t1, t2
+
+    try:
+        from game_states import _champion_key
+    except Exception:
+        _champion_key = None
+
+    for side_name, live_team, target_rows in (('teamOne', 'ORDER', t1), ('teamTwo', 'CHAOS', t2)):
+        existing_cids = {
+            _positive_int(r.get('championId'))
+            for r in target_rows
+            if _positive_int(r.get('championId')) is not None
+        }
+        # Also fill championId/position onto any placeholder row whose championId was None.
+        for lp in live_playerlist:
+            if not isinstance(lp, dict):
+                continue
+            if str(lp.get('team') or '').upper() != live_team:
+                continue
+            lcid = _live_row_champion_id(lp, _champion_key)
+            if lcid is None or lcid in existing_cids:
+                continue
+            l_pos = normalize_lane(lp.get('position'))
+            l_spells = lp.get('summonerSpells') if isinstance(lp.get('summonerSpells'), dict) else None
+            patched_existing = False
+            for r in target_rows:
+                if _positive_int(r.get('championId')) is None:
+                    r_pos = normalize_lane(r.get('position'))
+                    if r_pos is None or l_pos is None or r_pos == l_pos:
+                        r['championId'] = lcid
+                        if l_pos:
+                            r['position'] = l_pos
+                            r['positionSource'] = 'live_2999'
+                        if l_spells is not None and 'summonerSpells' not in r:
+                            r['summonerSpells'] = l_spells
+                        existing_cids.add(lcid)
+                        patched_existing = True
+                        break
+            if patched_existing or len(target_rows) >= 5:
+                continue
+            existing_cids.add(lcid)
+            l_is_bot = bool(lp.get('isBot') is True)
+            if l_is_bot:
+                row = bot_player_stats(
+                    champion_id=lcid,
+                    slot=len(target_rows),
+                    side=side_name,
+                    position=l_pos,
+                )
+            else:
+                row = hidden_player_stats(
+                    puuid=None,
+                    champion_id=lcid,
+                    slot=len(target_rows),
+                    side=side_name,
+                    is_self=bool(self_champion_id and lcid == self_champion_id),
+                    reason='live_supplement',
+                    position=l_pos,
+                )
+            if l_pos:
+                row['positionSource'] = 'live_2999'
+            if l_spells is not None:
+                row['summonerSpells'] = l_spells
+            target_rows.append(row)
+
+    return t1, t2
+
+
+def supplement_teams_from_loading_roster(
+    team_one: list[dict[str, Any]],
+    team_two: list[dict[str, Any]],
+    loading_roster: dict[str, Any] | None,
+    *,
+    my_team: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Supplement missing players on loading screen from `loadingRoster` (`allies`/`enemies` + lanes)."""
+    t1 = [dict(r) for r in (team_one or ()) if isinstance(r, dict)]
+    t2 = [dict(r) for r in (team_two or ()) if isinstance(r, dict)]
+    if not isinstance(loading_roster, dict):
+        return t1, t2
+
+    sides_spec: list[tuple[str, list[dict[str, Any]], list[Any], dict[Any, Any]]] = []
+    if my_team in ('teamOne', 'ORDER'):
+        sides_spec = [
+            ('teamOne', t1, list(loading_roster.get('allies') or ()), loading_roster.get('allyLanes') or {}),
+            ('teamTwo', t2, list(loading_roster.get('enemies') or ()), loading_roster.get('enemyLanes') or {}),
+        ]
+    elif my_team in ('teamTwo', 'CHAOS'):
+        sides_spec = [
+            ('teamOne', t1, list(loading_roster.get('enemies') or ()), loading_roster.get('enemyLanes') or {}),
+            ('teamTwo', t2, list(loading_roster.get('allies') or ()), loading_roster.get('allyLanes') or {}),
+        ]
+    else:
+        card_rows = loading_roster.get('cardRows')
+        if isinstance(card_rows, list) and len(card_rows) == 2:
+            sides_spec = [
+                ('teamOne', t1, list(card_rows[0] or ()), {}),
+                ('teamTwo', t2, list(card_rows[1] or ()), {}),
+            ]
+
+    for side_name, target_rows, cids, lane_map in sides_spec:
+        if not cids:
+            continue
+        existing_cids = {
+            _positive_int(r.get('championId'))
+            for r in target_rows
+            if _positive_int(r.get('championId')) is not None
+        }
+        norm_lmap: dict[int, str] = {}
+        if isinstance(lane_map, dict):
+            for k, v in lane_map.items():
+                ck = _positive_int(k)
+                lv = normalize_lane(v)
+                if ck is not None and lv is not None:
+                    norm_lmap[ck] = lv
+        for idx, raw_cid in enumerate(cids[:5]):
+            cid = _positive_int(raw_cid)
+            if cid is None or cid in existing_cids or len(target_rows) >= 5:
+                continue
+            existing_cids.add(cid)
+            pos = norm_lmap.get(cid)
+            target_rows.append(
+                hidden_player_stats(
+                    puuid=None,
+                    champion_id=cid,
+                    slot=idx,
+                    side=side_name,
+                    reason='roster_supplement',
+                    position=pos,
+                )
+            )
+
+    return t1, t2
 
 
 class LocalRankedClient:
@@ -2489,6 +2676,8 @@ class LocalRankedClient:
                         is_self=bool(p.get('isSelf')),
                         reason='error',
                     )
+                if p.get('cellId') is not None and 'cellId' not in item:
+                    item['cellId'] = p['cellId']
                 if p.get('position') and 'position' not in item:
                     item['position'] = p['position']
                     if item.get('status') == 'ok':
@@ -2555,6 +2744,8 @@ class LocalRankedClient:
                 _diag=diags[idx],
                 _reuse_ranked=reuse_ranked,
             )
+            if row.get('cellId') is not None and 'cellId' not in refreshed:
+                refreshed['cellId'] = row['cellId']
             if row.get('position') and 'position' not in refreshed:
                 refreshed['position'] = row['position']
                 if refreshed.get('status') == 'ok':
@@ -2575,6 +2766,111 @@ class LocalRankedClient:
                 except Exception:
                     pass
         return out, diags
+
+    def reorder_cached_champ_select(
+        self,
+        snapshot: dict[str, Any],
+        bp_team: list[dict[str, Any]],
+        *,
+        queue_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Reorder & refresh an existing champ_select snapshot in-memory with ZERO network requests.
+
+        Used when teammates swap pick order, assigned lanes, or champions within the same lobby:
+        matches every slot by `cellId` and re-derives per-champion/per-lane stats directly from
+        `_puuid_cache` when available. Returns `None` if `bp_team` belongs to a different lobby.
+        """
+        if not isinstance(snapshot, dict) or snapshot.get('phase') != 'champ_select' or snapshot.get('anonymous'):
+            return None
+        old_allies = snapshot.get('allies')
+        if not isinstance(old_allies, list) or not old_allies or not isinstance(bp_team, list) or not bp_team:
+            return None
+        by_cell: dict[int, dict[str, Any]] = {}
+        for row in old_allies:
+            if isinstance(row, dict) and type(row.get('cellId')) is int:
+                by_cell[row['cellId']] = row
+        bp_cells = [s.get('cellId') for s in bp_team if isinstance(s, dict) and type(s.get('cellId')) is int]
+        if not bp_cells or not by_cell:
+            return None
+        if not all(cid in by_cell for cid in bp_cells):
+            return None
+
+        eff_qid = queue_id if queue_id is not None else snapshot.get('queueId')
+        now = self._clock()
+        reordered: list[dict[str, Any]] = []
+        for idx, bp_slot in enumerate(bp_team[:5]):
+            if not isinstance(bp_slot, dict):
+                continue
+            cell_id = bp_slot.get('cellId')
+            if type(cell_id) is not int or cell_id not in by_cell:
+                return None
+            old = by_cell[cell_id]
+            new_cid = _positive_int(bp_slot.get('championId'))
+            new_pos = normalize_lane(bp_slot.get('assignedPosition')) or normalize_lane(old.get('position'))
+            is_self = bool(bp_slot.get('isSelf'))
+            puuid = old.get('puuid')
+
+            cached_entry = None
+            if is_valid_puuid(puuid):
+                with self._lock:
+                    cand = self._puuid_cache.get(puuid)
+                    if cand and cand[0] > now:
+                        cached_entry = cand
+
+            if cached_entry is not None and (new_cid != old.get('championId') or new_pos != old.get('position')):
+                if len(cached_entry) >= 7:
+                    _, st, ranked, records, same_team_games, c_h_status, c_source = cached_entry[:7]
+                elif len(cached_entry) >= 6:
+                    _, st, ranked, records, same_team_games, c_h_status = cached_entry[:6]
+                    c_source = 'lcu' if c_h_status == 200 else 'none'
+                else:
+                    _, st, ranked, records, same_team_games = cached_entry[:5]
+                    c_h_status = 200 if st == 'ok' else None
+                    c_source = 'lcu' if st == 'ok' else 'none'
+                updated = self._assemble_player_stats(
+                    puuid=puuid,
+                    status=st,
+                    ranked=ranked,
+                    records=records,
+                    same_team_games=same_team_games,
+                    champion_id=new_cid,
+                    queue_id=eff_qid,
+                    slot=idx,
+                    side='allies',
+                    is_self=is_self,
+                    position=new_pos,
+                    history_pending=bool(old.get('historyPending')),
+                    history_status=c_h_status,
+                    data_source=c_source,
+                )
+                updated['cellId'] = cell_id
+            else:
+                updated = dict(old)
+                updated['slot'] = idx
+                updated['cellId'] = cell_id
+                updated['isSelf'] = is_self
+                if new_cid is not None or bp_slot.get('championId') is None:
+                    updated['championId'] = new_cid
+                if new_pos is not None:
+                    updated['position'] = new_pos
+                if updated.get('status') == 'ok' and not updated.get('isBot'):
+                    if new_cid is not None and isinstance(updated.get('recentChampCounts'), dict):
+                        cg = int(updated['recentChampCounts'].get(new_cid, 0) or 0)
+                        if new_cid != old.get('championId'):
+                            updated['champGames'] = cg
+                            if cg == 0:
+                                updated['champWins'] = 0
+                                updated['champWinRate'] = None
+                    updated['archetypeTag'] = classify_player_archetype(updated)
+            reordered.append(updated)
+
+        annotated = annotate_team_social_and_archetype(reordered, queue_id=eff_qid)
+        return {
+            'phase': 'champ_select',
+            'queueId': eff_qid,
+            'anonymous': False,
+            'allies': annotated,
+        }
 
     def query_champ_select(
         self,
@@ -2842,6 +3138,7 @@ class RankedStatsService:
         *,
         anonymous: bool | None = None,
         min_interval: float = 2.5,
+        bp_team: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         key = ('champ_select', queue_id, signature)
         now = self._clock()
@@ -2860,6 +3157,22 @@ class RankedStatsService:
                 self._retry_count = 0
                 self._next_retry_at = 0.0
                 return self._snapshot
+            if (
+                self._active_key != key
+                and self._snapshot is not None
+                and self._snapshot.get('phase') == 'champ_select'
+                and self._snapshot.get('queueId') == queue_id
+                and not self._snapshot.get('anonymous')
+                and isinstance(bp_team, list)
+                and bp_team
+                and hasattr(self.client, 'reorder_cached_champ_select')
+            ):
+                reordered = self.client.reorder_cached_champ_select(
+                    self._snapshot, bp_team, queue_id=queue_id,
+                )
+                if reordered is not None:
+                    self._active_key = key
+                    self._snapshot = reordered
             if self._active_key == key and self._snapshot is not None:
                 current_snap = self._snapshot
                 pending = _snapshot_pending_count(current_snap)
