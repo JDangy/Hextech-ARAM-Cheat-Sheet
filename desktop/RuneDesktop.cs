@@ -451,6 +451,267 @@ internal static class Program {
     [DataMember] public string dbPath;
     [DataMember] public string error;
 }
+[DataContract] internal sealed class RankedLedgerOverview {
+    [DataMember] public int totalGames;
+    [DataMember] public int wins;
+    [DataMember] public int losses;
+    [DataMember] public double winRate;
+    [DataMember] public int avgGoldDiff14;
+    [DataMember] public double avgCsDiff14;
+    [DataMember] public double avgKills14;
+    [DataMember] public double avgDeaths14;
+    [DataMember] public double avgEnemyDeaths14;
+    [DataMember] public int totalKills14;
+    [DataMember] public int totalDeaths14;
+    [DataMember] public int timelineGames;
+}
+[DataContract] internal sealed class RankedLedgerRecentMatch {
+    [DataMember] public long gameId;
+    [DataMember] public bool win;
+    [DataMember] public int myChampionId;
+    [DataMember] public string myChampionName;
+    [DataMember] public int enemyChampionId;
+    [DataMember] public string enemyChampionName;
+    [DataMember] public string lane;
+    [DataMember] public string laneLabel;
+    [DataMember] public int goldDiff14;
+    [DataMember] public double csDiff14;
+    [DataMember] public int kills14;
+    [DataMember] public int deaths14;
+    [DataMember] public int enemyDeaths14;
+    [DataMember] public double laneScore14;
+    [DataMember] public long gameCreation;
+}
+[DataContract] internal sealed class RankedLedgerEnemyRank {
+    [DataMember] public int championId;
+    [DataMember] public string championName;
+    [DataMember] public string lane;
+    [DataMember] public string laneLabel;
+    [DataMember] public int games;
+    [DataMember] public int wins;
+    [DataMember] public int losses;
+    [DataMember] public double winRate;
+    [DataMember] public int avgGoldDiff14;
+    [DataMember] public double avgCsDiff14;
+    [DataMember] public double laneScore14;
+}
+[DataContract] internal sealed class RankedLedgerLaneStat {
+    [DataMember] public string lane;
+    [DataMember] public string laneLabel;
+    [DataMember] public string shortLabel;
+    [DataMember] public int games;
+    [DataMember] public int wins;
+    [DataMember] public int losses;
+    [DataMember] public double winRate;
+    [DataMember] public int avgGoldDiff14;
+    [DataMember] public double avgCsDiff14;
+    [DataMember] public double laneScore14;
+}
+[DataContract] internal sealed class RankedLedgerDashboard {
+    [DataMember] public bool ready;
+    [DataMember] public bool empty;
+    [DataMember] public string error;
+    [DataMember] public RankedLedgerOverview overview;
+    [DataMember] public RankedLedgerRecentMatch[] recentMatches;
+    [DataMember] public RankedLedgerEnemyRank[] nemesisTop5;
+    [DataMember] public RankedLedgerEnemyRank[] preyTop5;
+    [DataMember] public RankedLedgerLaneStat[] laneBreakdown;
+}
+internal sealed class CacheCleanSummary {
+    public int CandidateDirs;
+    public int RemovedDirs;
+    public int SkippedDirs;
+    public long ReclaimableBytes;
+    public long FreedBytes;
+    public string[] CandidatePaths = new string[0];
+    public string[] RemovedPaths = new string[0];
+    public string[] SkippedPaths = new string[0];
+}
+internal static class CacheCleaner {
+    static readonly System.Text.RegularExpressions.Regex AppVersionPattern =
+        new System.Text.RegularExpressions.Regex(@"^[0-9]+(\.[0-9]+){1,3}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    static readonly System.Text.RegularExpressions.Regex BundleDirPattern =
+        new System.Text.RegularExpressions.Regex(@"^r6-[0-9a-fA-F]{8,64}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    static string NormalizeDir(string path) {
+        if (String.IsNullOrWhiteSpace(path)) return null;
+        try { return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+        catch (Exception) { return null; }
+    }
+    static bool SameDir(string a, string b) {
+        return !String.IsNullOrEmpty(a) && !String.IsNullOrEmpty(b) && String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    }
+    static bool IsDirectSafeChild(string parentFull, DirectoryInfo child) {
+        if (String.IsNullOrEmpty(parentFull) || child == null) return false;
+        try {
+            if ((child.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            string childFull = NormalizeDir(child.FullName);
+            if (String.IsNullOrEmpty(childFull)) return false;
+            string expectedPrefix = parentFull + Path.DirectorySeparatorChar;
+            if (!childFull.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)) return false;
+            if (String.Equals(child.Name, "run", StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        } catch (Exception) { return false; }
+    }
+    static bool ContainsProtectedLedger(string dirPath) {
+        try {
+            return File.Exists(Path.Combine(dirPath, "ranked_ledger.db"))
+                || File.Exists(Path.Combine(dirPath, "ranked-ledger.db"));
+        } catch (Exception) { return true; }
+    }
+    static long MeasureDirectoryBytes(string dirPath) {
+        long total = 0;
+        var stack = new Stack<string>();
+        stack.Push(dirPath);
+        while (stack.Count > 0) {
+            string current = stack.Pop();
+            try {
+                foreach (string file in Directory.GetFiles(current)) {
+                    try { total += new FileInfo(file).Length; }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                foreach (string sub in Directory.GetDirectories(current)) {
+                    try {
+                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) == 0) stack.Push(sub);
+                    } catch (IOException) { }
+                      catch (UnauthorizedAccessException) { }
+                }
+            } catch (IOException) { }
+              catch (UnauthorizedAccessException) { }
+        }
+        return total;
+    }
+    static List<string> SelectRemovableAppDirs(string appRoot, string currentAppDir, string currentAppVersion) {
+        var removable = new List<string>();
+        string rootFull = NormalizeDir(appRoot);
+        if (String.IsNullOrEmpty(rootFull) || !Directory.Exists(rootFull)) return removable;
+        string curDirFull = NormalizeDir(currentAppDir);
+        Version curVer = Program.ParseAppVersion(currentAppVersion);
+
+        var others = new List<Tuple<Version, DateTime, string>>();
+        try {
+            foreach (var dir in new DirectoryInfo(rootFull).GetDirectories()) {
+                if (!IsDirectSafeChild(rootFull, dir)) continue;
+                if (!AppVersionPattern.IsMatch(dir.Name)) continue;
+                Version parsed;
+                if (!Version.TryParse(dir.Name, out parsed)) continue;
+                string full = NormalizeDir(dir.FullName);
+                if (SameDir(full, curDirFull)) continue;
+                if (curVer != null && parsed == curVer) continue;
+                if (ContainsProtectedLedger(full)) continue;
+                others.Add(Tuple.Create(parsed, dir.LastWriteTimeUtc, full));
+            }
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+
+        others.Sort(delegate(Tuple<Version, DateTime, string> a, Tuple<Version, DateTime, string> b) {
+            int cmp = b.Item1.CompareTo(a.Item1);
+            if (cmp != 0) return cmp;
+            cmp = b.Item2.CompareTo(a.Item2);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b.Item3, a.Item3);
+        });
+        // Keep the most recent 1 rollback version; everything older is eligible for cleanup.
+        for (int i = 1; i < others.Count; i++) removable.Add(others[i].Item3);
+        return removable;
+    }
+    static List<string> SelectRemovableBundleDirs(string bundlesRoot, string currentBundleDir) {
+        var removable = new List<string>();
+        string rootFull = NormalizeDir(bundlesRoot);
+        if (String.IsNullOrEmpty(rootFull) || !Directory.Exists(rootFull)) return removable;
+        string curDirFull = NormalizeDir(currentBundleDir);
+
+        var others = new List<Tuple<DateTime, string>>();
+        try {
+            foreach (var dir in new DirectoryInfo(rootFull).GetDirectories()) {
+                if (!IsDirectSafeChild(rootFull, dir)) continue;
+                if (!BundleDirPattern.IsMatch(dir.Name)) continue;
+                string full = NormalizeDir(dir.FullName);
+                if (SameDir(full, curDirFull)) continue;
+                if (ContainsProtectedLedger(full)) continue;
+                others.Add(Tuple.Create(dir.LastWriteTimeUtc, full));
+            }
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+
+        others.Sort(delegate(Tuple<DateTime, string> a, Tuple<DateTime, string> b) {
+            int cmp = b.Item1.CompareTo(a.Item1);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b.Item2, a.Item2);
+        });
+        // Keep current bundle + most recent 1 rollback bundle.
+        for (int i = 1; i < others.Count; i++) removable.Add(others[i].Item2);
+        return removable;
+    }
+    internal static CacheCleanSummary Inspect(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
+        var candidates = new List<string>();
+        candidates.AddRange(SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion));
+        candidates.AddRange(SelectRemovableBundleDirs(bundlesRoot, currentBundleDir));
+        long totalBytes = 0;
+        foreach (string path in candidates) totalBytes += MeasureDirectoryBytes(path);
+        return new CacheCleanSummary {
+            CandidateDirs = candidates.Count,
+            ReclaimableBytes = totalBytes,
+            CandidatePaths = candidates.ToArray()
+        };
+    }
+    internal static CacheCleanSummary Clean(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
+        var candidates = new List<string>();
+        candidates.AddRange(SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion));
+        candidates.AddRange(SelectRemovableBundleDirs(bundlesRoot, currentBundleDir));
+        var removed = new List<string>();
+        var skipped = new List<string>();
+        long totalReclaimable = 0;
+        long freedBytes = 0;
+        foreach (string path in candidates) {
+            long bytesBefore = MeasureDirectoryBytes(path);
+            totalReclaimable += bytesBefore;
+            try {
+                Directory.Delete(path, true);
+                removed.Add(path);
+                freedBytes += bytesBefore;
+            } catch (DirectoryNotFoundException) {
+                removed.Add(path);
+                freedBytes += bytesBefore;
+            } catch (IOException) {
+                skipped.Add(path);
+            } catch (UnauthorizedAccessException) {
+                skipped.Add(path);
+            }
+        }
+        return new CacheCleanSummary {
+            CandidateDirs = candidates.Count,
+            RemovedDirs = removed.Count,
+            SkippedDirs = skipped.Count,
+            ReclaimableBytes = totalReclaimable,
+            FreedBytes = freedBytes,
+            CandidatePaths = candidates.ToArray(),
+            RemovedPaths = removed.ToArray(),
+            SkippedPaths = skipped.ToArray()
+        };
+    }
+    static void ResolveDefaultRoots(out string appRoot, out string bundlesRoot, out string currentAppDir, out string currentVer, out string currentBundleDir) {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        appRoot = Path.Combine(local, @"LOLHextechAssistant\app");
+        bundlesRoot = Path.Combine(local, @"HextechRuneAssistant\bundles");
+        currentAppDir = Program.Root;
+        currentVer = Program.CurrentAppVersion();
+        currentBundleDir = Program.Bundle;
+    }
+    internal static CacheCleanSummary InspectDefault() {
+        string appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir;
+        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir);
+        return Inspect(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir);
+    }
+    internal static CacheCleanSummary CleanDefault() {
+        string appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir;
+        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir);
+        return Clean(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir);
+    }
+    internal static string FormatMegabytes(long bytes) {
+        double mb = Math.Max(0.0, bytes / (1024.0 * 1024.0));
+        return mb.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture) + " MB";
+    }
+}
 [DataContract] internal sealed class RankedPreviewRequest {
     [DataMember] public string scene;
     [DataMember] public double createdAt;
@@ -484,6 +745,9 @@ internal sealed class AssistantWindow : Form {
     int absentSamples;
     bool loadingChoiceSettings;
     bool rankedStatusBusy;
+    bool rankedLedgerBusy;
+    bool cacheCleanerBusy;
+    bool autoCacheCleanScheduled;
     bool rankedLedgerEnabled = true;
     bool rankedCustomPracticeEnabled;
     bool rankedSyncActive;
@@ -575,8 +839,17 @@ internal sealed class AssistantWindow : Form {
         skin.NavRanked.Click += delegate {
             ShowChoiceSettings(ReadShortcutSettings());
         };
+        skin.NavRankedLedger.Click += async delegate {
+            await RefreshRankedLedgerDashboard();
+        };
+        skin.RankedLedgerRefresh.Click += async delegate {
+            await RefreshRankedLedgerDashboard();
+        };
         skin.NavRankedPreview.Click += async delegate {
             await RefreshRankedDataStatus();
+        };
+        skin.CleanOldCacheButton.Click += async delegate {
+            await CleanOldCacheAsync();
         };
         skin.RankedClearLedger.Click += async delegate {
             await ClearRankedLedger();
@@ -610,7 +883,7 @@ internal sealed class AssistantWindow : Form {
         skin.NavAutoLaunch.Click += async delegate {
            
             skin.ShowPage("autolaunch");
-            await UpdateAutoLaunch(null);
+            await Task.WhenAll(UpdateAutoLaunch(null), RefreshCacheCleanerSummaryAsync());
         };
         skin.AutoLaunchToggle.Click += async delegate { await UpdateAutoLaunch(skin.AutoLaunchToggle.IsChecked == true); };
         skin.AutoLaunchDetect.Click += async delegate {
@@ -672,6 +945,7 @@ internal sealed class AssistantWindow : Form {
         perfTimer.Tick += delegate { RefreshPerformance(); };
         Shown += async delegate {
             if (preview) return;
+            ScheduleAutoCacheCleanup();
             if (leagueAutoLaunch) await UpdateAutoLaunch(null);
             else {
                 StartupNotification.Notify(this, false, false);
@@ -693,6 +967,7 @@ internal sealed class AssistantWindow : Form {
         if (!IsHandleCreated) CreateHandle();
         BeginInvoke((MethodInvoker)(async delegate {
             if (closing || IsDisposed) return;
+            ScheduleAutoCacheCleanup();
             StartupNotification.Notify(this, false, true);
             CheckVersion(false);
             await CheckAndStart(false);
@@ -1806,6 +2081,102 @@ internal sealed class AssistantWindow : Form {
             }
         }
         await RefreshRankedDataStatus(true);
+        if (!closing && !IsDisposed && skin.CurrentPage == "ranked-ledger") {
+            await RefreshRankedLedgerDashboard();
+        }
+    }
+    async void ScheduleAutoCacheCleanup() {
+        if (preview || closing || autoCacheCleanScheduled) return;
+        autoCacheCleanScheduled = true;
+        try {
+            await Task.Delay(30000);
+            if (preview || closing || IsDisposed) return;
+            var res = await Task.Run(() => CacheCleaner.CleanDefault());
+            Program.Log(String.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "cache cleaner auto: removed={0} freed={1:0.1}MB skipped={2}",
+                res.RemovedDirs, res.FreedBytes / (1024.0 * 1024.0), res.SkippedDirs));
+            if (!closing && !IsDisposed && skin.CurrentPage == "autolaunch") {
+                await RefreshCacheCleanerSummaryAsync();
+            }
+        } catch (Exception ex) {
+            Program.Log("cache cleaner auto: error " + ex.Message);
+        }
+    }
+    async Task RefreshCacheCleanerSummaryAsync(string overrideFeedback = null, bool highlightFeedback = false, bool errorFeedback = false) {
+        if (preview || closing || cacheCleanerBusy) return;
+        try {
+            var info = await Task.Run(() => CacheCleaner.InspectDefault());
+            if (closing || IsDisposed) return;
+            string summary = info.CandidateDirs > 0
+                ? ("可释放 " + CacheCleaner.FormatMegabytes(info.ReclaimableBytes) + "（" + info.CandidateDirs + " 个旧版缓存目录）")
+                : "当前无需清理，旧版缓存已精简";
+            string feedback = overrideFeedback ?? "保留当前与最近 1 个回滚版本，启动 30 秒后自动清理更早缓存，不影响设置与记录。";
+            skin.SetCacheCleanerState(summary, feedback, false, info.CandidateDirs > 0, highlightFeedback, errorFeedback);
+        } catch (Exception ex) {
+            Program.Log("cache cleaner inspect: " + ex.Message);
+            if (!closing && !IsDisposed) {
+                skin.SetCacheCleanerState("暂时无法检查旧版缓存", "稍后可再次点击清理按钮重试。", false, false, false, true);
+            }
+        }
+    }
+    async Task CleanOldCacheAsync() {
+        if (preview || closing || cacheCleanerBusy) return;
+        cacheCleanerBusy = true;
+        skin.SetCacheCleanerState("正在清理旧版缓存…", "正在安全移除更早版本的缓存目录，保留当前与最近 1 个回滚版本…", true, false, false, false);
+        string feedback;
+        bool highlight = false;
+        bool isError = false;
+        try {
+            var res = await Task.Run(() => CacheCleaner.CleanDefault());
+            Program.Log(String.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "cache cleaner manual: removed={0} freed={1:0.1}MB skipped={2}",
+                res.RemovedDirs, res.FreedBytes / (1024.0 * 1024.0), res.SkippedDirs));
+            if (res.RemovedDirs > 0) {
+                feedback = "已清理 " + res.RemovedDirs + " 个旧版目录，释放 " + CacheCleaner.FormatMegabytes(res.FreedBytes)
+                    + (res.SkippedDirs > 0 ? ("（跳过 " + res.SkippedDirs + " 个占用中目录）") : "。");
+                highlight = true;
+            } else if (res.SkippedDirs > 0) {
+                feedback = "有 " + res.SkippedDirs + " 个旧版目录正在被占用，已自动跳过。";
+            } else {
+                feedback = "没有可清理的更早版本缓存，已保留当前与最近 1 个回滚版本。";
+            }
+        } catch (Exception ex) {
+            Program.Log("cache cleaner manual: error " + ex.Message);
+            feedback = "清理未完成，请稍后重试。";
+            isError = true;
+        } finally {
+            cacheCleanerBusy = false;
+        }
+        await RefreshCacheCleanerSummaryAsync(feedback, highlight, isError);
+    }
+    async Task RefreshRankedLedgerDashboard() {
+        if (preview || closing || rankedLedgerBusy) return;
+        rankedLedgerBusy = true;
+        skin.RankedLedgerRefresh.IsEnabled = false;
+        string report = Path.Combine(Program.Output, "ranked-ledger-" + Guid.NewGuid().ToString("N") + ".json");
+        try {
+            Directory.CreateDirectory(Program.Output);
+            var dash = await Task.Run(delegate {
+                using (var process = job.Start(Program.PythonCommand("desktop_backend.py", "--ranked-ledger-dashboard --report " + Program.Quote(report)))) {
+                    if (!process.WaitForExit(15000)) { process.Kill(); throw new TimeoutException("对线账本读取超时"); }
+                    return Program.ReadJson<RankedLedgerDashboard>(report);
+                }
+            });
+            if (!closing && !IsDisposed) {
+                skin.ShowRankedLedgerDashboard(dash, dash != null && !dash.ready ? dash.error : null);
+            }
+        } catch (Exception error) {
+            Program.Log("ranked ledger dashboard: " + error.Message);
+            if (!closing && !IsDisposed) skin.ShowRankedLedgerDashboard(null, error.Message);
+        } finally {
+            try { File.Delete(report); } catch (Exception) { }
+            rankedLedgerBusy = false;
+            if (!closing && !IsDisposed) {
+                skin.RankedLedgerRefresh.IsEnabled = true;
+            }
+        }
     }
     internal static string FormatRankedSyncSummary(RankedSyncStatus sync, string fallbackPatch) {
         if (sync == null || String.IsNullOrWhiteSpace(sync.state) || sync.state == "idle") {

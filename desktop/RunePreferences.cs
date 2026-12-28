@@ -6,9 +6,9 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 internal sealed partial class LeagueSkin {
-    internal Button NavLibrary, NavDatabase, NavSettings, NavRanked, NavRankedSettings, NavRankedPreview, NavCardLayoutsTab, ButtonForData;
+    internal Button NavLibrary, NavDatabase, NavSettings, NavRanked, NavRankedSettings, NavRankedLedger, NavRankedPreview, NavCardLayoutsTab, ButtonForData;
     internal Button QuickRankedSettings, QuickRankedPreview, QuickAramDatabase, QuickAramSettings;
-    internal Button RankedClearLedger, RankedSyncNow;
+    internal Button RankedClearLedger, RankedSyncNow, RankedLedgerRefresh, CleanOldCacheButton;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
     internal Button RestartAsAdmin, RankedRestartAsAdmin;
     internal Action<Action<ShortcutSettings>> ChangePreference;
@@ -59,17 +59,19 @@ internal sealed partial class LeagueSkin {
     }
     void InitialisePages() {
         NavSettings=Button("NavSettings"); NavDatabase=NavLibrary=Button("NavDatabase"); ButtonForData=Button("NavData");
-        NavRanked=NavRankedSettings=Button("NavRanked"); NavRankedPreview=Button("NavRankedPreview");
+        NavRanked=NavRankedSettings=Button("NavRanked"); NavRankedLedger=Button("NavRankedLedger"); NavRankedPreview=Button("NavRankedPreview");
         NavCardLayoutsTab=Button("NavCardLayoutsTab");
         QuickRankedSettings=Button("QuickRankedSettings"); QuickRankedPreview=Button("QuickRankedPreview");
         QuickAramDatabase=Button("QuickAramDatabase"); QuickAramSettings=Button("QuickAramSettings");
         RankedClearLedger=Button("RankedClearLedger"); RankedSyncNow=Button("RankedSyncNow");
+        RankedLedgerRefresh=Button("RankedLedgerRefresh"); CleanOldCacheButton=Button("CleanOldCacheButton");
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
         RestartAsAdmin=Button("RestartAsAdmin"); RankedRestartAsAdmin=Button("RankedRestartAsAdmin");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
         NavSettings.Click+=delegate{ ShowPage("draft"); };
         NavRanked.Click+=delegate{ ShowPage("ranked-settings"); };
+        NavRankedLedger.Click+=delegate{ ShowPage("ranked-ledger"); };
         NavRankedPreview.Click+=delegate{ ShowPage("ranked-preview"); };
         sectionLinks[0].Click+=delegate{ ShowPage("draft"); };
         NavChoiceLight.Click+=delegate{ ShowPage("choice-light"); };
@@ -145,13 +147,13 @@ internal sealed partial class LeagueSkin {
     internal void ShowPage(string page) {
         int group=Array.IndexOf(sections,page);
         bool layout=page=="card-layouts", prefs=group>=0 || layout, home=page=="status", book=page=="library";
-        bool rankedSettings=page=="ranked-settings", rankedPreview=page=="ranked-preview";
-        bool ranked=rankedSettings || rankedPreview;
+        bool rankedSettings=page=="ranked-settings", rankedLedger=page=="ranked-ledger", rankedPreview=page=="ranked-preview";
+        bool ranked=rankedSettings || rankedLedger || rankedPreview;
         bool diag=!home && !prefs && !book && !ranked;
         CurrentPage=page;
         if(audition!=null)audition.Stop();
         SelectTag(NavStatus,home);SelectTag(NavSettings,prefs);SelectTag(NavDatabase,book);
-        SelectTag(NavRanked,rankedSettings);SelectTag(NavRankedPreview,rankedPreview);
+        SelectTag(NavRanked,rankedSettings);SelectTag(NavRankedLedger,rankedLedger);SelectTag(NavRankedPreview,rankedPreview);
         SelectTag(Button("NavDiagnostics"),diag);
         Element("MainContent").VerticalAlignment=home?VerticalAlignment.Center:VerticalAlignment.Top;
         VisibleIf("SettingsBar",prefs); VisibleIf("DiagnosticsBar",diag);
@@ -159,6 +161,7 @@ internal sealed partial class LeagueSkin {
         if(!prefs && !diag) {
             Text("PageBreadcrumb").Text=home?"概览  /  运行总览":
                 rankedSettings?"排位模式  /  排位设置":
+                rankedLedger?"排位模式  /  对线账本":
                 rankedPreview?"排位模式  /  预览与数据":
                 "海克斯大乱斗  /  英雄数据库";
         }
@@ -169,6 +172,7 @@ internal sealed partial class LeagueSkin {
         VisibleIf("StatusView",home);
         VisibleIf("ChoiceLightView",group>=0);
         VisibleIf("RankedSettingsView",rankedSettings);
+        VisibleIf("RankedLedgerView",rankedLedger);
         VisibleIf("RankedPreviewView",rankedPreview);
         VisibleIf("AutoLaunchView",page=="autolaunch");
         VisibleIf("PerformanceView",page=="performance");
@@ -323,5 +327,283 @@ internal sealed partial class LeagueSkin {
         label.Text=text??"";
         label.View.Foreground=Brush(error?"#E49D8A":highlight?"#4CD8C8":"#9E988C");
         VisibleIf("RankedPreviewStatus",!String.IsNullOrWhiteSpace(text));
+    }
+    internal void SetCacheCleanerState(string summary, string feedback, bool busy=false, bool highlightSummary=false, bool highlightFeedback=false, bool error=false) {
+        var sumLabel = Text("CacheCleanerSummary");
+        sumLabel.Text = String.IsNullOrWhiteSpace(summary) ? "当前无需清理，旧版缓存已精简" : summary;
+        sumLabel.View.Foreground = Brush(highlightSummary ? "#E8D3A1" : "#F0E6D2");
+        if (feedback != null) {
+            var fbLabel = Text("CacheCleanerFeedback");
+            fbLabel.Text = feedback;
+            fbLabel.View.Foreground = Brush(error ? "#E49D8A" : highlightFeedback ? "#4CD8C8" : "#9E988C");
+        }
+        CleanOldCacheButton.IsEnabled = !busy;
+        CleanOldCacheButton.Content = busy ? "正在清理…" : "清理旧版缓存";
+    }
+    internal void ShowRankedLedgerDashboard(RankedLedgerDashboard data, string error=null) {
+        var emptyPanel = Element("RankedLedgerEmptyState");
+        var contentPanel = Element("RankedLedgerContent");
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        if (!String.IsNullOrWhiteSpace(error)) {
+            emptyPanel.Visibility = Visibility.Visible;
+            contentPanel.Visibility = Visibility.Collapsed;
+            Text("RankedLedgerEmptyTitle").Text = "暂时无法读取对线账本";
+            Text("RankedLedgerEmptyBody").Text = "请稍后点击右上角「刷新」重试。";
+            return;
+        }
+        if (data == null || data.empty || data.overview == null || data.overview.totalGames <= 0) {
+            emptyPanel.Visibility = Visibility.Visible;
+            contentPanel.Visibility = Visibility.Collapsed;
+            Text("RankedLedgerEmptyTitle").Text = "尚无排位对线记录";
+            Text("RankedLedgerEmptyBody").Text = "完成单双排或灵活排位对局后，助手会自动在本地记录你的前 14 分钟对线表现，打完即可在此复盘天敌、提款机与五分路经济差。";
+            return;
+        }
+        emptyPanel.Visibility = Visibility.Collapsed;
+        contentPanel.Visibility = Visibility.Visible;
+
+        var ov = data.overview;
+        Text("LedgerStatGames").Text = ov.totalGames + " 场";
+        Text("LedgerStatRecord").Text = ov.wins + "胜 " + ov.losses + "负";
+        double wrPct = ov.winRate * 100.0;
+        var wrLabel = Text("LedgerStatWinRate");
+        wrLabel.Text = wrPct.ToString("0.0", culture) + "%";
+        wrLabel.View.Foreground = Brush(wrPct >= 52.0 ? "#4CD8C8" : wrPct <= 48.0 ? "#E28B85" : "#F0E6D2");
+        Text("LedgerStatWinNote").Text = ov.wins >= ov.losses ? "整体胜多负少" : "仍有上分空间";
+
+        var gLabel = Text("LedgerStatGold14");
+        gLabel.Text = (ov.avgGoldDiff14 >= 0 ? "+" : "") + ov.avgGoldDiff14 + "g";
+        gLabel.View.Foreground = Brush(ov.avgGoldDiff14 >= 120 ? "#4CD8C8" : ov.avgGoldDiff14 <= -120 ? "#E28B85" : "#E8D3A1");
+        Text("LedgerStatCs14").Text = "补刀差 " + (ov.avgCsDiff14 >= 0 ? "+" : "") + ov.avgCsDiff14.ToString("0.0", culture);
+
+        Text("LedgerStatKd14").Text = ov.avgKills14.ToString("0.0", culture) + " / " + ov.avgDeaths14.ToString("0.0", culture);
+        Text("LedgerStatKdNote").Text = ov.timelineGames > 0
+            ? ("基于 " + ov.timelineGames + " 场详细对线")
+            : "前 14 分钟对拼均值";
+
+        RenderLedgerTrendStrip(data.recentMatches);
+        RenderLedgerRankList((StackPanel)Element("LedgerNemesisList"), data.nemesisTop5, true);
+        RenderLedgerRankList((StackPanel)Element("LedgerPreyList"), data.preyTop5, false);
+        RenderLedgerLaneBars(data.laneBreakdown);
+    }
+    void RenderLedgerTrendStrip(RankedLedgerRecentMatch[] matches) {
+        var host = (Grid)Element("LedgerTrendStrip");
+        host.Children.Clear();
+        host.ColumnDefinitions.Clear();
+        if (matches == null || matches.Length == 0) return;
+        // Show chronologically left-to-right (oldest -> newest on right) for natural trend reading.
+        int count = Math.Min(20, matches.Length);
+        int maxAbs = 500;
+        for (int i = 0; i < count; i++) {
+            int a = Math.Abs(matches[i].goldDiff14);
+            if (a > maxAbs) maxAbs = a;
+        }
+        // Center horizontal zero-axis rule
+        var zeroLine = new Border {
+            Height = 1,
+            Background = Brush("#262A34"),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        for (int col = 0; col < 20; col++) {
+            host.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+        Grid.SetColumnSpan(zeroLine, 20);
+        host.Children.Add(zeroLine);
+
+        int startCol = 20 - count;
+        for (int i = 0; i < count; i++) {
+            var item = matches[count - 1 - i];
+            int colIdx = startCol + i;
+            double ratio = Math.Min(1.0, Math.Abs(item.goldDiff14) / (double)maxAbs);
+            double barH = Math.Max(6.0, Math.Round(6.0 + ratio * 18.0));
+            bool posGold = item.goldDiff14 >= 0;
+            string barColor = item.win ? "#2BC4B3" : "#D96868";
+            var cell = new Grid { Margin = new Thickness(2.5, 0, 2.5, 0), Background = Brushes.Transparent };
+            cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            cell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            var bar = new Border {
+                Height = barH,
+                CornerRadius = posGold ? new CornerRadius(3, 3, 1, 1) : new CornerRadius(1, 1, 3, 3),
+                Background = Brush(barColor),
+                Opacity = item.win ? 0.92 : 0.88,
+                VerticalAlignment = posGold ? VerticalAlignment.Bottom : VerticalAlignment.Top,
+                Margin = posGold ? new Thickness(0, 0, 0, 1) : new Thickness(0, 1, 0, 0)
+            };
+            Grid.SetRow(bar, posGold ? 0 : 1);
+            cell.Children.Add(bar);
+            string gTxt = (item.goldDiff14 >= 0 ? "+" : "") + item.goldDiff14 + "g";
+            cell.ToolTip = (item.myChampionName ?? "") + " vs " + (item.enemyChampionName ?? "")
+                + "  ·  " + (item.laneLabel ?? "")
+                + "  ·  " + (item.win ? "胜" : "负")
+                + "  ·  14m " + gTxt;
+            Grid.SetColumn(cell, colIdx);
+            host.Children.Add(cell);
+        }
+    }
+    void RenderLedgerRankList(StackPanel host, RankedLedgerEnemyRank[] items, bool isNemesis) {
+        host.Children.Clear();
+        if (items == null || items.Length == 0) {
+            host.Children.Add(new TextBlock {
+                Text = isNemesis ? "暂无明显吃亏的对位英雄" : "暂无明显领先的对位英雄",
+                FontSize = 12,
+                Foreground = Brush("#7A756B"),
+                Margin = new Thickness(0, 6, 0, 6)
+            });
+            return;
+        }
+        int limit = Math.Min(5, items.Length);
+        for (int i = 0; i < limit; i++) {
+            var it = items[i];
+            var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 2.5, 0, 0), MinHeight = 20 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+
+            var rankBadge = new Border {
+                Width = 17, Height = 17, CornerRadius = new CornerRadius(4),
+                Background = Brush(i == 0 ? (isNemesis ? "#2A1518" : "#112826") : "#13161C"),
+                BorderBrush = Brush(i == 0 ? (isNemesis ? "#70363A" : "#256660") : "#232730"),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            rankBadge.Child = new TextBlock {
+                Text = (i + 1).ToString(),
+                FontSize = 10.5, FontWeight = FontWeights.SemiBold,
+                Foreground = Brush(i == 0 ? (isNemesis ? "#E28B85" : "#5CD4C4") : "#A8A296"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                LineHeight = 13
+            };
+            Grid.SetColumn(rankBadge, 0);
+            row.Children.Add(rankBadge);
+
+            var nameStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            nameStack.Children.Add(new TextBlock {
+                Text = it.championName ?? ("#" + it.championId),
+                FontSize = 12.5, FontWeight = FontWeights.SemiBold,
+                Foreground = Brush("#F0E6D2"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            if (!String.IsNullOrWhiteSpace(it.laneLabel)) {
+                nameStack.Children.Add(new TextBlock {
+                    Text = it.laneLabel,
+                    FontSize = 10.5,
+                    Foreground = Brush("#8C867B"),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            Grid.SetColumn(nameStack, 1);
+            row.Children.Add(nameStack);
+
+            var rec = new TextBlock {
+                Text = it.wins + "胜" + it.losses + "负",
+                FontSize = 11.5,
+                Foreground = Brush("#9E988C"),
+                Margin = new Thickness(6, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(rec, 2);
+            row.Children.Add(rec);
+
+            var goldTxt = new TextBlock {
+                Text = (it.avgGoldDiff14 >= 0 ? "+" : "") + it.avgGoldDiff14 + "g",
+                FontSize = 12.5, FontWeight = FontWeights.Bold,
+                Foreground = Brush(isNemesis ? "#E28B85" : "#4CD8C8"),
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(goldTxt, 3);
+            row.Children.Add(goldTxt);
+            host.Children.Add(row);
+        }
+    }
+    void RenderLedgerLaneBars(RankedLedgerLaneStat[] lanes) {
+        var host = (StackPanel)Element("LedgerLaneBars");
+        host.Children.Clear();
+        if (lanes == null || lanes.Length == 0) return;
+        int maxAbs = 400;
+        foreach (var ln in lanes) {
+            if (ln != null && ln.games > 0) {
+                int a = Math.Abs(ln.avgGoldDiff14);
+                if (a > maxAbs) maxAbs = a;
+            }
+        }
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        for (int i = 0; i < lanes.Length; i++) {
+            var ln = lanes[i];
+            if (ln == null) continue;
+            var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 2.5, 0, 0), Height = 19 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+
+            var lbl = new TextBlock {
+                Text = ln.laneLabel ?? ln.lane,
+                FontSize = 12.5, FontWeight = FontWeights.SemiBold,
+                Foreground = Brush(ln.games > 0 ? "#F0E6D2" : "#6F6A60"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            row.Children.Add(lbl);
+
+            var meta = new TextBlock {
+                Text = ln.games > 0 ? (ln.games + "场 " + (ln.winRate * 100.0).ToString("0", culture) + "%") : "暂无记录",
+                FontSize = 11,
+                Foreground = Brush(ln.games > 0 ? "#9E988C" : "#5F5B53"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(meta, 1);
+            row.Children.Add(meta);
+
+            // Diverging horizontal bar around center zero line
+            var barTrack = new Grid { Height = 10, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) };
+            barTrack.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            barTrack.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
+            barTrack.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var trackBg = new Border { Background = Brush("#11141B"), CornerRadius = new CornerRadius(4), BorderBrush = Brush("#1E222B"), BorderThickness = new Thickness(1) };
+            Grid.SetColumnSpan(trackBg, 3);
+            barTrack.Children.Add(trackBg);
+            var axis = new Border { Background = Brush("#5A4D33"), Width = 1 };
+            Grid.SetColumn(axis, 1);
+            barTrack.Children.Add(axis);
+
+            if (ln.games > 0 && ln.avgGoldDiff14 != 0) {
+                double frac = Math.Min(1.0, Math.Abs(ln.avgGoldDiff14) / (double)maxAbs);
+                var sub = new Grid { Margin = new Thickness(1) };
+                if (ln.avgGoldDiff14 > 0) {
+                    sub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.06, frac), GridUnitType.Star) });
+                    sub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - Math.Max(0.06, frac)), GridUnitType.Star) });
+                    var fill = new Border { Background = Brush("#2BC4B3"), CornerRadius = new CornerRadius(0, 3, 3, 0) };
+                    Grid.SetColumn(fill, 0);
+                    sub.Children.Add(fill);
+                    Grid.SetColumn(sub, 2);
+                } else {
+                    sub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - Math.Max(0.06, frac)), GridUnitType.Star) });
+                    sub.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.06, frac), GridUnitType.Star) });
+                    var fill = new Border { Background = Brush("#D96868"), CornerRadius = new CornerRadius(3, 0, 0, 3) };
+                    Grid.SetColumn(fill, 1);
+                    sub.Children.Add(fill);
+                    Grid.SetColumn(sub, 0);
+                }
+                barTrack.Children.Add(sub);
+            }
+            Grid.SetColumn(barTrack, 2);
+            row.Children.Add(barTrack);
+
+            var gVal = new TextBlock {
+                Text = ln.games > 0 ? ((ln.avgGoldDiff14 >= 0 ? "+" : "") + ln.avgGoldDiff14 + "g") : "—",
+                FontSize = 12, FontWeight = FontWeights.SemiBold,
+                Foreground = Brush(ln.games <= 0 ? "#6F6A60" : (ln.avgGoldDiff14 >= 80 ? "#4CD8C8" : ln.avgGoldDiff14 <= -80 ? "#E28B85" : "#E8D3A1")),
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(gVal, 3);
+            row.Children.Add(gVal);
+            host.Children.Add(row);
+        }
     }
 }

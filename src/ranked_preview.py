@@ -418,8 +418,28 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
         'myChampionId': 122,
         'enemyChampionId': 10,
         'lane': 'top',
+        'gameTime': 1080.0,
         'junglerScout': jungler_scout,
     }
+
+
+def build_preview_corner_stopwatch_entries() -> list[dict[str, Any]]:
+    """Build deterministic active enemy cooldown entries for offline corner-strip previews."""
+    from ranked_spell_stopwatch import (
+        RankedSpellStopwatch,
+        build_enemy_stopwatch_rows,
+        collect_corner_stopwatch_entries,
+    )
+
+    snap = build_preview_loading_snapshot()
+    rows = build_enemy_stopwatch_rows(snap['teamTwo'], None, enemy_live_team='CHAOS', game_time=900.0)
+    sw = RankedSpellStopwatch()
+    sw.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)   # Caitlyn Flash <20s warm-gold urgent
+    sw.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)   # Jayce Ignite
+    sw.set_timer_for_preview(1, 'R', 86.0, 100.0, game_time=900.0, mono=100.0)   # Viego R
+    sw.set_timer_for_preview(0, 'D', 248.0, 273.0, game_time=900.0, mono=100.0)  # Kayle Flash
+    enriched = sw.apply_to_rows(rows, game_time=900.0, mono=100.0)
+    return collect_corner_stopwatch_entries(enriched)
 
 
 def _monitor_for_rect(mons: list[dict[str, int]], rect: tuple[int, int, int, int], fallback: int = 0) -> dict[str, int]:
@@ -1018,7 +1038,15 @@ class RankedPreviewController:
 
             card_data = build_matchup_card_data(snap['myChampionId'], snap['enemyChampionId'], snap['lane'])
             scout_for_preview = snap.get('junglerScout') if getattr(settings, 'ranked_jungler_scout_enabled', True) else None
-            matchup_rendered = render_matchup_card(card_data, width, height, jungler_scout=scout_for_preview)
+            matchup_rendered = render_matchup_card(
+                card_data,
+                width,
+                height,
+                jungler_scout=scout_for_preview,
+                live_game_time=snap.get('gameTime', 1080.0),
+                live_item_gold=snap.get('itemGold'),
+                my_team='teamOne',
+            )
             if matchup_rendered is not None:
                 img, anchor = matchup_rendered
                 # When previewing Tab and ~ card simultaneously, place the centered ~ card cleanly below Tab.
@@ -1185,6 +1213,7 @@ __all__ = [
     'RankedPreviewController',
     'VALID_SCENES',
     'build_preview_bp_payload',
+    'build_preview_corner_stopwatch_entries',
     'build_preview_loading_snapshot',
     'clear_preview_request',
     'is_live_match_blocking_preview',

@@ -313,11 +313,19 @@ def clear_ranked_ledger(db_path=None):
     }
 
 
+def ranked_ledger_dashboard(db_path=None, limit_recent=20):
+    """Read-only local aggregation of the ranked laning ledger for the desktop review page (0 network calls)."""
+    from ranked_ledger import summarize_ledger_dashboard
+
+    return summarize_ledger_dashboard(db_path=db_path, limit_recent=limit_recent)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--install', action='store_true')
     parser.add_argument('--owner', type=int)
     parser.add_argument('--ranked-status', action='store_true')
+    parser.add_argument('--ranked-ledger-dashboard', action='store_true')
     parser.add_argument('--clear-ranked-ledger', action='store_true')
     parser.add_argument('--sync-ranked-data', action='store_true')
     parser.add_argument('--pause-ranked-sync', action='store_true')
@@ -326,6 +334,8 @@ def main():
     try:
         if args.ranked_status:
             result = ranked_data_status()
+        elif args.ranked_ledger_dashboard:
+            result = ranked_ledger_dashboard()
         elif args.clear_ranked_ledger:
             result = clear_ranked_ledger()
         elif args.sync_ranked_data:

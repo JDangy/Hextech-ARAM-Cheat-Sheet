@@ -237,7 +237,7 @@ RANKED_PANEL_ATTRS = (
     'ranked_bp_left', 'ranked_bp_right', 'ranked_bp_dropdown', 'ranked_bp_runes',
     'ranked_bp_rune_tip', 'ranked_bp_picks', 'ranked_bp_pick_tip',
     'ranked_bp_comp', 'ranked_bp_bans',
-    'ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_matchup_panel',
+    'ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_corner_timers_panel', 'ranked_matchup_panel',
 )
 
 
@@ -402,6 +402,9 @@ class Shower:
         self.ranked_tab_timers_key = None
         self.ranked_tab_timers_hover = None
         self._ranked_tab_timers_meta = None
+        self.ranked_corner_timers_panel = None
+        self.ranked_corner_timers_key = None
+        self._ranked_stopwatch_roster = None
         self.ranked_spell_stopwatch = None
         self.ranked_matchup_panel = None
         self.ranked_matchup_key = None
@@ -1366,8 +1369,16 @@ class Shower:
         self.ranked_tab_timers_hover = None
         self._ranked_tab_timers_meta = None
 
+    def hide_ranked_corner_timers(self):
+        panel = getattr(self, 'ranked_corner_timers_panel', None)
+        if panel is not None and panel.desired:
+            panel.hide()
+        self.ranked_corner_timers_key = None
+
     def clear_ranked_stopwatch(self):
         self.hide_ranked_tab_timers()
+        self.hide_ranked_corner_timers()
+        self._ranked_stopwatch_roster = None
         sw = getattr(self, 'ranked_spell_stopwatch', None)
         if sw is not None:
             sw.sync_match(None, active=False)
@@ -2304,6 +2315,7 @@ class Shower:
         enemy_cids = tuple(p.get('championId') if isinstance(p, dict) else None for p in enemy_team[:5])
         match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key, enemy_cids)
         sw.sync_match(match_key, active=True)
+        self._ranked_stopwatch_roster = (list(enemy_team), enemy_live_team)
 
         gt = self._effective_game_time(state)
         mono_now = time.monotonic()
@@ -2532,11 +2544,88 @@ class Shower:
         else:
             self.hide_ranked_tab_timers()
 
+    def refresh_ranked_corner_timers(self, owner, state, focused, tab_held, *, fresh=True):
+        """Show click-through right-edge residual countdown strip when stopwatch is ON, Tab is NOT held, and >=1 timer > 0."""
+        from ranked_spell_stopwatch import (
+            CORNER_URGENT_REMAINING_S,
+            build_enemy_stopwatch_rows,
+            collect_corner_stopwatch_entries,
+            render_corner_stopwatch_strip,
+            should_show_corner_stopwatch,
+        )
+
+        enabled = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
+        if (not enabled or not focused or tab_held or not fresh
+                or not _is_ranked_mode_active(state, getattr(self, 'settings', None))
+                or state.get('state') not in ('in_game', 'death')):
+            self.hide_ranked_corner_timers()
+            return
+        rect = getattr(owner, 'target_rect', None)
+        if not rect or rect[2] <= rect[0] or rect[3] <= rect[1]:
+            self.hide_ranked_corner_timers()
+            return
+        sw = getattr(self, 'ranked_spell_stopwatch', None)
+        if sw is None:
+            self.hide_ranked_corner_timers()
+            return
+        gt = self._effective_game_time(state)
+        mono_now = time.monotonic()
+        if not sw.has_active_timers(game_time=gt, mono=mono_now):
+            self.hide_ranked_corner_timers()
+            return
+        roster = getattr(self, '_ranked_stopwatch_roster', None)
+        if not roster:
+            self.hide_ranked_corner_timers()
+            return
+        enemy_team, enemy_live_team = roster
+        svc = self._ranked_stats_service()
+        live_pl = svc.current_live_playerlist()
+        enemy_rows = build_enemy_stopwatch_rows(
+            enemy_team,
+            live_pl,
+            enemy_live_team=enemy_live_team,
+            game_time=gt,
+        )
+        enriched_rows = sw.apply_to_rows(enemy_rows, game_time=gt, mono=mono_now)
+        entries = collect_corner_stopwatch_entries(enriched_rows)
+        if not should_show_corner_stopwatch(enabled=enabled, tab_held=tab_held, entries=entries):
+            self.hide_ranked_corner_timers()
+            return
+
+        entry_sig = tuple(
+            (e['rowIndex'], e['slot'], e['championId'], e['spellId'], e['displaySec'], e['remaining'] < CORNER_URGENT_REMAINING_S)
+            for e in entries
+        )
+        key = (owner.target_hwnd, tuple(rect), entry_sig)
+        panel = getattr(self, 'ranked_corner_timers_panel', None)
+        if key == getattr(self, 'ranked_corner_timers_key', None) and panel is not None and panel.visible:
+            return
+        rendered = render_corner_stopwatch_strip(entries, rect[2] - rect[0], rect[3] - rect[1])
+        if rendered is None:
+            self.hide_ranked_corner_timers()
+            return
+        image, anchor = rendered
+        if panel is None:
+            # Pure click-through decorative layered window (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).
+            panel = self.ranked_corner_timers_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
+        panel.mon = owner.mon
+        panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, rect, 'game'
+        panel.view_kind = 'ranked-corner-timers'
+        panel.inline_anchor = anchor
+        if panel.show_decoration(image):
+            self.ranked_corner_timers_key = key
+        else:
+            self.ranked_corner_timers_key = None
+
     def refresh_ranked_matchup(self, owner, state, focused, tilde_held, *, fresh=True):
         """Show compact solo 1v1 or bot-duo panoramic matchup card when holding `~` or toggled via Alt+~ / Alt+B."""
         from ranked_data_updater import cache_revision as ranked_data_revision
         from ranked_insights import build_ranked_matchup_card
-        from ranked_matchup_overlay import render_matchup_card
+        from ranked_matchup_overlay import (
+            extract_matchup_item_gold,
+            matchup_live_cache_key,
+            render_matchup_card,
+        )
 
         if (not focused or not tilde_held or not fresh
                 or not getattr(self.settings, 'ranked_matchup_card_enabled', True)
@@ -2551,12 +2640,14 @@ class Shower:
             return
         hero_id = int(state['heroId'])
         svc = self._ranked_stats_service()
-        svc.request_live_item_gold(min_interval=1.5)
+        item_gold = svc.request_live_item_gold(min_interval=1.5)
         live_pl = svc.current_live_playerlist()
         match_snap = svc.current()
         match_sig = (owner.target_hwnd, state.get('queueId'), hero_id, state.get('gameMode'), state.get('isCustomGame'))
         if not match_snap or match_snap.get('phase') != 'match':
             match_snap = svc.request_match(match_sig, self_champion_id=hero_id)
+        if item_gold is None and isinstance(match_snap, dict) and isinstance(match_snap.get('itemGold'), dict):
+            item_gold = match_snap.get('itemGold')
         resolved = self._resolve_match_lanes(state, match_snap, live_pl)
         scout_snap = None
         if isinstance(match_snap, dict) and match_snap.get('phase') == 'match':
@@ -2572,9 +2663,11 @@ class Shower:
             scout_snap.get('summarySampleCount'),
         ) if isinstance(scout_snap, dict) else None
         my_lane = resolved.get('myLane')
+        my_team = resolved.get('myTeam')
         allies_by_lane = resolved.get('alliesByLane') or {}
         enemies_by_lane = resolved.get('enemiesByLane') or {}
         data_rev = ranked_data_revision()
+        gt = self._effective_game_time(state)
         is_test_mode = (not _is_ranked_event(state)) and _is_ranked_test_event(state)
         is_practice_no_enemy = is_test_mode and len(resolved.get('enemyChampions') or ()) == 0
         is_1v1_practice = (
@@ -2588,18 +2681,41 @@ class Shower:
                 if (str(state.get('gameMode') or '').upper() == 'PRACTICETOOL' or state.get('queueId') == 3140)
                 else '自定义测试'
             )
+            live_gold = None
             key = (owner.target_hwnd, tuple(rect), 'practice_no_enemy', hero_id, my_lane, mode_label, data_rev)
         elif my_lane in ('bottom', 'utility') and not is_1v1_practice:
             mode_label = '训练模式'
+            ally_adc = allies_by_lane.get('bottom') or (hero_id if my_lane == 'bottom' else None)
+            ally_sup = allies_by_lane.get('utility') or (hero_id if my_lane == 'utility' else None)
+            enemy_adc = enemies_by_lane.get('bottom')
+            enemy_sup = enemies_by_lane.get('utility')
+            live_gold = extract_matchup_item_gold(
+                {
+                    'kind': 'bot_duo',
+                    'allyAdcId': ally_adc,
+                    'allySupportId': ally_sup,
+                    'enemyAdcId': enemy_adc,
+                    'enemySupportId': enemy_sup,
+                },
+                item_gold,
+                my_team=my_team,
+            )
+            live_sig = matchup_live_cache_key(gt, live_gold)
             key = (
                 owner.target_hwnd, tuple(rect), 'bot_duo', hero_id, my_lane,
-                allies_by_lane.get('bottom'), allies_by_lane.get('utility'),
-                enemies_by_lane.get('bottom'), enemies_by_lane.get('utility'),
-                data_rev, scout_sig,
+                ally_adc, ally_sup, enemy_adc, enemy_sup,
+                data_rev, scout_sig, live_sig,
             )
         else:
             mode_label = '训练模式'
-            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, resolved.get('enemyChampionId'), my_lane, data_rev, scout_sig)
+            enemy_cid = resolved.get('enemyChampionId')
+            live_gold = extract_matchup_item_gold(
+                {'kind': 'solo', 'myChampionId': hero_id, 'enemyChampionId': enemy_cid},
+                item_gold,
+                my_team=my_team,
+            )
+            live_sig = matchup_live_cache_key(gt, live_gold)
+            key = (owner.target_hwnd, tuple(rect), 'solo', hero_id, enemy_cid, my_lane, data_rev, scout_sig, live_sig)
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
@@ -2609,7 +2725,17 @@ class Shower:
             practice_test=is_test_mode,
             practice_mode_label=mode_label,
         )
-        rendered = render_matchup_card(card_data, rect[2] - rect[0], rect[3] - rect[1], jungler_scout=scout_snap)
+        if live_gold is None and isinstance(card_data, dict):
+            live_gold = extract_matchup_item_gold(card_data, item_gold, my_team=my_team)
+        rendered = render_matchup_card(
+            card_data,
+            rect[2] - rect[0],
+            rect[3] - rect[1],
+            jungler_scout=scout_snap,
+            live_game_time=gt,
+            live_item_gold=live_gold,
+            my_team=my_team,
+        )
         if rendered is None:
             self.hide_ranked_matchup()
             return
@@ -3115,7 +3241,7 @@ class Shower:
                 effective_focused = focused or just_opened
                 bp_changed = self.poll_ranked_bp_dropdown(effective_focused) or bp_changed
                 self.refresh_draft(force=bp_changed, focused_override=just_opened)
-            for attr in ('ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_matchup_panel'):
+            for attr in ('ranked_tab_panel', 'ranked_tab_timers_panel', 'ranked_corner_timers_panel', 'ranked_matchup_panel'):
                 ranked_win = getattr(self, attr, None)
                 if ranked_win and ranked_win.desired:
                     ranked_win.tick(allow_background=False)
@@ -3534,9 +3660,11 @@ def main():
                         trigger='Tab' if held_tab else '计分板画面',
                     )
                     sh.refresh_ranked_matchup(p, policy.state, focused, show_ranked_matchup, fresh=state_fresh)
+                    sh.refresh_ranked_corner_timers(p, policy.state, focused, tab_down, fresh=state_fresh)
                 else:
                     sh.hide_ranked_tab()
                     sh.hide_ranked_matchup()
+                    sh.hide_ranked_corner_timers()
             else:
                 ranked_matchup_hk.sync_and_poll(active=False, focused=False, tab_down=False)
             if focused and not tab_down and aram_hotkey_ok:
@@ -3575,6 +3703,7 @@ def main():
                     sh.hide()
                 sh.hide_ranked_tab()
                 sh.hide_ranked_matchup()
+                sh.hide_ranked_corner_timers()
                 guide.hide()
                 last_signature = None
                 pump(.02)

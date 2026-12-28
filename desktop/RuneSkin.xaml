@@ -418,6 +418,12 @@
         <TextBlock Text="排位设置" Margin="10,0,0,0" VerticalAlignment="Center"/>
        </StackPanel>
       </Button>
+      <Button x:Name="NavRankedLedger" Style="{StaticResource Nav}" AutomationProperties.Name="对线账本">
+       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <Path Width="15" Height="15" Stretch="Uniform" Data="M 2.5,12.5 V 7.5 M 6.2,12.5 V 4.2 M 9.8,12.5 V 6.2 M 13.5,12.5 V 2.8 M 1.5,13.5 H 14.5" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.35" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center"/>
+        <TextBlock Text="对线账本" Margin="10,0,0,0" VerticalAlignment="Center"/>
+       </StackPanel>
+      </Button>
       <Button x:Name="NavRankedPreview" Style="{StaticResource Nav}" AutomationProperties.Name="预览与数据">
        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
         <Path Width="15" Height="15" Stretch="Uniform" Data="M 1.5,8 C 3.5,4.2 12.5,4.2 14.5,8 C 12.5,11.8 3.5,11.8 1.5,8 Z M 8,6 A 2,2 0 1 0 8,10 A 2,2 0 1 0 8,6" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.35" StrokeLineJoin="Round" VerticalAlignment="Center"/>
@@ -1100,7 +1106,7 @@ SOFTWARE.
          </Grid>
         </StackPanel>
        </Border>
-       <Border Style="{StaticResource HextechCard}">
+       <Border Style="{StaticResource HextechCard}" Margin="0,0,0,12">
         <Grid>
          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <StackPanel Margin="0,0,18,0">
@@ -1118,6 +1124,17 @@ SOFTWARE.
           </Grid>
          </StackPanel>
          <Button x:Name="AutoLaunchDetect" Grid.Column="1" Style="{StaticResource SectionAction}" Content="重新检测" VerticalAlignment="Top" AutomationProperties.Name="重新检测客户端、中文识别和启动绑定"/>
+        </Grid>
+       </Border>
+       <Border Style="{StaticResource HextechCard}" Padding="20,14">
+        <Grid>
+         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
+          <TextBlock Text="本地旧版缓存" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,6"/>
+          <TextBlock x:Name="CacheCleanerSummary" Text="正在检查可释放空间…" Style="{StaticResource SettingsValue}" FontSize="13.5"/>
+          <TextBlock x:Name="CacheCleanerFeedback" Text="保留当前与最近 1 个回滚版本，启动 30 秒后自动清理更早缓存，不影响设置与记录。" Style="{StaticResource SettingsCopy}" FontSize="12" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
+         </StackPanel>
+         <Button x:Name="CleanOldCacheButton" Grid.Column="1" Style="{StaticResource SectionAction}" Content="清理旧版缓存" MinWidth="104" VerticalAlignment="Center" AutomationProperties.Name="清理旧版缓存"/>
         </Grid>
        </Border>
       </StackPanel>
@@ -1438,7 +1455,7 @@ SOFTWARE.
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
            <TextBlock Text="敌方技能手动秒表" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="17"/>
-           <TextBlock Text="默认关闭。按 Tab 点敌方技能或大招手动倒计时，右键清零。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
+           <TextBlock Text="默认关闭。按 Tab 点敌方技能或大招手动倒计时，松开后边角自动显示剩余冷却，右键清零。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15"/>
           </StackPanel>
           <CheckBox x:Name="RankedSpellStopwatch" Grid.Column="1" IsChecked="False" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="敌方技能手动秒表"/>
          </Grid>
@@ -1554,6 +1571,135 @@ SOFTWARE.
          </Grid>
         </StackPanel>
        </Border>
+      </StackPanel>
+
+      <!-- =================================================================== -->
+      <!-- 8B. RANKED LEDGER DASHBOARD (排位模式 → 对线账本)                     -->
+      <!-- =================================================================== -->
+      <StackPanel x:Name="RankedLedgerView" MaxWidth="732" HorizontalAlignment="Stretch" Visibility="Collapsed">
+       <StackPanel.Style>
+        <Style TargetType="StackPanel">
+         <Style.Triggers>
+          <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=ContentScroll}" Value="Visible">
+           <Setter Property="Margin" Value="12,0,0,0"/>
+          </DataTrigger>
+         </Style.Triggers>
+        </Style>
+       </StackPanel.Style>
+       <Grid Margin="0,0,0,8">
+        <StackPanel VerticalAlignment="Center">
+         <TextBlock Text="对线账本" Style="{StaticResource SettingsTitle}" FontSize="18" LineHeight="22"/>
+         <TextBlock x:Name="RankedLedgerSubtitle" Text="纯本地汇总单双排与灵活排位前 14 分钟对线表现" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="15" Margin="0,1,0,0"/>
+        </StackPanel>
+        <Button x:Name="RankedLedgerRefresh" Content="刷新" Style="{StaticResource SectionAction}" MinWidth="76" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="刷新对线账本"/>
+       </Grid>
+
+       <!-- Empty State Card -->
+       <Border x:Name="RankedLedgerEmptyState" Style="{StaticResource HextechHeroCard}" Padding="24,28" Visibility="Collapsed">
+        <StackPanel HorizontalAlignment="Center">
+         <TextBlock x:Name="RankedLedgerEmptyTitle" Text="尚无排位对线记录" Style="{StaticResource SettingsTitle}" FontSize="17" HorizontalAlignment="Center"/>
+         <TextBlock x:Name="RankedLedgerEmptyBody" Text="完成单双排或灵活排位对局后，助手会自动在本地记录你的前 14 分钟对线表现，打完即可在此复盘天敌、提款机与五分路经济差。" Style="{StaticResource SettingsCopy}" TextAlignment="Center" MaxWidth="460" Margin="0,8,0,0"/>
+        </StackPanel>
+       </Border>
+
+       <!-- Populated Dashboard -->
+       <StackPanel x:Name="RankedLedgerContent" Visibility="Visible">
+        <!-- 4 Overview KPI Cards -->
+        <Grid Margin="0,0,0,8">
+         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="*"/>
+         </Grid.ColumnDefinitions>
+         <Border Grid.Column="0" Style="{StaticResource HextechCard}" Padding="13,8">
+          <StackPanel>
+           <TextBlock Text="排位记录" FontSize="11" Foreground="#8C867B" LineHeight="14"/>
+           <TextBlock x:Name="LedgerStatGames" Text="0 场" FontSize="17" FontWeight="Bold" Foreground="#F0E6D2" LineHeight="22" Margin="0,3,0,0"/>
+           <TextBlock x:Name="LedgerStatRecord" Text="0胜 0负" FontSize="11" Foreground="#9E988C" LineHeight="14" Margin="0,1,0,0"/>
+          </StackPanel>
+         </Border>
+         <Border Grid.Column="2" Style="{StaticResource HextechCard}" Padding="13,8">
+          <StackPanel>
+           <TextBlock Text="排位胜率" FontSize="11" Foreground="#8C867B" LineHeight="14"/>
+           <TextBlock x:Name="LedgerStatWinRate" Text="—" FontSize="17" FontWeight="Bold" Foreground="#4CD8C8" LineHeight="22" Margin="0,3,0,0"/>
+           <TextBlock x:Name="LedgerStatWinNote" Text="近场综合" FontSize="11" Foreground="#9E988C" LineHeight="14" Margin="0,1,0,0"/>
+          </StackPanel>
+         </Border>
+         <Border Grid.Column="4" Style="{StaticResource HextechCard}" Padding="13,8">
+          <StackPanel>
+           <TextBlock Text="14m 平均经济差" FontSize="11" Foreground="#8C867B" LineHeight="14"/>
+           <TextBlock x:Name="LedgerStatGold14" Text="0g" FontSize="17" FontWeight="Bold" Foreground="#E8D3A1" LineHeight="22" Margin="0,3,0,0"/>
+           <TextBlock x:Name="LedgerStatCs14" Text="补刀差 0.0" FontSize="11" Foreground="#9E988C" LineHeight="14" Margin="0,1,0,0"/>
+          </StackPanel>
+         </Border>
+         <Border Grid.Column="6" Style="{StaticResource HextechCard}" Padding="13,8">
+          <StackPanel>
+           <TextBlock Text="14m 场均击杀/阵亡" FontSize="11" Foreground="#8C867B" LineHeight="14"/>
+           <TextBlock x:Name="LedgerStatKd14" Text="0.0 / 0.0" FontSize="17" FontWeight="Bold" Foreground="#F0E6D2" LineHeight="22" Margin="0,3,0,0"/>
+           <TextBlock x:Name="LedgerStatKdNote" Text="前 14 分钟对拼" FontSize="11" Foreground="#9E988C" LineHeight="14" Margin="0,1,0,0"/>
+          </StackPanel>
+         </Border>
+        </Grid>
+
+        <!-- Recent 20 Games Trend Strip -->
+        <Border Style="{StaticResource HextechCard}" Padding="15,8" Margin="0,0,0,8">
+         <StackPanel>
+          <Grid Margin="0,0,0,4">
+           <TextBlock Text="近期对局走势（最多近 20 场）" Style="{StaticResource CardSectionHeader}" Margin="0"/>
+           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Border Width="8" Height="8" CornerRadius="2" Background="#2BC4B3" Margin="0,0,4,0"/>
+            <TextBlock Text="胜" FontSize="11" Foreground="#9E988C" Margin="0,0,10,0"/>
+            <Border Width="8" Height="8" CornerRadius="2" Background="#D96868" Margin="0,0,4,0"/>
+            <TextBlock Text="负" FontSize="11" Foreground="#9E988C" Margin="0,0,10,0"/>
+            <TextBlock Text="柱高为 14m 经济差" FontSize="11" Foreground="#7A756B"/>
+           </StackPanel>
+          </Grid>
+          <Grid x:Name="LedgerTrendStrip" Height="48"/>
+         </StackPanel>
+        </Border>
+
+        <!-- Side-by-Side: Nemesis Top 5 vs Prey Top 5 -->
+        <Grid Margin="0,0,0,8">
+         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="*"/>
+         </Grid.ColumnDefinitions>
+         <Border Grid.Column="0" Style="{StaticResource HextechCard}" Padding="14,8">
+          <StackPanel>
+           <DockPanel Margin="0,0,0,5">
+            <TextBlock DockPanel.Dock="Right" Text="前 14m 最吃亏" FontSize="11" Foreground="#8C867B" VerticalAlignment="Center"/>
+            <TextBlock Text="天敌榜 Top 5" Style="{StaticResource CardSectionHeader}" Foreground="#E28B85" Margin="0"/>
+           </DockPanel>
+           <StackPanel x:Name="LedgerNemesisList"/>
+          </StackPanel>
+         </Border>
+         <Border Grid.Column="2" Style="{StaticResource HextechCard}" Padding="14,8">
+          <StackPanel>
+           <DockPanel Margin="0,0,0,5">
+            <TextBlock DockPanel.Dock="Right" Text="前 14m 优势最大" FontSize="11" Foreground="#8C867B" VerticalAlignment="Center"/>
+            <TextBlock Text="提款机榜 Top 5" Style="{StaticResource CardSectionHeader}" Foreground="#5CD4C4" Margin="0"/>
+           </DockPanel>
+           <StackPanel x:Name="LedgerPreyList"/>
+          </StackPanel>
+         </Border>
+        </Grid>
+
+        <!-- 5-Lane 14m Avg Gold Diff Comparison -->
+        <Border Style="{StaticResource HextechCard}" Padding="15,8">
+         <StackPanel>
+          <DockPanel Margin="0,0,0,5">
+           <TextBlock DockPanel.Dock="Right" Text="以 0 经济差为中轴" FontSize="11" Foreground="#7A756B" VerticalAlignment="Center"/>
+           <TextBlock Text="五分路 14 分钟平均经济差" Style="{StaticResource CardSectionHeader}" Margin="0"/>
+          </DockPanel>
+          <StackPanel x:Name="LedgerLaneBars"/>
+         </StackPanel>
+        </Border>
+       </StackPanel>
       </StackPanel>
      </Grid>
     </Grid>

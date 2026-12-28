@@ -47,6 +47,10 @@ SHORT_OR_RESET_ULT_CHAMPION_IDS: frozenset[int] = frozenset({
 DOUBLE_CLICK_THROTTLE_S = 0.4
 ADJUST_STEP_S = 10.0
 URGENT_REMAINING_S = 30.0
+CORNER_URGENT_REMAINING_S = 20.0
+CORNER_RIGHT_INSET_PX = 12
+CORNER_ANCHOR_Y_RATIO = 0.18
+CORNER_MAX_VISIBLE = 8
 SLOTS: tuple[str, str, str] = ('D', 'F', 'R')
 
 _SPELL_MATCH_RULES: tuple[tuple[int, tuple[str, ...]], ...] = (
@@ -692,8 +696,242 @@ class RankedSpellStopwatch:
         return out
 
 
+def format_corner_remaining(seconds: int | float) -> str:
+    """Format compact remaining countdown text for the right-edge corner strip (`18s` / `1:26`)."""
+    sec = max(1, int(math.ceil(float(seconds))))
+    if sec < 60:
+        return f'{sec}s'
+    mins, rem = divmod(sec, 60)
+    return f'{mins}:{rem:02d}'
+
+
+def collect_corner_stopwatch_entries(enriched_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Collect active (`remaining > 0`) enemy timers sorted ascending by remaining seconds.
+
+    Marks `urgent=True` strictly when `remaining < 20.0` seconds for warm-gold highlighting.
+    """
+    if not isinstance(enriched_rows, list) or not enriched_rows:
+        return []
+    entries: list[dict[str, Any]] = []
+    for row in enriched_rows:
+        if not isinstance(row, dict):
+            continue
+        r_idx = int(row.get('rowIndex', 0))
+        cid = _positive_int(row.get('championId'))
+        slots_map = row.get('slots') if isinstance(row.get('slots'), dict) else {}
+        for slot_name in SLOTS:
+            spec = slots_map.get(slot_name)
+            if not isinstance(spec, dict) or not spec.get('running'):
+                continue
+            rem = float(spec.get('remaining') or 0.0)
+            if rem <= 0.0:
+                continue
+            dur = max(1.0, float(spec.get('duration') or spec.get('effectiveCd') or rem))
+            disp_sec = max(1, int(spec.get('displaySec') or math.ceil(rem)))
+            entries.append({
+                'rowIndex': r_idx,
+                'championId': cid,
+                'slot': slot_name,
+                'spellId': _positive_int(spec.get('spellId')),
+                'remaining': rem,
+                'displaySec': disp_sec,
+                'timeLabel': format_corner_remaining(rem),
+                'duration': dur,
+                'progress': max(0.0, min(1.0, rem / dur)),
+                'urgent': rem < CORNER_URGENT_REMAINING_S,
+            })
+    entries.sort(key=lambda e: (e['remaining'], e['rowIndex'], SLOTS.index(e['slot'])))
+    return entries
+
+
+def should_show_corner_stopwatch(
+    *,
+    enabled: bool,
+    tab_held: bool,
+    entries: list[dict[str, Any]] | None,
+) -> bool:
+    """Corner strip is shown ONLY when opt-in toggle is ON, Tab is NOT held, and >=1 timer is running."""
+    return bool(enabled and not tab_held and entries and len(entries) > 0)
+
+
+def compute_corner_stopwatch_anchor(
+    viewport_width: int,
+    viewport_height: int,
+    strip_size: tuple[int, int],
+) -> tuple[int, int]:
+    """Anchor the click-through corner strip on the right safe edge (`y ~= 18%`, right inset `12px`).
+
+    Strictly avoids top-right game HUD and bottom-right minimap.
+    """
+    vw = max(1, int(viewport_width))
+    vh = max(1, int(viewport_height))
+    sw, sh = int(strip_size[0]), int(strip_size[1])
+    x = max(4, vw - sw - CORNER_RIGHT_INSET_PX)
+    preferred_y = round(vh * CORNER_ANCHOR_Y_RATIO)
+    min_y = max(12, round(vh * 0.08))
+    max_y = max(min_y, round(vh * 0.68) - sh)
+    y = max(min_y, min(preferred_y, max_y))
+    return int(x), int(y)
+
+
+def _render_corner_r_icon(size: int, *, urgent: bool) -> Image.Image:
+    from PIL import ImageDraw
+    import ranked_ui_style as hx
+
+    s = max(12, int(size))
+    tile = Image.new('RGBA', (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(tile)
+    bg = (48, 34, 14, 245) if urgent else (16, 26, 40, 245)
+    bd = (248, 206, 98, 250) if urgent else (190, 158, 92, 232)
+    fg = (255, 224, 132, 255) if urgent else (238, 212, 148, 255)
+    draw.rounded_rectangle((0, 0, s - 1, s - 1), radius=max(2, s // 6), fill=bg, outline=bd, width=1)
+    hx.draw_mixed_text(
+        draw, s / 2.0, s / 2.0, 'R', max(9, round(s * 0.66)), fg,
+        bold=True, numeric_ascii=True, align='center',
+        stroke_width=1, stroke_fill=(3, 6, 12, 240),
+    )
+    return tile
+
+
+def render_corner_stopwatch_strip(
+    entries: list[dict[str, Any]] | None,
+    viewport_width: int,
+    viewport_height: int,
+) -> tuple[Image.Image, tuple[int, int]] | None:
+    """Render the click-through right-edge residual countdown strip for active enemy spells & ults."""
+    if not isinstance(entries, list) or not entries:
+        return None
+    if viewport_width < 640 or viewport_height < 480:
+        return None
+
+    from PIL import ImageDraw
+    import ranked_ui_style as hx
+
+    visible = entries[:CORNER_MAX_VISIBLE]
+    scale = max(0.7, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
+
+    def px(v: float) -> int:
+        return round(v * scale)
+
+    strip_w = max(116, px(142))
+    head_h = max(20, px(24))
+    row_h = max(26, px(31))
+    pad_b = max(4, px(5))
+    strip_h = head_h + len(visible) * row_h + pad_b
+
+    img = hx.render_arch_panel(
+        strip_w,
+        strip_h,
+        fill_top=(8, 15, 25),
+        fill_bot=(4, 9, 16),
+        fill_alpha=232,
+        border_top=hx.ARCH_BORDER_TOP,
+        border_mid=hx.ARCH_BORDER_MID,
+        border_bot=hx.ARCH_BORDER_BOT,
+        border_alpha=228,
+        border_width=1,
+        inner_groove=False,
+        top_highlight=True,
+        bottom_highlight=False,
+    ).copy()
+    draw = ImageDraw.Draw(img)
+
+    # Compact restrained header
+    pad_x = max(7, px(9))
+    dr = max(2.0, 2.4 * scale)
+    hx.draw_hex_diamond(draw, pad_x + dr, head_h / 2.0, dr, (223, 192, 122, 255))
+    hx.draw_mixed_text(
+        draw, pad_x + dr * 2.0 + px(6), head_h / 2.0, '敌方冷却', max(9, px(11.0)),
+        (216, 190, 128, 240), bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+    )
+    hx.draw_mixed_text(
+        draw, strip_w - pad_x, head_h / 2.0, f'{len(entries)}项', max(8, px(9.8)),
+        (146, 142, 132, 210), bold=False, numeric_ascii=True, align='right',
+    )
+    hx.draw_arch_hline(img, 3, strip_w - 4, head_h - 1, color=hx.ARCH_HAIRLINE, alpha=88, feather=px(8))
+
+    portrait_sz = max(18, px(21))
+    icon_sz = max(16, px(19))
+    time_sz = max(11, px(13.6))
+    bar_h = max(2, px(2.0))
+
+    for idx, entry in enumerate(visible):
+        ry = head_h + idx * row_h
+        cy = ry + (row_h - bar_h) / 2.0
+        urgent = bool(entry.get('urgent'))
+
+        if idx > 0:
+            hx.draw_arch_hline(img, 5, strip_w - 6, ry, color=(122, 110, 86), alpha=44, feather=px(6))
+
+        if urgent:
+            wash = Image.new('RGBA', (max(4, strip_w - 4), max(4, row_h - 1)), (236, 182, 68, 42))
+            img.alpha_composite(wash, (2, ry + 1))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((2, ry + 2, 2 + max(2, px(2.5)), ry + row_h - 3), fill=(250, 204, 92, 250))
+        else:
+            draw = ImageDraw.Draw(img)
+
+        # Enemy champion mini portrait
+        px_x = pad_x + (px(3) if urgent else 0)
+        py_y = round(cy - portrait_sz / 2.0)
+        cid = entry.get('championId')
+        hx.composite_metallic_circle(
+            img, px_x, py_y, portrait_sz, hx.circle_portrait(cid, portrait_sz),
+            preset='self' if urgent else 'enemy', ring_width=max(1, round(1.3 * scale)),
+            fallback_text='?' if not cid else '', fallback_color=(160, 155, 140, 255),
+        )
+
+        # Spell / R icon
+        ix = px_x + portrait_sz + px(6)
+        iy = round(cy - icon_sz / 2.0)
+        slot_name = str(entry.get('slot') or '')
+        if slot_name == 'R':
+            r_tile = _render_corner_r_icon(icon_sz, urgent=urgent)
+            img.alpha_composite(r_tile, (ix, iy))
+        else:
+            s_icon = load_spell_icon(entry.get('spellId'), icon_sz - 2)
+            draw = ImageDraw.Draw(img)
+            bd_col = (248, 206, 98, 248) if urgent else (146, 118, 66, 220)
+            draw.rectangle((ix, iy, ix + icon_sz - 1, iy + icon_sz - 1), fill=(6, 12, 20, 242), outline=bd_col, width=1)
+            if s_icon is not None:
+                img.alpha_composite(s_icon, (ix + 1, iy + 1))
+            else:
+                hx.draw_mixed_text(
+                    ImageDraw.Draw(img), ix + icon_sz / 2.0, iy + icon_sz / 2.0, slot_name or '?',
+                    max(9, px(10.5)), (240, 224, 176, 255), bold=True, numeric_ascii=True, align='center',
+                )
+
+        # Right-aligned remaining time
+        draw = ImageDraw.Draw(img)
+        t_lbl = str(entry.get('timeLabel') or format_corner_remaining(entry.get('remaining') or 1))
+        t_col = (255, 214, 110, 255) if urgent else (240, 232, 214, 255)
+        hx.draw_mixed_text(
+            draw, strip_w - pad_x, cy, t_lbl, time_sz, t_col,
+            bold=True, numeric_ascii=True, align='right',
+            stroke_width=1, stroke_fill=(3, 6, 12, 246),
+        )
+
+        # 2px bottom progress track inside row
+        bx0 = px_x
+        bx1 = strip_w - pad_x
+        by0 = ry + row_h - bar_h - 1
+        by1 = by0 + bar_h - 1
+        draw.rectangle((bx0, by0, bx1, by1), fill=(18, 26, 38, 215))
+        prog = max(0.0, min(1.0, float(entry.get('progress') or 0.0)))
+        fill_w = max(2, round((bx1 - bx0) * prog))
+        bar_col = (252, 200, 82, 248) if urgent else (188, 158, 92, 224)
+        draw.rectangle((bx0, by0, bx0 + fill_w, by1), fill=bar_col)
+
+    anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h))
+    return img, anchor
+
+
 __all__ = [
     'ADJUST_STEP_S',
+    'CORNER_ANCHOR_Y_RATIO',
+    'CORNER_MAX_VISIBLE',
+    'CORNER_RIGHT_INSET_PX',
+    'CORNER_URGENT_REMAINING_S',
     'DOUBLE_CLICK_THROTTLE_S',
     'RankedSpellStopwatch',
     'SHORT_OR_RESET_ULT_CHAMPION_IDS',
@@ -704,11 +942,16 @@ __all__ = [
     'URGENT_REMAINING_S',
     'build_enemy_stopwatch_rows',
     'clear_spell_icon_cache',
+    'collect_corner_stopwatch_entries',
+    'compute_corner_stopwatch_anchor',
     'compute_player_item_haste',
     'effective_cooldown',
+    'format_corner_remaining',
     'load_spell_icon',
     'parse_summoner_spell_id',
+    'render_corner_stopwatch_strip',
     'resolve_enemy_side',
+    'should_show_corner_stopwatch',
     'spell_asset_search_dirs',
     'summoner_base_cooldown',
     'summoner_effective_cooldown',

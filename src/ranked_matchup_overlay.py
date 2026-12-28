@@ -16,6 +16,7 @@ Visual & UX contract (v5 · aligned with docs/images/playbook.png):
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,11 @@ CARD_WIDTH = 760
 CARD_HEIGHT = 286
 BOT_DUO_CARD_WIDTH = 890
 BOT_DUO_CARD_HEIGHT = 412
+
+CURVE_PHASE_KEYS: tuple[str, str, str] = ('early', 'mid', 'late')
+CURVE_PHASE_LABELS: tuple[str, str, str] = ('<25m', '25-35m', '35m+')
+CURVE_PHASE_NAMES_ZH: tuple[str, str, str] = ('前期', '中期', '后期')
+LIVE_GOLD_BUCKET_SIZE = 100
 
 # Restrained Hextech palette tokens
 HEX_MY_COLOR = hx.SEM_TEAL               # #2BC4B3 restrained Hextech teal for local player
@@ -88,6 +94,209 @@ def solo_kill_status_tag(my_rate: float | None) -> tuple[str, str]:
     if r <= 0.485:
         return '被压', 'neg'
     return '均势', 'neutral'
+
+
+def resolve_live_curve_phase(game_time_seconds: float | None) -> int | None:
+    """Map live in-game elapsed seconds onto existing power-spike curve buckets:
+      - `0`: `<25m`   (`early`)
+      - `1`: `25-35m` (`mid`)
+      - `2`: `35m+`   (`late`)
+      - `None`: game time unavailable
+    """
+    if isinstance(game_time_seconds, bool) or not isinstance(game_time_seconds, (int, float)):
+        return None
+    sec = float(game_time_seconds)
+    if not math.isfinite(sec) or sec < 0.0:
+        return None
+    minutes = sec / 60.0
+    if minutes < 25.0:
+        return 0
+    if minutes < 35.0:
+        return 1
+    return 2
+
+
+def live_phase_tempo_advice(
+    phase: int | None,
+    my_curve: dict[str, Any] | None,
+    enemy_curve: dict[str, Any] | None,
+) -> tuple[str, str] | None:
+    """Return concise real-time tempo guidance for the active curve phase (`0`/`1`/`2`)."""
+    if not isinstance(phase, int) or isinstance(phase, bool) or phase not in (0, 1, 2):
+        return None
+    bkey = CURVE_PHASE_KEYS[phase]
+    mc = my_curve if isinstance(my_curve, dict) else {}
+    ec = enemy_curve if isinstance(enemy_curve, dict) else {}
+    my_wr = mc.get(bkey)
+    en_wr = ec.get(bkey)
+    has_my = isinstance(my_wr, (int, float)) and not isinstance(my_wr, bool) and math.isfinite(float(my_wr))
+    has_en = isinstance(en_wr, (int, float)) and not isinstance(en_wr, bool) and math.isfinite(float(en_wr))
+    if has_my and has_en:
+        diff = float(my_wr) - float(en_wr)
+        if diff >= 0.005:
+            return '当前强势期 · 主动寻战', 'pos'
+        if diff <= -0.005:
+            return '当前弱势期 · 稳发育避战', 'neg'
+        return '当前均势期 · 看细节换血', 'neutral'
+    if has_my:
+        v = float(my_wr)
+        if v >= 0.51:
+            return '当前强势期 · 主动寻战', 'pos'
+        if v <= 0.49:
+            return '当前弱势期 · 稳发育避战', 'neg'
+        return '当前均势期 · 看细节换血', 'neutral'
+    return None
+
+
+def _lookup_champion_visible_gold(
+    item_gold: dict[str, Any] | None,
+    champ_id: int | None,
+    live_team: str | None = None,
+) -> int | None:
+    """Strictly look up real visible equipment gold for `champ_id`; returns None when absent (never fakes 0)."""
+    if not isinstance(item_gold, dict) or not isinstance(champ_id, int) or isinstance(champ_id, bool) or champ_id <= 0:
+        return None
+    if live_team:
+        by_tc = item_gold.get('byTeamChampion')
+        if isinstance(by_tc, dict):
+            for key in ((live_team, champ_id), (live_team, str(champ_id))):
+                val = by_tc.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and val >= 0:
+                    return int(round(float(val)))
+    by_c = item_gold.get('byChampionId')
+    if isinstance(by_c, dict):
+        for key in (champ_id, str(champ_id)):
+            val = by_c.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and val >= 0:
+                return int(round(float(val)))
+    return None
+
+
+def _pair_gold_dict(my_gold: int | None, enemy_gold: int | None) -> dict[str, int] | None:
+    if my_gold is None or enemy_gold is None:
+        return None
+    return {'myGold': int(my_gold), 'enemyGold': int(enemy_gold), 'diff': int(my_gold) - int(enemy_gold)}
+
+
+def extract_matchup_item_gold(
+    card_data: dict[str, Any] | None,
+    item_gold: dict[str, Any] | None,
+    *,
+    my_team: str | None = None,
+) -> dict[str, Any] | None:
+    """Extract real visible equipment gold comparison for solo 1v1 or bot-duo matchup cards.
+
+    Never fabricates 0 when live equipment gold is unavailable for either side.
+    """
+    if not isinstance(card_data, dict):
+        return None
+    if not isinstance(item_gold, dict):
+        return None
+
+    # Allow already-structured live equipment gold payloads to pass through cleanly.
+    if 'myGold' in item_gold and 'enemyGold' in item_gold:
+        mg = item_gold.get('myGold')
+        eg = item_gold.get('enemyGold')
+        if isinstance(mg, (int, float)) and isinstance(eg, (int, float)) and not isinstance(mg, bool) and not isinstance(eg, bool):
+            return {'kind': 'solo', **_pair_gold_dict(int(round(mg)), int(round(eg)))}
+        return None
+    if item_gold.get('kind') == 'bot_duo':
+        adc = item_gold.get('adc') if isinstance(item_gold.get('adc'), dict) else None
+        sup = item_gold.get('support') if isinstance(item_gold.get('support'), dict) else None
+        tot = item_gold.get('duoTotal') if isinstance(item_gold.get('duoTotal'), dict) else None
+        if adc or sup or tot:
+            return {'kind': 'bot_duo', 'adc': adc, 'support': sup, 'duoTotal': tot}
+        return None
+
+    mt = str(my_team or '').strip()
+    if mt in ('teamOne', 'ORDER'):
+        ally_team, enemy_team = 'ORDER', 'CHAOS'
+    elif mt in ('teamTwo', 'CHAOS'):
+        ally_team, enemy_team = 'CHAOS', 'ORDER'
+    else:
+        ally_team, enemy_team = None, None
+
+    if card_data.get('kind') == 'bot_duo':
+        a_adc = _lookup_champion_visible_gold(item_gold, card_data.get('allyAdcId'), ally_team)
+        e_adc = _lookup_champion_visible_gold(item_gold, card_data.get('enemyAdcId'), enemy_team)
+        a_sup = _lookup_champion_visible_gold(item_gold, card_data.get('allySupportId'), ally_team)
+        e_sup = _lookup_champion_visible_gold(item_gold, card_data.get('enemySupportId'), enemy_team)
+        adc_pair = _pair_gold_dict(a_adc, e_adc)
+        sup_pair = _pair_gold_dict(a_sup, e_sup)
+        duo_total = (
+            _pair_gold_dict(a_adc + a_sup, e_adc + e_sup)
+            if (adc_pair is not None and sup_pair is not None)
+            else None
+        )
+        if adc_pair is None and sup_pair is None:
+            return None
+        return {'kind': 'bot_duo', 'adc': adc_pair, 'support': sup_pair, 'duoTotal': duo_total}
+
+    my_g = _lookup_champion_visible_gold(item_gold, card_data.get('myChampionId'), ally_team)
+    en_g = _lookup_champion_visible_gold(item_gold, card_data.get('enemyChampionId'), enemy_team)
+    pair = _pair_gold_dict(my_g, en_g)
+    if pair is None:
+        return None
+    return {'kind': 'solo', **pair}
+
+
+def _bucket_gold_val(value: int | None, bucket: int = LIVE_GOLD_BUCKET_SIZE) -> int | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    b = max(1, int(bucket))
+    return int(round(float(value) / float(b)))
+
+
+def matchup_live_cache_key(
+    game_time_seconds: float | None,
+    live_gold: dict[str, Any] | None,
+    *,
+    gold_bucket: int = LIVE_GOLD_BUCKET_SIZE,
+) -> tuple[Any, ...]:
+    """Stable render cache key using ONLY curve phase (`0`/`1`/`2`/`None`) + bucketed visible gold.
+
+    Explicitly excludes raw elapsed seconds so the matchup card never redraws once per second.
+    """
+    phase = resolve_live_curve_phase(game_time_seconds)
+    if not isinstance(live_gold, dict):
+        return (phase, None)
+    if live_gold.get('kind') == 'bot_duo':
+        adc = live_gold.get('adc') if isinstance(live_gold.get('adc'), dict) else None
+        sup = live_gold.get('support') if isinstance(live_gold.get('support'), dict) else None
+        adc_k = (_bucket_gold_val(adc.get('myGold'), gold_bucket), _bucket_gold_val(adc.get('enemyGold'), gold_bucket)) if adc else None
+        sup_k = (_bucket_gold_val(sup.get('myGold'), gold_bucket), _bucket_gold_val(sup.get('enemyGold'), gold_bucket)) if sup else None
+        return (phase, 'bot_duo', adc_k, sup_k)
+    if 'myGold' in live_gold and 'enemyGold' in live_gold:
+        return (
+            phase,
+            'solo',
+            _bucket_gold_val(live_gold.get('myGold'), gold_bucket),
+            _bucket_gold_val(live_gold.get('enemyGold'), gold_bucket),
+        )
+    return (phase, None)
+
+
+def _format_live_gold_k(gold: int) -> str:
+    val = max(0, int(round(gold)))
+    if val >= 1000:
+        tenths = (val + 50) // 100
+        return f'{tenths / 10.0:.1f}k'
+    return f'{val}g'
+
+
+def _format_live_gold_diff(diff: int) -> tuple[str, tuple[int, int, int, int]]:
+    d = int(round(diff))
+    if abs(d) < 100:
+        return '经济持平', HEX_IVORY
+    sign = '+' if d > 0 else '-'
+    abs_g = abs(d)
+    if abs_g >= 1000:
+        tenths = (abs_g + 50) // 100
+        txt = f'{sign}{tenths / 10.0:.1f}k'
+    else:
+        txt = f'{sign}{abs_g}g'
+    col = hx.SEM_GOLD_LEAD if d >= 200 else (HEX_NEG if d <= -200 else HEX_IVORY)
+    return txt, col
 
 
 def _resolve_my_enemy_solo_rates(payload: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -349,14 +558,18 @@ def _draw_curve_rows(
     bar_h: int,
     lbl_w: int,
     val_w: int,
+    active_phase: int | None = None,
 ) -> None:
-    """Render spacious 3-segment playtime power-spike curves (<25m / 25-35m / 35m+), highlighting only leader."""
+    """Render spacious 3-segment playtime power-spike curves (<25m / 25-35m / 35m+), highlighting active phase & leader."""
     def px(v: float) -> int:
         return round(v * scale)
 
+    has_active = isinstance(active_phase, int) and active_phase in (0, 1, 2)
+    eff_lbl_w = max(lbl_w, px(88)) if has_active else lbl_w
+
     draw = ImageDraw.Draw(img)
     rows_spec = (('early', '<25m'), ('mid', '25-35m'), ('late', '35m+'))
-    bar_x0 = x0 + lbl_w
+    bar_x0 = x0 + eff_lbl_w
     bar_x1 = x1 - val_w - px(10)
     bar_span = max(36, bar_x1 - bar_x0)
     mid_tick_x = bar_x0 + round(bar_span * _curve_ratio_to_bar_frac(0.50))
@@ -366,8 +579,39 @@ def _draw_curve_rows(
         ry = round(start_y + idx * row_step)
         track_total_h = bar_h * 2 + gap_bars
         row_cy = ry + track_total_h / 2.0
+        is_active = has_active and idx == active_phase
 
-        hx.draw_mixed_text(draw, x0, row_cy, blabel, lbl_sz, HEX_IVORY, bold=True, numeric_ascii=True)
+        if is_active:
+            pad_v = max(4, px(5.5))
+            hl_y0 = ry - pad_v
+            hl_h = track_total_h + pad_v * 2
+            _draw_feathered_ribbon(img, x0 - px(6), hl_y0, (x1 - x0) + px(12), hl_h, (212, 174, 96), max_alpha=44, accent_left=True)
+            draw = ImageDraw.Draw(img)
+
+        lbl_col = HEX_GOLD if is_active else HEX_IVORY
+        lbl_adv = hx.draw_mixed_text(
+            draw, x0 + (px(4) if is_active else 0), row_cy, blabel, lbl_sz, lbl_col,
+            bold=True, numeric_ascii=True,
+            stroke_width=1 if is_active else 0, stroke_fill=hx.TEXT_SHADOW,
+        )
+        if is_active:
+            tag_sz = max(9, px(10.0))
+            tag_txt = '当前'
+            tag_w = max(px(26), round(hx.measure_mixed(tag_txt, tag_sz, bold=True) + px(8)))
+            tag_h = max(14, px(16))
+            tx0 = min(bar_x0 - tag_w - px(4), round(x0 + px(4) + lbl_adv + px(5)))
+            ty0 = round(row_cy - tag_h / 2.0)
+            draw.rounded_rectangle(
+                (tx0, ty0, tx0 + tag_w, ty0 + tag_h),
+                radius=max(2, px(3)),
+                fill=(46, 36, 18, 240),
+                outline=(*hx.GOLD_BRIGHT, 245),
+                width=1,
+            )
+            hx.draw_mixed_text(
+                draw, tx0 + tag_w / 2.0, ty0 + tag_h / 2.0, tag_txt, tag_sz, HEX_GOLD,
+                bold=True, align='center',
+            )
 
         my_wr = my_curve.get(bkey)
         en_wr = en_curve.get(bkey)
@@ -435,6 +679,8 @@ def _draw_duo_column(
     top_y: int,
     bot_y: int,
     scale: float,
+    active_phase: int | None = None,
+    lane_gold: dict[str, int] | None = None,
 ) -> None:
     """Render one full lane matchup column (left=ADC, right=Support) inside the widescreen bot-duo card."""
     def px(v: float) -> int:
@@ -598,6 +844,13 @@ def _draw_duo_column(
     # 3. 3-Segment Playtime Curve (<25m / 25-35m / 35m+)
     curve_head_y = sep_y + px(14)
     hx.draw_mixed_text(draw, ix0, curve_head_y, '发力期胜率曲线', max(10, px(11.8)), HEX_GOLD, bold=True)
+    tempo = live_phase_tempo_advice(active_phase, m.get('myCurve'), m.get('enemyCurve'))
+    if tempo is not None:
+        t_txt, t_tone = tempo
+        hx.draw_mixed_text(
+            draw, ix1, curve_head_y, t_txt, max(9, px(11.0)), _delta_tone_color(t_tone),
+            bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
 
     _draw_curve_rows(
         img,
@@ -606,14 +859,32 @@ def _draw_duo_column(
         x0=ix0,
         x1=ix1,
         start_y=curve_head_y + px(15),
-        row_step=max(22.0, 27.5 * scale),
+        row_step=max(22.0, 27.0 * scale),
         scale=scale,
-        lbl_sz=max(10, px(12.6)),
-        num_sz=max(11, px(13.6)),
+        lbl_sz=max(10, px(12.2)),
+        num_sz=max(11, px(13.2)),
         bar_h=max(3, px(4.0)),
         lbl_w=px(56),
-        val_w=px(114),
+        val_w=px(110),
+        active_phase=active_phase,
     )
+
+    if isinstance(lane_gold, dict) and 'myGold' in lane_gold and 'enemyGold' in lane_gold:
+        draw = ImageDraw.Draw(img)
+        g_cy = min(bot_y - px(12), curve_head_y + px(15) + round(3 * max(22.0, 27.0 * scale)) + px(4))
+        g_sz = max(9, px(11.2))
+        my_g_txt = _format_live_gold_k(lane_gold['myGold'])
+        en_g_txt = _format_live_gold_k(lane_gold['enemyGold'])
+        diff_txt, diff_col = _format_live_gold_diff(lane_gold['diff'])
+        cur = float(ix0)
+        cur += hx.draw_mixed_text(draw, cur, g_cy, '可见装备  ', g_sz, HEX_MUTED)
+        cur += hx.draw_mixed_text(draw, cur, g_cy, f'我 {my_g_txt}', g_sz, HEX_MY_COLOR, bold=True, numeric_ascii=True)
+        cur += hx.draw_mixed_text(draw, cur, g_cy, '  vs  ', g_sz, HEX_DIM_NUM, numeric_ascii=True)
+        hx.draw_mixed_text(draw, cur, g_cy, f'敌 {en_g_txt}', g_sz, HEX_ENEMY_COLOR, bold=True, numeric_ascii=True)
+        hx.draw_mixed_text(
+            draw, ix1, g_cy, diff_txt, max(10, px(12.0)), diff_col,
+            bold=True, numeric_ascii=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+        )
 
 
 def _draw_bot_synergy_cell(
@@ -768,6 +1039,8 @@ def _render_bot_duo_card(
     viewport_height: int,
     *,
     jungler_scout: dict[str, Any] | None = None,
+    active_phase: int | None = None,
+    live_gold: dict[str, Any] | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render the widescreen Bot-Duo panoramic `~` card: Left ADC | Right Support + Bottom Synergy & 2v2 Strip."""
     scale = max(0.65, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
@@ -778,6 +1051,7 @@ def _render_bot_duo_card(
     scout = jungler_scout if _has_renderable_scout(jungler_scout) else (
         card_data.get('junglerScout') if _has_renderable_scout(card_data.get('junglerScout')) else None
     )
+    duo_gold = live_gold if (isinstance(live_gold, dict) and live_gold.get('kind') == 'bot_duo') else None
     w = px(BOT_DUO_CARD_WIDTH)
     base_h = px(BOT_DUO_CARD_HEIGHT)
     footer_h = max(30, px(38)) if scout is not None else 0
@@ -816,9 +1090,10 @@ def _render_bot_duo_card(
 
     my_lane = str(card_data.get('myLane') or '')
     role_badge = '本机 · 下路' if my_lane == 'bottom' else ('本机 · 辅助' if my_lane == 'utility' else '')
+    cursor_x = pad + round(tw) + px(14)
     if role_badge:
-        rb_x = pad + round(tw) + px(14)
-        hx.draw_mixed_text(draw, rb_x, title_cy, role_badge, max(10, px(11.8)), HEX_MY_COLOR, bold=True)
+        rb_w = hx.draw_mixed_text(draw, cursor_x, title_cy, role_badge, max(10, px(11.8)), HEX_MY_COLOR, bold=True)
+        cursor_x += round(rb_w) + px(14)
 
     # Top-right legend + release hint
     release_txt = '按住 ~ 或 Alt+~ 开关'
@@ -832,6 +1107,26 @@ def _render_bot_duo_card(
     leg_my_x = leg_en_x - en_w - px(20)
     my_w = hx.draw_mixed_text(draw, leg_my_x, title_cy, '我方', hint_sz, HEX_MUTED, align='right')
     hx.draw_hex_diamond(draw, leg_my_x - my_w - px(7), title_cy, dr, HEX_MY_COLOR)
+    right_limit = leg_my_x - my_w - px(20)
+
+    # Compact duo live summary pill in top bar center when space allows
+    duo_tot = duo_gold.get('duoTotal') if isinstance(duo_gold, dict) else None
+    if isinstance(duo_tot, dict) or (isinstance(active_phase, int) and active_phase in (0, 1, 2)):
+        parts: list[tuple[str, tuple[int, int, int, int], bool]] = []
+        if isinstance(active_phase, int) and active_phase in (0, 1, 2):
+            parts.append((f'当前 {CURVE_PHASE_LABELS[active_phase]}', HEX_GOLD, True))
+        if isinstance(duo_tot, dict):
+            if parts:
+                parts.append((' · ', HEX_DIM_NUM, False))
+            d_txt, d_col = _format_live_gold_diff(duo_tot['diff'])
+            parts.append((f"双人装备 {_format_live_gold_k(duo_tot['myGold'])}/{_format_live_gold_k(duo_tot['enemyGold'])} ", HEX_IVORY, False))
+            parts.append((d_txt, d_col, True))
+        s_sz = max(9, px(11.2))
+        tot_w = sum(hx.measure_mixed(t, s_sz, bold=b, numeric_ascii=True) for t, _, b in parts)
+        if cursor_x + tot_w + px(8) <= right_limit:
+            cx_cur = float(cursor_x)
+            for t, col, b in parts:
+                cx_cur += hx.draw_mixed_text(draw, cx_cur, title_cy, t, s_sz, col, bold=b, numeric_ascii=True)
 
     hx.draw_arch_hline(img, 2, w - 3, top_bar_h, color=hx.ARCH_HAIRLINE, alpha=92, feather=px(14))
 
@@ -851,6 +1146,8 @@ def _render_bot_duo_card(
         top_y=top_bar_h,
         bot_y=upper_bot,
         scale=scale,
+        active_phase=active_phase,
+        lane_gold=duo_gold.get('adc') if isinstance(duo_gold, dict) else None,
     )
     _draw_duo_column(
         img,
@@ -864,6 +1161,8 @@ def _render_bot_duo_card(
         top_y=top_bar_h,
         bot_y=upper_bot,
         scale=scale,
+        active_phase=active_phase,
+        lane_gold=duo_gold.get('support') if isinstance(duo_gold, dict) else None,
     )
 
     # 3. Bottom Full-Width Synergy Comparison + 2v2 Comprehensive Outlook Spotlight
@@ -1060,6 +1359,9 @@ def render_matchup_card(
     viewport_height: int,
     *,
     jungler_scout: dict[str, Any] | None = None,
+    live_game_time: float | None = None,
+    live_item_gold: dict[str, Any] | None = None,
+    my_team: str | None = None,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render the widescreen centered in-game Ranked `~` matchup card (`solo` 1v1, `bot_duo` panoramic, or 1v0 test hint).
 
@@ -1073,10 +1375,25 @@ def render_matchup_card(
         if not card_data.get('myChampionId'):
             return None
         return _render_practice_no_enemy_card(card_data, viewport_width, viewport_height)
+
+    eff_gt = live_game_time if live_game_time is not None else card_data.get('liveGameTime')
+    active_phase = resolve_live_curve_phase(eff_gt)
+    if active_phase is None and isinstance(card_data.get('livePhase'), int) and card_data.get('livePhase') in (0, 1, 2):
+        active_phase = int(card_data['livePhase'])
+    raw_gold = live_item_gold if live_item_gold is not None else card_data.get('liveEquipmentGold')
+    live_gold = extract_matchup_item_gold(card_data, raw_gold, my_team=my_team)
+
     if card_data.get('kind') == 'bot_duo':
         if not (card_data.get('myChampionId') or card_data.get('allyAdcId') or card_data.get('allySupportId')):
             return None
-        return _render_bot_duo_card(card_data, viewport_width, viewport_height, jungler_scout=jungler_scout)
+        return _render_bot_duo_card(
+            card_data,
+            viewport_width,
+            viewport_height,
+            jungler_scout=jungler_scout,
+            active_phase=active_phase,
+            live_gold=live_gold,
+        )
     if not card_data.get('myChampionId'):
         return None
 
@@ -1088,8 +1405,13 @@ def render_matchup_card(
     scout = jungler_scout if _has_renderable_scout(jungler_scout) else (
         card_data.get('junglerScout') if _has_renderable_scout(card_data.get('junglerScout')) else None
     )
+    solo_gold = live_gold if (isinstance(live_gold, dict) and live_gold.get('kind') == 'solo') else None
+    tempo = live_phase_tempo_advice(active_phase, card_data.get('myCurve'), card_data.get('enemyCurve'))
+    has_live_strip = (solo_gold is not None) or (active_phase is not None)
+    live_strip_h = px(32) if has_live_strip else 0
+
     w = px(CARD_WIDTH)
-    base_h = px(CARD_HEIGHT)
+    base_h = px(CARD_HEIGHT) + live_strip_h
     footer_h = max(30, px(38)) if scout is not None else 0
     h = base_h + footer_h
 
@@ -1200,10 +1522,68 @@ def render_matchup_card(
         draw = ImageDraw.Draw(img)
         hx.draw_mixed_text(draw, cx, py0 + pill_h / 2.0, lane_lbl, lane_sz, HEX_GOLD, bold=True, align='center')
 
-    # Crisp 1px horizontal divider below header + vertical column split
+    # Crisp 1px horizontal divider below header
     hx.draw_arch_hline(img, 2, w - 3, head_bot, color=hx.ARCH_HAIRLINE, alpha=94, feather=px(16))
+
+    # Optional Live Progress & Visible Equipment Gold Strip (0 extra requests; phase-bucketed)
+    body_top = head_bot
+    if has_live_strip:
+        strip_cy = head_bot + live_strip_h / 2.0
+        wash = Image.new('RGBA', (max(4, w - 4), max(4, live_strip_h - 1)), (16, 23, 33, 96))
+        img.alpha_composite(wash, (2, head_bot + 1))
+        draw = ImageDraw.Draw(img)
+        ls_sz = max(10, px(12.2))
+
+        cur_x = float(pad)
+        if solo_gold is not None:
+            my_g_s = _format_live_gold_k(solo_gold['myGold'])
+            en_g_s = _format_live_gold_k(solo_gold['enemyGold'])
+            diff_s, diff_col = _format_live_gold_diff(solo_gold['diff'])
+            cur_x += hx.draw_mixed_text(draw, cur_x, strip_cy, '当前可见装备  ', ls_sz, HEX_MUTED)
+            cur_x += hx.draw_mixed_text(
+                draw, cur_x, strip_cy, f'我 {my_g_s}', max(11, px(13.0)), HEX_MY_COLOR,
+                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+            )
+            cur_x += hx.draw_mixed_text(draw, cur_x, strip_cy, '  vs  ', ls_sz, HEX_DIM_NUM, numeric_ascii=True)
+            cur_x += hx.draw_mixed_text(
+                draw, cur_x, strip_cy, f'敌 {en_g_s}', max(11, px(13.0)), HEX_ENEMY_COLOR,
+                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+            )
+            cur_x += px(10)
+            hx.draw_mixed_text(
+                draw, cur_x, strip_cy, diff_s, max(11, px(13.2)), diff_col,
+                bold=True, numeric_ascii=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+            )
+        elif active_phase is not None:
+            p_name = CURVE_PHASE_NAMES_ZH[active_phase]
+            p_lbl = CURVE_PHASE_LABELS[active_phase]
+            cur_x += hx.draw_mixed_text(draw, cur_x, strip_cy, '实时对局进度  ', ls_sz, HEX_MUTED)
+            hx.draw_mixed_text(
+                draw, cur_x, strip_cy, f'{p_name}阶段（{p_lbl}）', max(11, px(12.8)), HEX_GOLD,
+                bold=True, numeric_ascii=True,
+            )
+
+        if tempo is not None:
+            t_txt, t_tone = tempo
+            t_col = _delta_tone_color(t_tone)
+            t_w = hx.draw_mixed_text(
+                draw, w - pad, strip_cy, t_txt, max(11, px(12.8)), t_col,
+                bold=True, align='right', stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
+            )
+            hx.draw_hex_diamond(draw, w - pad - t_w - px(8), strip_cy, max(2.4, 2.8 * scale), t_col)
+        elif active_phase is not None and solo_gold is not None:
+            p_name = CURVE_PHASE_NAMES_ZH[active_phase]
+            p_lbl = CURVE_PHASE_LABELS[active_phase]
+            hx.draw_mixed_text(
+                draw, w - pad, strip_cy, f'当前 {p_name}（{p_lbl}）', ls_sz, HEX_GOLD,
+                bold=True, numeric_ascii=True, align='right',
+            )
+
+        body_top = head_bot + live_strip_h
+        hx.draw_arch_hline(img, 2, w - 3, body_top, color=hx.ARCH_HAIRLINE, alpha=76, feather=px(16))
+
     split_x = round(w * 0.515)
-    hx.draw_arch_vline(img, split_x, head_bot + px(12), base_h - px(14), color=hx.ARCH_HAIRLINE, alpha=84, feather=px(10))
+    hx.draw_arch_vline(img, split_x, body_top + px(12), base_h - px(14), color=hx.ARCH_HAIRLINE, alpha=84, feather=px(10))
 
     # --- LEFT COLUMN: Oversized Solo-Kill Ratio + Tug-of-War + Big Matchup Delta + Conclusion ---
     lx0 = pad
@@ -1219,7 +1599,7 @@ def render_matchup_card(
     big_delta_sz = max(15, px(19.5))
     conc_sz = max(11, px(13.6))
 
-    row1_cy = head_bot + px(20)
+    row1_cy = body_top + px(20)
     sk_title = f'对线单杀 · {solo_games}场' if solo_games > 0 else '对线单杀'
     t_adv = hx.draw_mixed_text(draw, lx0, row1_cy, sk_title, sec_lbl_sz, HEX_MUTED, bold=False)
     sk_tag, sk_tone = solo_kill_status_tag(my_rate)
@@ -1230,8 +1610,8 @@ def render_matchup_card(
             bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
         )
 
-    pct_cy = head_bot + px(48)
-    bar_y0 = head_bot + px(66)
+    pct_cy = body_top + px(48)
+    bar_y0 = body_top + px(66)
     bar_h = max(9, px(12.0))
     bar_y1 = bar_y0 + bar_h
 
@@ -1294,7 +1674,7 @@ def render_matchup_card(
     rx1 = w - pad
     draw = ImageDraw.Draw(img)
 
-    curve_head_cy = head_bot + px(20)
+    curve_head_cy = body_top + px(20)
     hx.draw_mixed_text(draw, rx0, curve_head_cy, '发力期胜率曲线', max(11, px(13.2)), HEX_GOLD, bold=True)
 
     # Compact diamond legend on right column top-right
@@ -1311,19 +1691,21 @@ def render_matchup_card(
         card_data.get('enemyCurve') or {},
         x0=rx0,
         x1=rx1,
-        start_y=head_bot + px(48),
+        start_y=body_top + px(48),
         row_step=max(32.0, 44.0 * scale),
         scale=scale,
-        lbl_sz=max(12, px(14.0)),
-        num_sz=max(12, px(15.2)),
+        lbl_sz=max(12, px(13.5)),
+        num_sz=max(12, px(14.8)),
         bar_h=max(4, px(5.0)),
         lbl_w=px(58),
-        val_w=px(108),
+        val_w=px(106),
+        active_phase=active_phase,
     )
 
     draw = ImageDraw.Draw(img)
     hx.draw_mixed_text(
-        draw, rx1, base_h - px(16), '50% 金线基准 · 高亮各阶段强势方', max(9, px(10.5)), (134, 138, 142, 188),
+        draw, rx1, base_h - px(16), '50% 金线基准 · 高亮当前阶段与强势方' if active_phase is not None else '50% 金线基准 · 高亮各阶段强势方',
+        max(9, px(10.5)), (134, 138, 142, 188),
         align='right',
     )
 
@@ -1339,8 +1721,15 @@ __all__ = [
     'BOT_DUO_CARD_WIDTH',
     'CARD_HEIGHT',
     'CARD_WIDTH',
+    'CURVE_PHASE_KEYS',
+    'CURVE_PHASE_LABELS',
+    'LIVE_GOLD_BUCKET_SIZE',
     'compute_matchup_card_anchor',
+    'extract_matchup_item_gold',
     'format_matchup_delta_label',
+    'live_phase_tempo_advice',
+    'matchup_live_cache_key',
     'render_matchup_card',
+    'resolve_live_curve_phase',
     'solo_kill_status_tag',
 ]

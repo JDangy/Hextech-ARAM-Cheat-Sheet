@@ -30,9 +30,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ranked_counter import RANKED_QUEUES
-from ranked_counter_data import CANONICAL_LANES, normalize_lane
+from ranked_counter_data import CANONICAL_LANES, LANE_FULL_LABELS_ZH, LANE_LABELS_ZH, normalize_lane
 from ranked_stats import REMAKE_MIN_DURATION_SEC, is_valid_puuid
-from runtime_paths import PROBE
+from runtime_paths import HERE, PROBE, ROOT
 
 # Strict phase allowlists enforcing zero in-game SQLite writes / LCU history scans.
 ALLOWED_WRITE_PHASES: frozenset[str] = frozenset(('None', 'Lobby', 'EndOfGame', 'PreEndOfGame'))
@@ -1561,6 +1561,296 @@ class RankedLedgerService:
         return f'{mode}_sync'
 
 
+_LEDGER_CHAMPION_NAMES_CACHE: dict[int, str] | None = None
+
+
+def _ledger_champion_names() -> dict[int, str]:
+    """Load local champion ID -> Chinese name mapping (100% offline, cached)."""
+    global _LEDGER_CHAMPION_NAMES_CACHE
+    if _LEDGER_CHAMPION_NAMES_CACHE:
+        return _LEDGER_CHAMPION_NAMES_CACHE
+    mapping: dict[int, str] = {}
+    candidates: list[Path] = [
+        HERE.parent / 'data' / 'champion-names.json',
+        ROOT / 'mvp' / 'data' / 'champion-names.json',
+        ROOT / 'mvp-src' / 'data' / 'champion-names.json',
+    ]
+    asset_root = os.environ.get('LOL_ASSET_ROOT')
+    if asset_root:
+        candidates.append(Path(asset_root).parent.parent / 'mvp' / 'data' / 'champion-names.json')
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            for meta in raw.values():
+                if not isinstance(meta, dict):
+                    continue
+                cid = _positive_int(meta.get('id'))
+                zh = str(meta.get('zh') or '').strip()
+                if cid is not None and zh:
+                    mapping[cid] = zh
+        if mapping:
+            _LEDGER_CHAMPION_NAMES_CACHE = mapping
+            return mapping
+    return mapping
+
+
+def _empty_ledger_dashboard() -> dict[str, Any]:
+    lane_breakdown = [
+        {
+            'lane': lane,
+            'laneLabel': LANE_FULL_LABELS_ZH.get(lane, lane),
+            'shortLabel': LANE_LABELS_ZH.get(lane, lane),
+            'games': 0,
+            'wins': 0,
+            'losses': 0,
+            'winRate': 0.0,
+            'avgGoldDiff14': 0,
+            'avgCsDiff14': 0.0,
+            'laneScore14': 0.0,
+        }
+        for lane in CANONICAL_LANES
+    ]
+    return {
+        'ready': True,
+        'empty': True,
+        'overview': {
+            'totalGames': 0,
+            'wins': 0,
+            'losses': 0,
+            'winRate': 0.0,
+            'avgGoldDiff14': 0,
+            'avgCsDiff14': 0.0,
+            'avgKills14': 0.0,
+            'avgDeaths14': 0.0,
+            'avgEnemyDeaths14': 0.0,
+            'totalKills14': 0,
+            'totalDeaths14': 0,
+            'timelineGames': 0,
+        },
+        'recentMatches': [],
+        'nemesisTop5': [],
+        'preyTop5': [],
+        'laneBreakdown': lane_breakdown,
+    }
+
+
+def summarize_ledger_dashboard(
+    db_path: str | Path | None = None,
+    *,
+    limit_recent: int = 20,
+    puuid: str | None = None,
+) -> dict[str, Any]:
+    """Read-only local aggregation of the 14m ranked ledger for the desktop review dashboard.
+
+    Strictly read-only (opens SQLite in `mode=ro` URI mode, never creates files, 0 network calls).
+    Returns an empty dashboard gracefully when the database does not exist or has no rows.
+    """
+    target_db = Path(db_path) if db_path is not None else default_ledger_db_path()
+    if not target_db.is_file():
+        return _empty_ledger_dashboard()
+
+    try:
+        uri = f'file:{target_db.resolve().as_posix()}?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return _empty_ledger_dashboard()
+
+    try:
+        with contextlib.closing(conn):
+            if puuid:
+                cur = conn.execute(
+                    """
+                    SELECT game_id, puuid, queue_id, game_creation, game_duration, patch,
+                           my_champion_id, my_lane, enemy_champion_id, win,
+                           gold_diff_14, cs_diff_14, xp_diff_14,
+                           kills_14, deaths_14, assists_14, enemy_deaths_14,
+                           lane_score_14, metric_source
+                    FROM ranked_matchups
+                    WHERE puuid = ?
+                    ORDER BY game_creation DESC, game_id DESC
+                    """,
+                    (str(puuid).strip(),),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    SELECT game_id, puuid, queue_id, game_creation, game_duration, patch,
+                           my_champion_id, my_lane, enemy_champion_id, win,
+                           gold_diff_14, cs_diff_14, xp_diff_14,
+                           kills_14, deaths_14, assists_14, enemy_deaths_14,
+                           lane_score_14, metric_source
+                    FROM ranked_matchups
+                    ORDER BY game_creation DESC, game_id DESC
+                    """
+                )
+            rows = [dict(r) for r in cur.fetchall()]
+    except sqlite3.Error:
+        return _empty_ledger_dashboard()
+
+    if not rows:
+        return _empty_ledger_dashboard()
+
+    names = _ledger_champion_names()
+
+    def _cname(cid: int) -> str:
+        return names.get(int(cid)) or f'英雄 #{int(cid)}'
+
+    total_games = len(rows)
+    wins = sum(1 for r in rows if int(r.get('win') or 0) == 1)
+    losses = total_games - wins
+    avg_gold_14 = int(round(sum(float(r.get('gold_diff_14') or 0.0) for r in rows) / total_games))
+    avg_cs_14 = round(sum(float(r.get('cs_diff_14') or 0.0) for r in rows) / total_games, 1)
+
+    tl_rows = [r for r in rows if str(r.get('metric_source') or '') == METRIC_TIMELINE_FRAMES_14]
+    kd_pool = tl_rows if tl_rows else rows
+    kd_denom = max(1, len(kd_pool))
+    total_kills_14 = sum(int(r.get('kills_14') or 0) for r in kd_pool)
+    total_deaths_14 = sum(int(r.get('deaths_14') or 0) for r in kd_pool)
+    total_enemy_deaths_14 = sum(int(r.get('enemy_deaths_14') or 0) for r in kd_pool)
+
+    rec_limit = max(1, int(limit_recent))
+    recent_matches: list[dict[str, Any]] = []
+    for r in rows[:rec_limit]:
+        lane = normalize_lane(r.get('my_lane')) or str(r.get('my_lane') or '')
+        my_cid = int(r['my_champion_id'])
+        en_cid = int(r['enemy_champion_id'])
+        recent_matches.append({
+            'gameId': int(r['game_id']),
+            'win': int(r.get('win') or 0) == 1,
+            'myChampionId': my_cid,
+            'myChampionName': _cname(my_cid),
+            'enemyChampionId': en_cid,
+            'enemyChampionName': _cname(en_cid),
+            'lane': lane,
+            'laneLabel': LANE_FULL_LABELS_ZH.get(lane, lane),
+            'goldDiff14': int(round(float(r.get('gold_diff_14') or 0.0))),
+            'csDiff14': round(float(r.get('cs_diff_14') or 0.0), 1),
+            'kills14': int(r.get('kills_14') or 0),
+            'deaths14': int(r.get('deaths_14') or 0),
+            'enemyDeaths14': int(r.get('enemy_deaths_14') or 0),
+            'laneScore14': round(float(r.get('lane_score_14') or 0.0), 2),
+            'gameCreation': int(r.get('game_creation') or 0),
+        })
+
+    # Enemy matchup aggregation for Nemesis Top 5 & Prey Top 5
+    by_enemy: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        eid = int(r['enemy_champion_id'])
+        by_enemy.setdefault(eid, []).append(r)
+
+    enemy_summaries: list[dict[str, Any]] = []
+    for eid, erows in by_enemy.items():
+        g = len(erows)
+        w = sum(1 for r in erows if int(r.get('win') or 0) == 1)
+        lane_counts: dict[str, int] = {}
+        for r in erows:
+            ln = normalize_lane(r.get('my_lane')) or str(r.get('my_lane') or '')
+            if ln:
+                lane_counts[ln] = lane_counts.get(ln, 0) + 1
+        top_lane = max(lane_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if lane_counts else ''
+        egold = int(round(sum(float(r.get('gold_diff_14') or 0.0) for r in erows) / g))
+        ecs = round(sum(float(r.get('cs_diff_14') or 0.0) for r in erows) / g, 1)
+        escore = round(sum(float(r.get('lane_score_14') or 0.0) for r in erows) / g, 2)
+        enemy_summaries.append({
+            'championId': eid,
+            'championName': _cname(eid),
+            'lane': top_lane,
+            'laneLabel': LANE_FULL_LABELS_ZH.get(top_lane, top_lane),
+            'games': g,
+            'wins': w,
+            'losses': g - w,
+            'winRate': round(w / g, 4),
+            'avgGoldDiff14': egold,
+            'avgCsDiff14': ecs,
+            'laneScore14': escore,
+        })
+
+    nemesis_pool = [
+        item for item in enemy_summaries
+        if item['avgGoldDiff14'] < 0 or (item['avgGoldDiff14'] == 0 and item['laneScore14'] < 0.0)
+    ]
+    nemesis_pool.sort(key=lambda x: (x['avgGoldDiff14'], x['laneScore14'], -x['games'], x['championId']))
+    nemesis_top5 = nemesis_pool[:5]
+
+    prey_pool = [
+        item for item in enemy_summaries
+        if item['avgGoldDiff14'] > 0 or (item['avgGoldDiff14'] == 0 and item['laneScore14'] > 0.0)
+    ]
+    prey_pool.sort(key=lambda x: (-x['avgGoldDiff14'], -x['laneScore14'], -x['games'], x['championId']))
+    prey_top5 = prey_pool[:5]
+
+    # 5-lane breakdown (top / jungle / middle / bottom / utility)
+    by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in CANONICAL_LANES}
+    for r in rows:
+        ln = normalize_lane(r.get('my_lane'))
+        if ln in by_lane:
+            by_lane[ln].append(r)
+
+    lane_breakdown: list[dict[str, Any]] = []
+    for lane in CANONICAL_LANES:
+        lrows = by_lane[lane]
+        lg = len(lrows)
+        if lg == 0:
+            lane_breakdown.append({
+                'lane': lane,
+                'laneLabel': LANE_FULL_LABELS_ZH.get(lane, lane),
+                'shortLabel': LANE_LABELS_ZH.get(lane, lane),
+                'games': 0,
+                'wins': 0,
+                'losses': 0,
+                'winRate': 0.0,
+                'avgGoldDiff14': 0,
+                'avgCsDiff14': 0.0,
+                'laneScore14': 0.0,
+            })
+            continue
+        lw = sum(1 for r in lrows if int(r.get('win') or 0) == 1)
+        lgold = int(round(sum(float(r.get('gold_diff_14') or 0.0) for r in lrows) / lg))
+        lcs = round(sum(float(r.get('cs_diff_14') or 0.0) for r in lrows) / lg, 1)
+        lscore = round(sum(float(r.get('lane_score_14') or 0.0) for r in lrows) / lg, 2)
+        lane_breakdown.append({
+            'lane': lane,
+            'laneLabel': LANE_FULL_LABELS_ZH.get(lane, lane),
+            'shortLabel': LANE_LABELS_ZH.get(lane, lane),
+            'games': lg,
+            'wins': lw,
+            'losses': lg - lw,
+            'winRate': round(lw / lg, 4),
+            'avgGoldDiff14': lgold,
+            'avgCsDiff14': lcs,
+            'laneScore14': lscore,
+        })
+
+    return {
+        'ready': True,
+        'empty': False,
+        'overview': {
+            'totalGames': total_games,
+            'wins': wins,
+            'losses': losses,
+            'winRate': round(wins / total_games, 4),
+            'avgGoldDiff14': avg_gold_14,
+            'avgCsDiff14': avg_cs_14,
+            'avgKills14': round(total_kills_14 / kd_denom, 1),
+            'avgDeaths14': round(total_deaths_14 / kd_denom, 1),
+            'avgEnemyDeaths14': round(total_enemy_deaths_14 / kd_denom, 1),
+            'totalKills14': total_kills_14,
+            'totalDeaths14': total_deaths_14,
+            'timelineGames': len(tl_rows),
+        },
+        'recentMatches': recent_matches,
+        'nemesisTop5': nemesis_top5,
+        'preyTop5': prey_top5,
+        'laneBreakdown': lane_breakdown,
+    }
+
+
 __all__ = [
     'ALLOWED_WRITE_PHASES',
     'DEFAULT_MIN_GAMES',
@@ -1579,4 +1869,5 @@ __all__ = [
     'is_endgame_phase',
     'is_write_phase_allowed',
     'normalize_participant_lane',
+    'summarize_ledger_dashboard',
 ]
