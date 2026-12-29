@@ -46,6 +46,7 @@ SHORT_OR_RESET_ULT_CHAMPION_IDS: frozenset[int] = frozenset({
 
 DOUBLE_CLICK_THROTTLE_S = 0.4
 ADJUST_STEP_S = 10.0
+DEFAULT_CLICK_DELAY_S = 5.0
 URGENT_REMAINING_S = 30.0
 CORNER_URGENT_REMAINING_S = 20.0
 CORNER_EDGE_INSET_PX = 8
@@ -502,9 +503,16 @@ def build_enemy_stopwatch_rows(
 class RankedSpellStopwatch:
     """In-memory pure-local manual countdown state machine for the 5 enemy rows x [D, F, R]."""
 
-    def __init__(self, *, throttle_seconds: float = DOUBLE_CLICK_THROTTLE_S, adjust_step: float = ADJUST_STEP_S):
+    def __init__(
+        self,
+        *,
+        throttle_seconds: float = DOUBLE_CLICK_THROTTLE_S,
+        adjust_step: float = ADJUST_STEP_S,
+        click_delay_seconds: float = DEFAULT_CLICK_DELAY_S,
+    ):
         self.throttle_seconds = max(0.0, float(throttle_seconds))
         self.adjust_step = max(1.0, float(adjust_step))
+        self.click_delay_seconds = max(0.0, float(click_delay_seconds))
         self._match_key: Any = None
         self._timers: dict[tuple[int, str], dict[str, float]] = {}
         self._anchor_game_time: float | None = None
@@ -593,7 +601,7 @@ class RankedSpellStopwatch:
         if existing is None:
             if not isinstance(effective_cd, (int, float)) or isinstance(effective_cd, bool) or float(effective_cd) <= 0.0:
                 return False
-            dur = float(effective_cd)
+            dur = max(1.0, float(effective_cd) - self.click_delay_seconds)
             self._timers[key] = {
                 'startedAt': now,
                 'readyAt': now + dur,
@@ -1201,6 +1209,7 @@ __all__ = [
     'CORNER_MAX_VISIBLE',
     'CORNER_RIGHT_INSET_PX',
     'CORNER_URGENT_REMAINING_S',
+    'DEFAULT_CLICK_DELAY_S',
     'DOUBLE_CLICK_THROTTLE_S',
     'RankedSpellStopwatch',
     'SHORT_OR_RESET_ULT_CHAMPION_IDS',

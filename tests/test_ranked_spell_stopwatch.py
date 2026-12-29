@@ -167,36 +167,55 @@ class StopwatchCooldownAndParsingTests(unittest.TestCase):
 
 
 class StopwatchStateMachineTests(unittest.TestCase):
+    def test_default_5s_click_delay_deduction_floor_and_override(self):
+        self.assertEqual(rsw.DEFAULT_CLICK_DELAY_S, 5.0)
+        sw = rsw.RankedSpellStopwatch()
+        # 300s Flash -> 295s initial remaining (progress starts at 1.0 full ring)
+        self.assertTrue(sw.handle_click(0, 'D', 'left', 300, game_time=500.0, mono=10.0))
+        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=500.0, mono=10.0), 295.0, places=2)
+        # 100s Ult -> 95s initial remaining
+        self.assertTrue(sw.handle_click(1, 'R', 'left', 100, game_time=500.0, mono=10.0))
+        self.assertAlmostEqual(sw.get_remaining(1, 'R', game_time=500.0, mono=10.0), 95.0, places=2)
+        # Ultra-short 4s CD -> floors cleanly at 1.0s without immediately disappearing
+        self.assertTrue(sw.handle_click(2, 'R', 'left', 4, game_time=500.0, mono=10.0))
+        self.assertAlmostEqual(sw.get_remaining(2, 'R', game_time=500.0, mono=10.0), 1.0, places=2)
+        # Pure cooldown formula stays untouched (no delay subtracted)
+        self.assertEqual(rsw.summoner_effective_cooldown(4, game_time=300.0, summoner_haste=0), 300)
+        # Explicit click_delay_seconds=0.0 disables deduction
+        sw_zero = rsw.RankedSpellStopwatch(click_delay_seconds=0.0)
+        self.assertTrue(sw_zero.handle_click(0, 'D', 'left', 300, game_time=500.0, mono=10.0))
+        self.assertAlmostEqual(sw_zero.get_remaining(0, 'D', game_time=500.0, mono=10.0), 300.0, places=2)
+
     def test_click_start_throttle_adjust_right_clear_expiry_and_match_reset(self):
         sw = rsw.RankedSpellStopwatch()
         sw.sync_match(('match-1', 420), active=True)
 
-        # Left click idle -> starts countdown (273s Flash)
+        # Left click idle -> starts countdown using 273s Flash minus default 5s click delay = 268s
         self.assertTrue(sw.handle_click(0, 'D', 'left', 273, game_time=500.0, mono=10.0))
-        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=500.0, mono=10.0), 273.0, places=2)
+        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=500.0, mono=10.0), 268.0, places=2)
 
         # Immediate double-click within 0.4s is ignored by throttle
         self.assertFalse(sw.handle_click(0, 'D', 'left', 273, game_time=500.2, mono=10.2))
-        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=500.2, mono=10.2), 272.8, places=2)
+        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=500.2, mono=10.2), 267.8, places=2)
 
         # Left click after >= 0.4s subtracts 10s
         self.assertTrue(sw.handle_click(0, 'D', 'left', 273, game_time=501.0, mono=11.0))
-        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=501.0, mono=11.0), 262.0, places=2)
+        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=501.0, mono=11.0), 257.0, places=2)
 
         # Right click immediately clears back to ready
         self.assertTrue(sw.handle_click(0, 'D', 'right', 273, game_time=502.0, mono=12.0))
         self.assertEqual(sw.get_remaining(0, 'D', game_time=502.0, mono=12.0), 0.0)
         self.assertFalse(sw.handle_click(0, 'D', 'right', 273, game_time=502.5, mono=12.5))
 
-        # Left click adjust below 0 auto-resets cleanly
-        self.assertTrue(sw.handle_click(1, 'R', 'left', 8, game_time=600.0, mono=20.0))
-        self.assertTrue(sw.handle_click(1, 'R', 'left', 8, game_time=601.0, mono=21.0))
+        # Left click adjust below 0 auto-resets cleanly (12s - 5s delay = 7s; -10s adjust -> 0)
+        self.assertTrue(sw.handle_click(1, 'R', 'left', 12, game_time=600.0, mono=20.0))
+        self.assertTrue(sw.handle_click(1, 'R', 'left', 12, game_time=601.0, mono=21.0))
         self.assertEqual(sw.get_remaining(1, 'R', game_time=601.0, mono=21.0), 0.0)
 
-        # Natural expiry auto-resets cleanly
+        # Natural expiry auto-resets cleanly (180s - 5s delay = 175s -> expires at 875s)
         self.assertTrue(sw.handle_click(2, 'F', 'left', 180, game_time=700.0, mono=30.0))
-        self.assertTrue(sw.has_active_timers(game_time=879.0, mono=209.0))
-        self.assertFalse(sw.has_active_timers(game_time=880.5, mono=210.5))
+        self.assertTrue(sw.has_active_timers(game_time=874.0, mono=204.0))
+        self.assertFalse(sw.has_active_timers(game_time=875.5, mono=205.5))
 
         # Match switch auto-clears all timers
         self.assertTrue(sw.handle_click(0, 'D', 'left', 300, game_time=900.0, mono=250.0))
@@ -211,7 +230,7 @@ class StopwatchStateMachineTests(unittest.TestCase):
     def test_monotonic_fallback_when_game_time_absent(self):
         sw = rsw.RankedSpellStopwatch()
         self.assertTrue(sw.handle_click(0, 'D', 'left', 300, game_time=None, mono=50.0))
-        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=None, mono=65.0), 285.0, places=2)
+        self.assertAlmostEqual(sw.get_remaining(0, 'D', game_time=None, mono=65.0), 280.0, places=2)
 
 
 class StopwatchDockingLayoutAndIntegrationTests(unittest.TestCase):
