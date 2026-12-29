@@ -2510,7 +2510,8 @@ class Shower:
             )
             if isinstance(item_gold, dict) else None
         )
-        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, ranked_data_revision())
+        stopwatch_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
+        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, stopwatch_on, ranked_data_revision())
         panel = getattr(self, 'ranked_tab_panel', None)
         was_visible = bool(panel is not None and panel.visible)
         if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
@@ -2519,6 +2520,7 @@ class Shower:
                 team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
                 queue_id=eff_qid,
                 item_gold=item_gold,
+                with_stopwatch=stopwatch_on,
             )
             if rendered is None:
                 self.hide_ranked_tab()

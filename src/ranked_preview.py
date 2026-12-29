@@ -1015,7 +1015,8 @@ class RankedPreviewController:
                            'loading_top', 'loading_bot', 'loading_scout'))
         mon = self.mons[self.primary] if 0 <= self.primary < len(self.mons) else self.mons[0]
         rect = (mon['left'], mon['top'], mon['left'] + mon['width'], mon['top'] + mon['height'])
-        key = ('ingame', rect)
+        stopwatch_on = bool(getattr(settings, 'ranked_spell_stopwatch_enabled', False))
+        key = ('ingame', rect, stopwatch_on)
         snap = build_preview_loading_snapshot()
         team_one = order_team_players_by_lane(snap['teamOne'])
         team_two = order_team_players_by_lane(snap['teamTwo'])
@@ -1026,10 +1027,16 @@ class RankedPreviewController:
             tab_rendered = render_tab_ranked_board(
                 team_one, team_two, width, height,
                 queue_id=snap['queueId'], item_gold=snap['itemGold'],
+                with_stopwatch=stopwatch_on,
             )
             if tab_rendered is not None:
                 img, anchor = tab_rendered
                 tab_bottom = anchor[1] + img.height
+                if stopwatch_on:
+                    from ranked_stats_views import tab_ranked_board_geometry
+                    geo = tab_ranked_board_geometry(width, height, with_stopwatch=True)
+                    if geo is not None:
+                        tab_bottom += int(geo['dockGap']) + int(geo['dockHeight'])
                 if self.ingame_tab is None:
                     self.ingame_tab = self._make_panel(mon, decorative=True)
                 self.ingame_tab.mon = mon

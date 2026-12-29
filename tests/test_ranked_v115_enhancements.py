@@ -427,48 +427,67 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertFalse(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=[]))
         self.assertTrue(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=entries))
 
-        # Group into orbital avatar nodes: same hero merged, max 2 spells per orb, 3rd overflows cleanly
+        # Group into orbital avatar nodes: D+F+R for the same enemy hero ALWAYS merge into 1 orb (no split),
+        # with summoners (D/F) strictly LEFT and ultimate (R) strictly RIGHT.
         sw_multi = rsw.RankedSpellStopwatch()
         sw_multi.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)   # Caitlyn Flash
         sw_multi.set_timer_for_preview(3, 'R', 42.0, 90.0, game_time=900.0, mono=100.0)    # Caitlyn R
-        sw_multi.set_timer_for_preview(3, 'F', 165.0, 240.0, game_time=900.0, mono=100.0)  # Caitlyn 3rd -> overflow orb
+        sw_multi.set_timer_for_preview(3, 'F', 165.0, 240.0, game_time=900.0, mono=100.0)  # Caitlyn Heal/Barrier
         sw_multi.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)   # Jayce Ignite
         multi_entries = rsw.collect_corner_stopwatch_entries(sw_multi.apply_to_rows(rows, game_time=900.0, mono=100.0))
-        nodes = rsw.group_corner_stopwatch_nodes(multi_entries, max_spells_per_node=2)
-        self.assertEqual(len(nodes), 3)
-        # Node 0: Caitlyn [D 14s, R 42s]; Node 1: Jayce [F 48s]; Node 2: Caitlyn overflow [F 165s]
-        self.assertEqual([len(n['spells']) for n in nodes], [2, 1, 1])
-        self.assertEqual([n['rowIndex'] for n in nodes], [3, 2, 3])
-        self.assertEqual([s['slot'] for s in nodes[0]['spells']], ['D', 'R'])
+        nodes = rsw.group_corner_stopwatch_nodes(multi_entries)
+        self.assertEqual(len(nodes), 2, 'All 3 spells (D+F+R) on Caitlyn must merge onto 1 single orb')
+        self.assertEqual([n['rowIndex'] for n in nodes], [3, 2])
+        self.assertEqual([s['slot'] for s in nodes[0]['summoners']], ['D', 'F'])
+        self.assertEqual(nodes[0]['ultimate']['slot'], 'R')
+        self.assertEqual([s['slot'] for s in nodes[1]['summoners']], ['F'])
+        self.assertIsNone(nodes[1]['ultimate'])
         self.assertEqual([n['minRemaining'] for n in nodes], sorted(n['minRemaining'] for n in nodes))
         self.assertTrue(nodes[0]['urgent'])
         self.assertFalse(nodes[1]['urgent'])
 
-        # Render pure single-skill strip -> frameless transparent corners, compact width <= 58px
-        single_rendered = rsw.render_corner_stopwatch_strip(entries, 1920, 1080)
-        self.assertIsNotNone(single_rendered)
-        s_img, (sx, sy) = single_rendered
-        self.assertLessEqual(s_img.width, 54)
-        self.assertLessEqual(s_img.width, 58)
-        self.assertEqual(sx, 1920 - s_img.width - 8)
-        self.assertEqual(sy, round(1080 * 0.18))
-        self.assertGreaterEqual(sy, round(1080 * 0.08))
-        self.assertLess(sy + s_img.height, round(1080 * 0.68))
-        for cx, cy in ((0, 0), (s_img.width - 1, 0), (0, s_img.height - 1), (s_img.width - 1, s_img.height - 1)):
-            self.assertEqual(s_img.getpixel((cx, cy))[3], 0, f'Corner ({cx},{cy}) must be fully transparent')
+        # Left-only (summoners only) & right-only (R only) stay <= 92px wide; single node height <= 48px
+        left_only = [e for e in multi_entries if e['slot'] in ('D', 'F')]
+        right_only = [e for e in multi_entries if e['slot'] == 'R']
+        l_img, (lx, ly) = rsw.render_corner_stopwatch_strip(left_only, 1920, 1080)
+        r_img, (rx, ry) = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
+        self.assertLessEqual(l_img.width, 92)
+        self.assertLessEqual(r_img.width, 92)
+        self.assertLessEqual(r_img.height, 52)  # 1 node <= 48px + 4px pad
+        self.assertEqual(lx, 1920 - l_img.width - 8)
+        self.assertEqual(rx, 1920 - r_img.width - 8)
+        self.assertGreaterEqual(ly, round(1080 * 0.08))
+        self.assertLess(ly + l_img.height, round(1080 * 0.68))
+        for im in (l_img, r_img):
+            for cx, cy in ((0, 0), (im.width - 1, 0), (0, im.height - 1), (im.width - 1, im.height - 1)):
+                self.assertEqual(im.getpixel((cx, cy))[3], 0, f'Corner ({cx},{cy}) must be transparent')
 
-        # Render preview mix (1 dual-skill + 2 single-skill) -> width <= 96px, height <= 210px, warm-gold <20s pixels present
+        # Verify strict LEFT=summoners, RIGHT=R pixel placement on single-hero renders
+        one_left_img, _ = rsw.render_corner_stopwatch_strip([left_only[-1]], 1920, 1080)
+        one_right_img, _ = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
+        # Left-only orb sits near right edge -> leftmost column band has opaque pill pixels, far right beyond orb is empty
+        left_band_opaque = sum(
+            1 for y in range(one_left_img.height) for x in range(0, 24)
+            if one_left_img.getpixel((x, y))[3] >= 120
+        )
+        self.assertGreater(left_band_opaque, 40, 'Left-only summoner pill must occupy left wing')
+        right_band_opaque = sum(
+            1 for y in range(one_right_img.height) for x in range(one_right_img.width - 24, one_right_img.width)
+            if one_right_img.getpixel((x, y))[3] >= 120
+        )
+        self.assertGreater(right_band_opaque, 40, 'Right-only R pill must occupy right wing')
+
+        # Render preview mix (both-sides Caitlyn + left-only Jayce + right-only Viego) -> width <= 132px, warm-gold <20s present
         preview_entries = rp.build_preview_corner_stopwatch_entries()
         p_rendered = rsw.render_corner_stopwatch_strip(preview_entries, 1920, 1080)
         self.assertIsNotNone(p_rendered)
         p_img, (px_a, py_a) = p_rendered
-        self.assertLessEqual(p_img.width, 92)
-        self.assertLessEqual(p_img.width, 96)
-        self.assertLessEqual(p_img.height, 210)
+        self.assertLessEqual(p_img.width, 132)
+        self.assertLessEqual(p_img.height, 175)
         self.assertEqual(px_a, 1920 - p_img.width - 8)
         self.assertLess(py_a + p_img.height, round(1080 * 0.68))
         for cx, cy in ((0, 0), (p_img.width - 1, 0), (0, p_img.height - 1), (p_img.width - 1, p_img.height - 1)):
-            self.assertEqual(p_img.getpixel((cx, cy))[3], 0, f'Dual strip corner ({cx},{cy}) must be transparent')
+            self.assertEqual(p_img.getpixel((cx, cy))[3], 0, f'Dual-wing strip corner ({cx},{cy}) must be transparent')
         # Verify warm-gold (#F5C451 / #FFD666) pixels exist for the <20s urgent orb
         gold_pixels = sum(
             1 for r, g, b, a in p_img.getdata()

@@ -228,9 +228,6 @@ class StopwatchDockingLayoutAndIntegrationTests(unittest.TestCase):
         t2_self = [{**p, 'isSelf': (idx == 0)} for idx, p in enumerate(team_two)]
         self.assertEqual(rsw.resolve_enemy_side(t1_other, t2_self), ('teamOne', 'ORDER', 'left'))
 
-        tab_geo = rsv.tab_ranked_board_geometry(1920, 1080)
-        self.assertIsNotNone(tab_geo)
-
         rows = rsw.build_enemy_stopwatch_rows(team_two, None, enemy_live_team='CHAOS', game_time=900.0)
         sw = rsw.RankedSpellStopwatch()
         sw.set_timer_for_preview(0, 'D', 248.0, 273.0, game_time=900.0, mono=100.0)
@@ -238,37 +235,59 @@ class StopwatchDockingLayoutAndIntegrationTests(unittest.TestCase):
         sw.set_timer_for_preview(3, 'D', 18.0, 300.0, game_time=900.0, mono=100.0)
         enriched = sw.apply_to_rows(rows, game_time=900.0, mono=100.0)
 
-        for side in ('right', 'left'):
-            img, (ax, ay), hotspots = rsv.render_tab_stopwatch_strip(
-                enriched, 1920, 1080, dock_side=side, hover_action='timer:0:F',
-            )
-            # Narrow companion width (~96-104px at 1080p), exact Tab vertical alignment, above scoreboard
-            self.assertGreaterEqual(img.width, 94)
-            self.assertLessEqual(img.width, 108)
-            self.assertEqual(img.height, tab_geo['height'])
-            self.assertEqual(ay, tab_geo['anchorY'])
-            self.assertLess(ay + img.height, 235)
+        # Plan A: centered horizontal dock directly below Tab banner across 720p / 1080p / 1440p
+        for vw, vh in ((1280, 720), (1920, 1080), (2560, 1440)):
+            tab_geo = rsv.tab_ranked_board_geometry(vw, vh, with_stopwatch=True)
+            self.assertIsNotNone(tab_geo)
+            self.assertGreaterEqual(tab_geo['anchorY'], 4)
+            sb_top = round(vh * (580.0 / 2160.0))
 
-            # Never overlaps enemy portraits inside Tab safe area
-            if side == 'right':
-                self.assertGreater(ax, tab_geo['anchorX'] + tab_geo['safeRight'])
-            else:
-                self.assertLess(ax + img.width, tab_geo['anchorX'] + tab_geo['safeLeft'])
+            for side in ('right', 'left'):
+                img, (ax, ay), hotspots = rsv.render_tab_stopwatch_strip(
+                    enriched, vw, vh, dock_side=side, hover_action='timer:0:F',
+                )
+                tab_cx = tab_geo['anchorX'] + tab_geo['width'] / 2.0
+                dock_cx = ax + img.width / 2.0
+                self.assertLessEqual(abs(dock_cx - tab_cx), 2.0, f'{vw}x{vh} dock must center under Tab')
+                tab_bot = tab_geo['anchorY'] + tab_geo['height']
+                self.assertGreaterEqual(ay - tab_bot, 3)
+                self.assertLessEqual(ay - tab_bot, 6)
+                # Strictly above native scoreboard divider (`scoreboard_box`) and native top border
+                self.assertLess(ay + img.height, sb_top, f'{vw}x{vh} dock must stay above scoreboard_box')
+                self.assertLess(ay + img.height, tab_geo['nativeScoreboardTop'])
 
-            # Disabled R slots (Jayce row 2 form-swap, Nautilus row 4 lv5 pre-6) must NOT be in hotspots
-            self.assertNotIn('timer:2:R', hotspots)
-            self.assertNotIn('timer:4:R', hotspots)
-            self.assertIn('timer:0:D', hotspots)
-            self.assertIn('timer:1:R', hotspots)
-            self.assertIn('timer:3:D', hotspots)
+                if (vw, vh) == (1920, 1080):
+                    self.assertGreaterEqual(img.width, 600)
+                    self.assertLessEqual(img.width, 665)
+                    self.assertGreaterEqual(img.height, 36)
+                    self.assertLessEqual(img.height, 44)
 
-            # Strict pairwise non-overlap of all hotspot rects
-            rects = list(hotspots.values())
-            for i, (l1, t1, r1, b1) in enumerate(rects):
-                self.assertTrue(0 <= l1 < r1 <= img.width and 0 <= t1 < b1 <= img.height)
-                for l2, t2, r2, b2 in rects[i + 1:]:
-                    overlap = (l1 < r2 and l2 < r1 and t1 < b2 and t2 < b1)
-                    self.assertFalse(overlap, f'Hotspots overlap on {side}: {(l1,t1,r1,b1)} vs {(l2,t2,r2,b2)}')
+                # Disabled R slots (Jayce row 2 form-swap, Nautilus row 4 lv5 pre-6) must NOT be in hotspots
+                self.assertNotIn('timer:2:R', hotspots)
+                self.assertNotIn('timer:4:R', hotspots)
+                self.assertIn('timer:0:D', hotspots)
+                self.assertIn('timer:1:R', hotspots)
+                self.assertIn('timer:3:D', hotspots)
+
+                # Strict pairwise non-overlap of all hotspot rects
+                rects = list(hotspots.values())
+                for i, (l1, t1, r1, b1) in enumerate(rects):
+                    self.assertTrue(0 <= l1 < r1 <= img.width and 0 <= t1 < b1 <= img.height)
+                    for l2, t2, r2, b2 in rects[i + 1:]:
+                        overlap = (l1 < r2 and l2 < r1 and t1 < b2 and t2 < b1)
+                        self.assertFalse(overlap, f'Hotspots overlap on {vw}x{vh} {side}: {(l1,t1,r1,b1)} vs {(l2,t2,r2,b2)}')
+
+        # Non-full team (1v1 / 2v2): renders ONLY present enemy slots and keeps centered without empty holes
+        partial_1 = [enriched[0]]
+        partial_2 = [enriched[0], enriched[3]]
+        img_1, (ax1, _), hs1 = rsv.render_tab_stopwatch_strip(partial_1, 1920, 1080)
+        img_2, (ax2, _), hs2 = rsv.render_tab_stopwatch_strip(partial_2, 1920, 1080)
+        self.assertLess(img_1.width, img_2.width)
+        self.assertLess(img_2.width, 320)
+        self.assertLessEqual(abs((ax1 + img_1.width / 2.0) - 960.0), 2.0)
+        self.assertLessEqual(abs((ax2 + img_2.width / 2.0) - 960.0), 2.0)
+        self.assertTrue(all(k.startswith('timer:0:') for k in hs1))
+        self.assertTrue(any(k.startswith('timer:1:') for k in hs2))
 
     def test_overlay_and_preview_zero_overhead_when_disabled_and_cleanup_in_finally(self):
         src = (ROOT / 'src' / 'overlay.py').read_text(encoding='utf-8')

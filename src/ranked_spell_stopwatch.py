@@ -51,7 +51,7 @@ CORNER_URGENT_REMAINING_S = 20.0
 CORNER_RIGHT_INSET_PX = 8
 CORNER_ANCHOR_Y_RATIO = 0.18
 CORNER_MAX_VISIBLE = 8
-CORNER_MAX_SPELLS_PER_NODE = 2
+CORNER_MAX_SPELLS_PER_NODE = 3
 SLOTS: tuple[str, str, str] = ('D', 'F', 'R')
 
 _SPELL_MATCH_RULES: tuple[tuple[int, tuple[str, ...]], ...] = (
@@ -749,17 +749,18 @@ def group_corner_stopwatch_nodes(
     entries: list[dict[str, Any]] | None,
     max_spells_per_node: int = CORNER_MAX_SPELLS_PER_NODE,
 ) -> list[dict[str, Any]]:
-    """Group active (`remaining > 0`) entries by enemy hero into orbital avatar nodes.
+    """Group all active (`remaining > 0`) D/F/R entries for the same enemy hero into ONE orbital orb.
 
-    - Within each hero, spells are sorted ascending by remaining seconds.
-    - At most `max_spells_per_node` (default 2) spells attach to one orb; a 3rd active spell
-      on the same hero overflows cleanly into a follow-up single-spell orb for that hero.
-    - Resulting nodes are sorted ascending by each node's fastest-recovering spell.
+    Strict spatial convention:
+      - `summoners`: up to 2 active Summoner Spells (`D` / `F`), sorted ascending by remaining seconds (always LEFT).
+      - `ultimate`: active Ultimate (`R`) or None (always RIGHT).
+      - `spells`: all active spells for this hero sorted ascending by remaining seconds.
+      - Nodes are ordered ascending by each hero's fastest-recovering spell.
     """
+    del max_spells_per_node  # All D/F/R for one enemy hero always merge onto 1 orb (left=D/F, right=R).
     if not isinstance(entries, list) or not entries:
         return []
-    cap = max(1, int(max_spells_per_node))
-    grouped: dict[tuple[int, int | None], list[dict[str, Any]]] = {}
+    grouped: dict[tuple[int, int | None], dict[str, dict[str, Any]]] = {}
     for raw in entries:
         if not isinstance(raw, dict):
             continue
@@ -785,21 +786,26 @@ def group_corner_stopwatch_nodes(
             'progress': max(0.0, min(1.0, float(raw.get('progress') if raw.get('progress') is not None else rem / dur))),
             'urgent': bool(rem < CORNER_URGENT_REMAINING_S),
         }
-        grouped.setdefault((r_idx, cid), []).append(item)
+        grouped.setdefault((r_idx, cid), {})[slot_name] = item
 
     nodes: list[dict[str, Any]] = []
-    for (r_idx, cid), hero_spells in grouped.items():
-        hero_spells.sort(key=lambda e: (e['remaining'], SLOTS.index(e['slot'])))
-        for i in range(0, len(hero_spells), cap):
-            chunk = hero_spells[i:i + cap]
-            nodes.append({
-                'rowIndex': r_idx,
-                'championId': cid,
-                'spells': chunk,
-                'minRemaining': chunk[0]['remaining'],
-                'urgent': any(e['urgent'] for e in chunk),
-                'primaryProgress': chunk[0]['progress'],
-            })
+    for (r_idx, cid), by_slot in grouped.items():
+        summoners = [by_slot[s] for s in ('D', 'F') if s in by_slot]
+        summoners.sort(key=lambda e: (e['remaining'], SLOTS.index(e['slot'])))
+        ultimate = by_slot.get('R')
+        all_spells = sorted(by_slot.values(), key=lambda e: (e['remaining'], SLOTS.index(e['slot'])))
+        if not all_spells:
+            continue
+        nodes.append({
+            'rowIndex': r_idx,
+            'championId': cid,
+            'summoners': summoners,
+            'ultimate': ultimate,
+            'spells': all_spells,
+            'minRemaining': all_spells[0]['remaining'],
+            'urgent': any(e['urgent'] for e in all_spells),
+            'primaryProgress': all_spells[0]['progress'],
+        })
 
     nodes.sort(key=lambda n: (n['minRemaining'], n['rowIndex'], SLOTS.index(n['spells'][0]['slot'])))
     return nodes
@@ -1026,13 +1032,18 @@ def render_corner_stopwatch_strip(
     viewport_width: int,
     viewport_height: int,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render frameless orbital enemy champion portraits with 360-deg cooldown rings & spell badges."""
+    """Render frameless orbital enemy champion portraits with 360-deg rings: LEFT=D/F, RIGHT=R.
+
+    All enemy orbs align strictly along one vertical center axis, with dynamic compact left/right
+    wings so left-only or right-only layouts stay <=92px wide and dual-sided layouts stay <=132px
+    wide at 1080p, with each node <=48px tall and 100% transparent canvas corners.
+    """
     if not isinstance(entries, list) or not entries:
         return None
     if viewport_width < 640 or viewport_height < 480:
         return None
 
-    nodes = group_corner_stopwatch_nodes(entries, max_spells_per_node=CORNER_MAX_SPELLS_PER_NODE)[:CORNER_MAX_VISIBLE]
+    nodes = group_corner_stopwatch_nodes(entries)[:CORNER_MAX_VISIBLE]
     if not nodes:
         return None
 
@@ -1044,36 +1055,36 @@ def render_corner_stopwatch_strip(
     portrait_d = max(26, px(36))
     dark_ring_w = max(2, px(2))
     ring_w = max(2, px(3))
-    glow_pad = max(2, px(2))
+    glow_pad = max(1, px(2))
     orb_outer_r = portrait_d / 2.0 + dark_ring_w + ring_w  # 23px at 1080p
     orb_d = int(round(orb_outer_r * 2.0))                  # 46px at 1080p
 
-    single_badge_sz = max(12, px(15))
-    dual_badge_sz = max(11, px(14))
+    badge_sz = max(11, px(14))
     pill_h = max(12, px(14))
-    time_font_sz = max(9, px(11.0))
-    dual_font_sz = max(9, px(10.6))
+    tag_font_sz = max(9, px(10.6))
     node_gap = max(6, px(8))
     pad_y = max(2, px(2))
 
-    has_dual = any(len(n['spells']) >= 2 for n in nodes)
-    # 1080p: 52px when all single-skill (<=54px), 90px when any dual-skill (<=92px)
-    strip_w = max(74, px(90)) if has_dual else max(44, px(52))
-    orb_right_margin = max(3, px(4))
-    orb_cx = strip_w - orb_right_margin - orb_outer_r
+    has_left = any(len(n['summoners']) > 0 for n in nodes)
+    has_right = any(n['ultimate'] is not None for n in nodes)
 
-    single_node_h = max(orb_d, px(50))  # 50px at 1080p (<=50px)
-    dual_node_h = orb_d                 # 46px at 1080p
+    wing_w = max(32, px(40))
+    bare_margin = max(2, px(3))
+    left_space = wing_w if has_left else bare_margin
+    right_space = wing_w if has_right else bare_margin
 
-    node_heights = [dual_node_h if len(n['spells']) >= 2 else single_node_h for n in nodes]
-    strip_h = pad_y * 2 + sum(node_heights) + max(0, len(nodes) - 1) * node_gap
+    # 1080p widths: left-only=89px (<=92), right-only=89px (<=92), both=126px (<=132)
+    strip_w = left_space + orb_d + right_space
+    orb_cx = left_space + orb_outer_r
+
+    # Node height strictly <=48px at 1080p (46px orb, no bottom 6-o'clock pill)
+    node_h = orb_d
+    strip_h = pad_y * 2 + len(nodes) * node_h + max(0, len(nodes) - 1) * node_gap
 
     img = Image.new('RGBA', (strip_w, strip_h), (0, 0, 0, 0))
 
-    cur_y = pad_y
-    for node, nh in zip(nodes, node_heights):
-        spells = node['spells']
-        primary = spells[0]
+    for idx, node in enumerate(nodes):
+        cur_y = pad_y + idx * (node_h + node_gap)
         orb_cy = cur_y + orb_outer_r
 
         orb = _render_orbital_orb(
@@ -1089,50 +1100,58 @@ def render_corner_stopwatch_strip(
         oy = round(orb_cy - orb.height / 2.0)
         img.alpha_composite(orb, (ox, oy))
 
-        if len(spells) == 1:
-            sp = spells[0]
-            urgent = bool(sp['urgent'])
-            # Single-skill orbital badge hugging lower-right rim (~4:00) cleanly above 6 o'clock pill
-            badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), single_badge_sz, urgent=urgent)
-            bx = min(strip_w - single_badge_sz - 1, round(orb_cx + px(16.5) - single_badge_sz / 2.0))
-            by = round(orb_cy + px(3.0) - single_badge_sz / 2.0)
-            img.alpha_composite(badge, (bx, by))
-
-            # Compact translucent dark countdown pill centered at 6 o'clock over orb bottom rim
-            lbl = str(sp['timeLabel'])
-            tw = _measure_time_label_width(lbl, time_font_sz)
-            pw = min(strip_w - 2, max(px(26), tw + px(8)))
-            px0 = max(1, min(strip_w - pw - 1, round(orb_cx - pw / 2.0)))
-            py1 = min(cur_y + nh - 1, strip_h - 1)
-            py0 = py1 - pill_h + 1
-            _draw_compact_time_pill(img, (px0, py0, px0 + pw - 1, py1), lbl, time_font_sz, urgent=urgent, align='center')
+        # LEFT wing: Summoner Spells (D / F) exclusively
+        summoners = node['summoners']
+        if len(summoners) == 1:
+            left_offsets = (0.0,)                # 9 o'clock vertically centered
+        elif len(summoners) >= 2:
+            left_offsets = (-px(9.5), px(9.5))   # ~10 o'clock & ~8 o'clock (~5px gap, zero overlap)
         else:
-            # Dual-skill orbital tags: fastest at upper-left (~10 o'clock), second at lower-left (~8 o'clock)
-            # Vertical separation between upper/lower pills is ~6px at 1080p (strictly zero overlap)
-            offsets_y = (-px(10.0), px(10.0))
-            for sp, dy in zip(spells[:2], offsets_y):
-                urgent = bool(sp['urgent'])
-                tag_cy = orb_cy + dy
-                badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), dual_badge_sz, urgent=urgent)
-                icon_cx = orb_cx - px(19.5)
-                ix = round(icon_cx - dual_badge_sz / 2.0)
-                iy = round(tag_cy - dual_badge_sz / 2.0)
+            left_offsets = ()
 
-                # Compact pill tucked cleanly behind left side of the circular spell badge
-                lbl = str(sp['timeLabel'])
-                tw = _measure_time_label_width(lbl, dual_font_sz)
-                text_right = ix - px(2.5)
-                px0 = max(1, round(text_right - tw - px(5.0)))
-                px1 = min(strip_w - 2, round(icon_cx))
-                py0 = round(tag_cy - pill_h / 2.0)
-                py1 = py0 + pill_h - 1
-                _draw_compact_time_pill(
-                    img, (px0, py0, px1, py1), lbl, dual_font_sz,
-                    urgent=urgent, align='right', text_x=text_right,
-                )
-                img.alpha_composite(badge, (ix, iy))
+        for sp, dy in zip(summoners[:2], left_offsets):
+            urgent = bool(sp['urgent'])
+            tag_cy = orb_cy + dy
+            badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), badge_sz, urgent=urgent)
+            icon_cx = orb_cx - px(20.0)
+            ix = round(icon_cx - badge_sz / 2.0)
+            iy = round(tag_cy - badge_sz / 2.0)
 
-        cur_y += nh + node_gap
+            lbl = str(sp['timeLabel'])
+            tw = _measure_time_label_width(lbl, tag_font_sz)
+            text_right = ix - px(2.5)
+            px0 = max(1, round(text_right - tw - px(5.0)))
+            px1 = min(strip_w - 2, round(icon_cx))
+            py0 = round(tag_cy - pill_h / 2.0)
+            py1 = py0 + pill_h - 1
+            _draw_compact_time_pill(
+                img, (px0, py0, px1, py1), lbl, tag_font_sz,
+                urgent=urgent, align='right', text_x=text_right,
+            )
+            img.alpha_composite(badge, (ix, iy))
+
+        # RIGHT wing: Ultimate (R) exclusively at 3 o'clock (icon hugs orb right rim, time faces outward)
+        ult = node['ultimate']
+        if isinstance(ult, dict):
+            urgent = bool(ult['urgent'])
+            tag_cy = orb_cy
+            badge = _render_orbital_spell_badge('R', None, badge_sz, urgent=urgent)
+            icon_cx = orb_cx + px(20.0)
+            ix = round(icon_cx - badge_sz / 2.0)
+            iy = round(tag_cy - badge_sz / 2.0)
+
+            lbl = str(ult['timeLabel'])
+            tw = _measure_time_label_width(lbl, tag_font_sz)
+            text_left = ix + badge_sz + px(2.5)
+            px0 = max(1, round(icon_cx))
+            px1 = min(strip_w - 2, round(text_left + tw + px(5.0)))
+            py0 = round(tag_cy - pill_h / 2.0)
+            py1 = py0 + pill_h - 1
+            _draw_compact_time_pill(
+                img, (px0, py0, px1, py1), lbl, tag_font_sz,
+                urgent=urgent, align='left', text_x=text_left,
+            )
+            img.alpha_composite(badge, (ix, iy))
 
     anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h))
     return img, anchor
