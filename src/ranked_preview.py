@@ -424,7 +424,7 @@ def build_preview_loading_snapshot() -> dict[str, Any]:
 
 
 def build_preview_corner_stopwatch_entries() -> list[dict[str, Any]]:
-    """Build deterministic enemy cooldown entries showcasing 1 dual-skill + 2 single-skill orbital orbs."""
+    """Build deterministic enemy cooldown entries showcasing D+F+R (3-spell), single-summoner, and single-R orbs."""
     from ranked_spell_stopwatch import (
         RankedSpellStopwatch,
         build_enemy_stopwatch_rows,
@@ -434,11 +434,13 @@ def build_preview_corner_stopwatch_entries() -> list[dict[str, Any]]:
     snap = build_preview_loading_snapshot()
     rows = build_enemy_stopwatch_rows(snap['teamTwo'], None, enemy_live_team='CHAOS', game_time=900.0)
     sw = RankedSpellStopwatch()
-    # Dual-skill hero: Caitlyn Flash (14s, <20s warm-gold urgent) + R (42s)
+    # Full 3-spell orb (D+F+R): Caitlyn Flash (14s, <20s warm-gold) + Barrier (112s, 3-digit) + R (42s)
     sw.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)
+    sw.set_timer_for_preview(3, 'F', 112.0, 180.0, game_time=900.0, mono=100.0)
     sw.set_timer_for_preview(3, 'R', 42.0, 90.0, game_time=900.0, mono=100.0)
-    # Single-skill heroes: Jayce Ignite (48s) + Viego R (86s)
+    # Single-summoner orb: Jayce Ignite (48s)
     sw.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)
+    # Single-ultimate orb: Viego R (86s)
     sw.set_timer_for_preview(1, 'R', 86.0, 100.0, game_time=900.0, mono=100.0)
     enriched = sw.apply_to_rows(rows, game_time=900.0, mono=100.0)
     return collect_corner_stopwatch_entries(enriched)

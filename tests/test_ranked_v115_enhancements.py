@@ -502,10 +502,16 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertEqual(rsw.resolve_corner_stopwatch_side('right'), 'left')
         self.assertEqual(rsw.resolve_corner_stopwatch_side('left'), 'right')
 
-        # Render preview mix (both-sides Caitlyn + left-only Jayce + right-only Viego 86s) -> width <= 136px
+        # Render preview mix (Caitlyn D+F+R 14s/112s/42s + Jayce 48s + Viego 86s) -> width <= 136px
         preview_entries = rp.build_preview_corner_stopwatch_entries()
         self.assertTrue(all(':' not in e['timeLabel'] for e in preview_entries))
-        self.assertIn('86s', [e['timeLabel'] for e in preview_entries])
+        preview_labels = [e['timeLabel'] for e in preview_entries]
+        for expected_lbl in ('14s', '42s', '48s', '86s', '112s'):
+            self.assertIn(expected_lbl, preview_labels)
+        preview_nodes = rsw.group_corner_stopwatch_nodes(preview_entries)
+        self.assertEqual(len(preview_nodes), 3)
+        self.assertEqual(len(preview_nodes[0]['summoners']), 2)
+        self.assertIsNotNone(preview_nodes[0]['ultimate'])
         p_rendered = rsw.render_corner_stopwatch_strip(
             preview_entries, 1920, 1080, side=rsw.resolve_corner_stopwatch_side('left'),
         )
