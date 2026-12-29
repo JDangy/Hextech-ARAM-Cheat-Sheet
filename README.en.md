@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**　|　By [@百香里_ on Bilibili](https://space.bilibili.com/147521399)
 
-> **Fork notice:** This fork extends [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) with Summoner's Rift Ranked Mode overlays and a redesigned obsidian-black dual-mode console, retaining the upstream personal non-commercial [license](LICENSE) (source-only; no public modified EXE builds are distributed here). See the [Chinese README](README.md) for the Ranked Mode overview and screenshots.
+> Extended from [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) with Summoner's Rift Ranked Mode overlays and a dark dual-mode desktop app, free for personal non-commercial use under the original [license](LICENSE) (source only, no modified installers). See the [Chinese README](README.md) for Ranked Mode details and screenshots.
 
 A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. Check champion win rates before the match, see which Augments fit your build and find your next item in the shop.
 
