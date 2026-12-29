@@ -30,7 +30,7 @@ internal sealed class SkinButton {
 
 // Native WPF client-settings surface based on the user-selected reference.
 internal sealed partial class LeagueSkin {
-    internal const string ProjectUrl = "https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet";
+    internal const string ProjectUrl = "https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet";
     internal readonly FrameworkElement View;
     internal Grid ScaledSurface() {
         var canvas = new Grid();
@@ -48,7 +48,7 @@ internal sealed partial class LeagueSkin {
     internal readonly SkinText Title, Description;
     internal readonly SkinButton Primary, Settings;
     internal readonly Button Close, Minimize;
-    internal readonly Button CheckAppUpdate;
+    internal readonly Button CheckAppUpdate, OpenReleaseAction;
     internal readonly string VersionLabel;
     readonly System.Windows.Threading.DispatcherTimer dismissResult =
         new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
@@ -96,7 +96,7 @@ internal sealed partial class LeagueSkin {
         Button("StarGitHub").Click += delegate {
             if (!OpenRepository()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
         };
-        Button("OpenRelease").Click += delegate { VisitRelease(); };
+        OpenReleaseAction = Button("OpenRelease");
         Title = Text("Title"); Description = Text("Description");
         Primary = new SkinButton(Button("Primary")); Settings = new SkinButton(Button("Settings"));
         Close = Button("Close"); Minimize = Button("Minimize");
@@ -171,19 +171,18 @@ internal sealed partial class LeagueSkin {
         Text("AppUpdateResult").Text = text;
         if (text.Length != 0 && CheckAppUpdate.IsEnabled) dismissResult.Start();
     }
-    internal void VisitRelease() {
-        if (!OpenRelease()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
-    }
     internal void BeginVersionCheck() {
         CheckAppUpdate.IsEnabled = false;
         UpdateMessage("正在检查版本…");
     }
-    internal void ShowVersionResult(AssistantUpdate.Result result, bool manual) {
+    internal void ShowVersionResult(AssistantUpdate.Result result, bool manual, bool stagedReady = false) {
         CheckAppUpdate.IsEnabled = true;
-        var link = Button("OpenRelease");
-        link.Visibility = result.Available == null ? Visibility.Collapsed : Visibility.Visible;
-        if (result.Available != null) link.Content = "下载新版 " + result.Available;
-        if (manual) UpdateMessage(result.Available == null ? result.Message : "");
+        var link = OpenReleaseAction;
+        bool hasRelease = result != null && result.Available != null;
+        link.Visibility = hasRelease ? Visibility.Visible : Visibility.Collapsed;
+        if (hasRelease)
+            link.Content = stagedReady ? ("重启并更新 " + result.Available) : ("更新至 " + result.Available);
+        if (manual && result != null) UpdateMessage(hasRelease ? "" : result.Message);
     }
     internal void RefreshIdleSubtitle() {
         var idle = Element("IdleSubtitle");
@@ -320,6 +319,8 @@ internal sealed partial class LeagueSkin {
             case "kept-previous":
                 switch (row.reason) {
                     case "检查超时": return "检查失败 · 连接超时";
+                    case "安全连接失败": return "检查失败 · 安全连接异常";
+                    case "请求受限": return "检查失败 · 请求受限";
                     case "网络连接失败": return "检查失败 · 网络异常";
                     case "数据校验失败": return "更新失败 · 数据校验异常";
                     case "数据格式不兼容": return "更新失败 · 数据格式不兼容";

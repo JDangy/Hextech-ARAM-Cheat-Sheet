@@ -33,7 +33,7 @@ internal sealed class StartupNotification : Form {
         openRelease = visit;
         if (available != null) {
             heading = AppName + " " + available + " 已发布";
-            message = "点击前往 GitHub 下载新版";
+            message = "点击打开助手自动更新";
             timer.Interval = ReleaseDisplayMs;
             Cursor = Cursors.Hand;
         } else {

@@ -6,10 +6,12 @@ module preserves that provenance; it cannot reconstruct a post-hotfix sample.
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -17,7 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from data_snapshot import (CACHE, DATA, FILES, build_patch, observed_card_identity, read, regional_window_status,
+from data_snapshot import (CACHE, DATA, FILES, build_patch, observed_card_identity, read, read_pointer, regional_window_status,
                            stamp, statistics_coverage, verified, older_snapshot)
 from data_integrity import check_held, check_resources, check_totals, load_source
 import playbook_equipment
@@ -29,9 +31,11 @@ BASE = 'https://raw.githubusercontent.com/czgreat/aramhex-data/main/'
 NAMES = ('meta.json', 'heroes.json', 'augments.json', 'hero_augments.json')
 MAX_FILE = 16 * 1024 * 1024
 PLAYER_FEED = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/data/'
+PLAYER_API = 'https://api.github.com/repos/yuejianli-z/Hextech-ARAM-Cheat-Sheet/contents/'
 PLAYER_CHANNEL = 'github-v2'
 INTERVAL = 3600
 RETRY = 15 * 60
+LOCK_BUSY = 75  # Do not mask Python startup or argparse failures (exit 2).
 # Older caches of the same batch did not include checked equipment projections.
 DATA_CHECKS = 5
 
@@ -184,16 +188,54 @@ def published_equipment(latest, feed):
                                'releases/' + revision + '/')
 
 
-def fetch_bytes(base, relative, expected=None):
-    if not re.fullmatch(r'[A-Za-z0-9_./-]+', relative) or '..' in relative:
+def _check_deadline(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('network: timed out')
+    return remaining
+
+
+def fetch_bytes(base, relative, expected=None, *, api=False, timeout=15, deadline=None):
+    if not re.fullmatch(r'[A-Za-z0-9_./-]+', relative) or '..' in relative or relative.startswith('/'):
         raise ValueError('Unsafe source path')
     if base.startswith('https://'):
         base = base.rstrip('/') + '/'
-        request = urllib.request.Request(base + relative, headers={'User-Agent': 'HextechRuneAssistant-Data/1'})
-        with urllib.request.urlopen(request, timeout=15) as response:
-            if not response.geturl().startswith(base):
+        headers = {'User-Agent': 'HextechRuneAssistant-Data/1'}
+        url = base + relative
+        if api:
+            if base != PLAYER_FEED:
+                raise ValueError('Unexpected data feed')
+            # The default API media type wraps small files in JSON. Use raw bytes
+            # for every file, including the multi-MiB resource table.
+            headers['Accept'] = 'application/vnd.github.raw+json'
+            url = PLAYER_API + relative + '?ref=data'
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            actual = response.geturl()
+            valid = actual == url if base == PLAYER_FEED else actual.startswith(base)
+            if not valid:
                 raise ValueError('Unexpected download redirect')
-            content = response.read(MAX_FILE + 1)
+            if deadline is None:
+                content = response.read(MAX_FILE + 1)
+            else:
+                declared = response.headers.get('Content-Length')
+                if declared is not None:
+                    if not declared.isascii() or not declared.isdecimal() or int(declared) > MAX_FILE:
+                        raise ValueError('Invalid data file size')
+                    declared = int(declared)
+                # A socket timeout only bounds inactivity. read1 yields between
+                # underlying reads so a slow trickle cannot run past the job.
+                content = bytearray()
+                while len(content) <= MAX_FILE:
+                    _check_deadline(deadline)
+                    chunk = response.read1(min(65536, MAX_FILE + 1 - len(content)))
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+                _check_deadline(deadline)
+                if declared is not None and len(content) != declared:
+                    raise ConnectionError('Incomplete network response')
+                content = bytes(content)
     else:
         root = Path(base)
         if not root.is_absolute() or '://' in base:
@@ -205,6 +247,82 @@ def fetch_bytes(base, relative, expected=None):
     if expected and (len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']):
         raise ValueError('Source size/hash mismatch: ' + relative)
     return content
+
+
+class _GameStarted(Exception):
+    pass
+
+
+def _network_error(error):
+    # No proxy address, credentials, absolute file path or signed URL in status.
+    if isinstance(error, urllib.error.HTTPError):
+        return OSError('network: HTTP ' + str(error.code))
+    reason = getattr(error, 'reason', error)
+    if isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower():
+        return TimeoutError('network: timed out')
+    if isinstance(reason, ssl.SSLError) or 'tls' in str(reason).lower():
+        return OSError('network: TLS')
+    return OSError('network: disconnected')
+
+
+def _api_retry_at(error):
+    """Respect GitHub's wait hints without disabling the independent Raw feed."""
+    headers = error.headers or {}
+    if error.code != 429 and not (error.code == 403 and
+            (headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After'))):
+        return 0
+    now = time.time()
+    until = now + 60
+    for key, base in (('Retry-After', now), ('X-RateLimit-Reset', 0)):
+        if key == 'X-RateLimit-Reset' and headers.get('X-RateLimit-Remaining') != '0':
+            continue
+        delay = headers.get(key, '')
+        if isinstance(delay, str) and re.fullmatch('[0-9]{1,12}', delay):
+            until = max(until, base + int(delay) + 1)
+    return min(now + INTERVAL + 60, until)
+
+
+def _player_download(busy, state=None):
+    """Switch origins at most once per sync. Never retry an invalid publication."""
+    api = False
+    if state is None:
+        state = {}
+    until = state.get('apiRetryAt')
+    if type(until) not in (int, float) or not time.time() < until <= time.time() + INTERVAL + 60:
+        state.pop('apiRetryAt', None)
+    # The desktop terminates the helper at 100 s. Reserve time for validation
+    # and the atomic status write, even when the transport fails mid-release.
+    deadline = time.monotonic() + 75
+
+    def download(name, expected=None):
+        nonlocal api
+        while True:
+            if busy():
+                raise _GameStarted
+            if api and time.time() < state.get('apiRetryAt', 0):
+                raise OSError('network: API cooldown')
+            remaining = _check_deadline(deadline)
+            try:
+                return fetch_bytes(PLAYER_FEED, name, expected, api=api,
+                                   timeout=min(15, remaining), deadline=deadline)
+            except urllib.error.HTTPError as error:
+                error.close()
+                if api:
+                    retry = _api_retry_at(error)
+                    if retry:
+                        state['apiRetryAt'] = retry
+                # Preserve the 404-only legacy rule. Do not retry rate limits,
+                # access denials or bad requests on a different host.
+                if error.code == 404 and name == 'latest-v2.json':
+                    raise
+                if api or error.code not in (408, 500, 502, 503, 504):
+                    raise _network_error(error) from error
+            except (OSError, http.client.HTTPException) as error:
+                if api:
+                    raise _network_error(error) from error
+            api = True
+
+    return download
 
 
 def manifest_valid(latest, baseline, game_build=None):
@@ -321,8 +439,9 @@ def normalize(latest, raw, baseline, overview, catalog, game_build=None, *, reso
         if len(excluded) == len(augments):
             raise ValueError('No compatible observed augment identities')
         provenance['excludedAugments'] = len(excluded)
-        augments = {k: v for k, v in augments.items() if k not in excluded}
-        pairs = {k: {a: r for a, r in values.items() if a not in excluded} for k, values in pairs.items()}
+        if excluded:
+            augments = {k: v for k, v in augments.items() if k not in excluded}
+            pairs = {k: {a: r for a, r in values.items() if a not in excluded} for k, values in pairs.items()}
     wr = {'meta': provenance,
           'heroes': {k: {'name': r['name'], 'wr': r['win_rate'], 'games': r['games']} for k, r in heroes.items()},
           'augments': {k: {'name': r['name'], 'rarity': r['rarity']} for k, r in augments.items()},
@@ -354,11 +473,28 @@ def game_busy(output=OUT):
     """Conservative idle guard. Unknown/unreadable state defers activation."""
     try:
         state_path = output / 'states.jsonl'
-        if state_path.exists():
-            with state_path.open('rb') as stream:
-                stream.seek(max(0, state_path.stat().st_size - 16384))
-                state = json.loads(stream.read().splitlines()[-1])
-            if time.time() - state['wall'] < 30 and state.get('state') in ('champ_select', 'loading', 'waiting', 'in_game', 'death'):
+        try:
+            source = state_path.open('rb')
+        except FileNotFoundError:
+            source = None  # Standalone updater before the first desktop run.
+        if source is not None:
+            with source:
+                length = source.seek(0, 2)
+                start = max(0, length - 16384 - 1)
+                source.seek(start)
+                tail = source.read(length - start)
+            # Do not switch data on the strength of a torn idle record, or
+            # a valid-looking suffix whose start is outside the read window.
+            if len(tail) != length - start or not tail.endswith(b'\n'):
+                return True
+            boundary = tail.rfind(b'\n', 0, len(tail)-1)
+            if boundary < 0 and (start or len(tail) > 16384):
+                return True
+            state = json.loads(tail[boundary+1:])
+            if (not isinstance(state, dict) or not isinstance(state.get('state'), str)
+                    or type(state.get('wall')) not in (int, float) or not math.isfinite(state['wall'])):
+                return True
+            if time.time() - state['wall'] < 30 and state['state'] in ('champ_select', 'loading', 'waiting', 'in_game', 'death'):
                 return True
         if os.name == 'nt':
             import ctypes
@@ -388,17 +524,23 @@ def game_busy(output=OUT):
             finally:
                 kernel.CloseHandle(handle)
         return False
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError):
         return True
 
 
-def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
-    baseline = read(baseline_dir / 'winrate.json')
+def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None, *, _consume=False):
+    # Only run() transfers ownership of its temporary downloads. External
+    # publishers can reuse their input map, including on validation failure.
+    if not _consume:
+        raw_bytes = dict(raw_bytes)
+    # Only the embedded provenance is used below; do not retain all champion
+    # and augment rows alongside the downloaded batch.
+    baseline = {'meta': read(baseline_dir / 'winrate.json')['meta']}
     overview = read(baseline_dir / 'hero-overview.json')
     resources, images = None, {}
     if 'resources' in latest.get('knowledge_base', {}):
         import resource_update
-        resources, images = resource_update.decode(latest, raw_bytes.get(resource_update.FILE))
+        resources, images = resource_update.decode(latest, raw_bytes.pop(resource_update.FILE, None))
         catalog = resource_update.catalog(resources)
         reference = resources
     else:
@@ -406,11 +548,15 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
         reference = read(baseline_dir / 'game-reference.json')
     raw = {}
     for name in NAMES:
-        content = raw_bytes[name]; expected = latest['files'][name]
+        content = raw_bytes.pop(name); expected = latest['files'][name]
         if len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']:
             raise ValueError('Source integrity failed: ' + name)
         raw[name] = load_source(content)
+        del content
     wr, overview, rows = normalize(latest, raw, baseline, overview, catalog, game_build, resources=resources)
+    # The equipment projection and source audit need only the metadata.
+    source_meta = raw['meta.json']
+    del raw
     if resources is None:
         check_resources(wr['augments'], {str(c['id']): c for c in catalog if c.get('mode', 'normal') == 'normal'},
                         baseline_dir)
@@ -427,7 +573,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
                       identityScope=('published-resources' if resources is not None
                                      else 'knowledge-base-reviewed' if has_proof else 'local-catalog-only'))
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ImportError, RecursionError):
-        equipment = playbook_equipment.project(latest, raw_bytes, raw['meta.json'], wr,
+        equipment = playbook_equipment.project(latest, raw_bytes, source_meta, wr,
                                                baseline_dir.parent.parent / 'dist/assets/item')
         if equipment:
             wr['playbookEquipment'] = equipment
@@ -437,6 +583,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
         wr['reviewedPlaybooks'] = reviewed_playbooks.project(
             latest, raw_bytes.get(reviewed_playbooks.FILE), wr, baseline_dir)
         wr['meta']['reviewedPlaybooksSha256'] = reviewed_playbooks.digest(wr['reviewedPlaybooks'])
+    raw_bytes.clear()
     # Two revisions of the same source batch have no inherent order. Record
     # which embedded publication was present when this feed revision was verified.
     base_meta = baseline['meta']
@@ -457,7 +604,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
     folder.mkdir(parents=True, exist_ok=True)
     if (folder / 'descriptor.json').exists():
         try:
-            descriptor = read(folder / 'descriptor.json')
+            descriptor = read_pointer(folder / 'descriptor.json')
             saved_revision, _, _ = verified(descriptor, cache, baseline_dir)
             if saved_revision != revision:
                 raise ValueError('Mismatched cached publication path')
@@ -473,43 +620,98 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
                       patch=latest['patch'], window=latest['window'], files={}, validatedRows=rows)
     for name, data in images.items():
         atomic_bytes(folder / name, data)
+    images.clear()
     for name, value in zip(FILES, (wr, overview)):
         atomic(folder / name, value)
         content = (folder / name).read_bytes()
         descriptor['files'][name] = {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+    del wr, overview
     atomic(folder / 'source-manifest.json', latest)
-    atomic(folder / 'source-meta.json', raw['meta.json'])
+    atomic(folder / 'source-meta.json', source_meta)
     atomic(folder / 'descriptor.json', descriptor)
     verified(descriptor, cache, baseline_dir)
     return descriptor
 
 
-def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None):
+def _change_kind(current, incoming):
+    # Same sample time can still contain corrected statistics. Compare the pinned
+    # upstream files, not the wrapper revision which also covers resource review.
+    if any(current.get(key) != incoming.get(key) for key in ('patch', 'snapshotAt', 'sourceSeq')):
+        return 'snapshot'
+    left, right = current.get('sourceFiles'), incoming.get('sourceFiles')
+    if not all(isinstance(table, dict) and all(
+            isinstance(table.get(name), dict) and
+            re.fullmatch('[a-f0-9]{64}', str(table[name].get('sha256', '')))
+            for name in NAMES) for table in (left, right)):
+        return 'package'
+    return 'metadata' if all(left[k]['sha256'] == right[k]['sha256'] for k in NAMES) else 'revision'
+
+
+def _installed(cache, baseline_dir, *, embedded=None, fallback=False):
+    # A locked active publication permits a read-only fallback, never a downgrade.
+    for name in ('active.json', 'previous.json'):
+        try:
+            saved = read_pointer(cache / name)
+            revision, _, meta = verified(saved, cache, baseline_dir)
+            return revision, meta, saved, name
+        except (FileNotFoundError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        except OSError:
+            if not fallback:
+                raise
+    if embedded is None:
+        embedded = read(baseline_dir / 'winrate.json')['meta']
+    key = hashlib.sha256(json.dumps(embedded, sort_keys=True).encode()).hexdigest()
+    return key, embedded, None, 'embedded'
+
+
+def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None, *, report=None, staged=False):
     _, _, meta = verified(descriptor, cache, baseline_dir)
     if meta.get('dataChecks') != DATA_CHECKS:
         raise ValueError('Staged data needs revalidation before activation')
-    current = read(baseline_dir / 'winrate.json')['meta']
-    pointer = None
-    for name in ('active.json','previous.json'):
-        try:
-            saved = read(cache / name)
-            _, _, current = verified(saved, cache, baseline_dir)
-            pointer = saved;break
-        except (OSError, ValueError, KeyError, TypeError):pass
+    revision, current, pointer, _ = _installed(cache, baseline_dir)
     if older_snapshot(meta['patch'], meta['snapshotAt'], meta.get('sourceSeq', 0), current):
+        if staged:
+            return 'superseded'
         raise ValueError('Refusing an older snapshot')
     if (current.get('reviewedPlaybooksSha256') and not meta.get('reviewedPlaybooksSha256')
             and current.get('knowledgeBaseRevision') == meta.get('knowledgeBaseRevision')):
         raise ValueError('Same publication is missing its reviewed playbooks')
     if pointer and descriptor['revision'] == pointer['revision']:
         return 'current'
+    if staged:
+        # Same-batch revisions are unordered. Only an explicitly staged change
+        # from this exact base can replace it without checking the feed again.
+        descriptor = descriptor.copy()
+        origin = descriptor.pop('preparedAgainst', None)
+        if (meta['patch'] == current['patch'] and meta.get('sourceSeq') == current.get('sourceSeq')
+                and stamp(meta['snapshotAt']) == stamp(current['snapshotAt']) and origin != revision):
+            return 'superseded'
     if busy():
-        atomic(cache / 'pending.json', descriptor)
+        atomic(cache / 'pending.json', dict(descriptor, preparedAgainst=revision))
         return 'pending-idle'
+    change = _change_kind(current, meta)
+    previous = cache / 'previous.json'
     if pointer:
-        atomic(cache / 'previous.json', pointer)
+        try:
+            saved_previous = previous.read_bytes()
+        except FileNotFoundError:
+            saved_previous = None
+        atomic(previous, pointer)
     # One commit point publishes both tables. Never modify the active version files.
-    atomic(cache / 'active.json', descriptor)
+    try:
+        atomic(cache / 'active.json', descriptor)
+    except OSError:
+        # An open reader may permit verification but deny replacement on Windows.
+        # Restore the previous pointer while update.lock still excludes other writers.
+        if pointer:
+            if saved_previous is None:
+                previous.unlink(missing_ok=True)
+            else:
+                atomic_bytes(previous, saved_previous)
+        raise
+    if report is not None:
+        report['change'] = change
     with contextlib.suppress(OSError):
         (cache / 'pending.json').unlink()
     return 'updated'
@@ -529,9 +731,11 @@ _HISTORY_REASONS = {
 }
 _FAILURE_KINDS = (
     (('timed out', 'timeout'), '检查超时'),
+    (('network: tls',), '安全连接失败'),
+    (('network: http 403', 'network: http 429', 'network: api cooldown'), '请求受限'),
     (('older', 'downgrade'), '更新源版本较旧'),
     (('hash', 'digest', 'integrity', 'mismatch'), '数据校验失败'),
-    (('urlopen', 'connection', 'http error', 'network'), '网络连接失败'),
+    (('urlopen', 'connection', 'http error', 'network', 'tls', 'ssl', 'incompleteread'), '网络连接失败'),
     (('invalid', 'unsupported', 'incompatible'), '数据格式不兼容'),
 )
 
@@ -589,7 +793,11 @@ def _write_history(cache, status, record):
                     rows.append(inherited)
     if record:
         event = status
-        if status.get('state') == 'deferred-game':
+        # A pending release can be activated locally long after the actual
+        # network check. Date the event without overwriting the cloud timestamp.
+        if status.get('state') == 'deferred-game' or (
+                rows and rows[0]['state'] == 'pending-idle' and
+                status.get('state') in ('updated', 'current') and rows[0]['at'] == status.get('checkedAt')):
             event = dict(status, checkedAt=datetime.now(timezone.utc).isoformat())
         row = _history_row(event)
         if row and (not rows or row != rows[0]):
@@ -598,14 +806,25 @@ def _write_history(cache, status, record):
         atomic(path, {'rows': rows[:50]})
 
 
-def save_status(state,cache,baseline_dir,game_build, *, record=False):
-    meta=read(baseline_dir/'winrate.json')['meta']
-    for name in ('active.json','previous.json'):
-        try:
-            _,_,meta=verified(read(cache/name),cache,baseline_dir)
-            break
-        except (OSError,ValueError,KeyError,TypeError):pass
+def save_status(state,cache,baseline_dir,game_build, *, record=False, expected_revision=None):
+    revision, meta, _, source = _installed(cache, baseline_dir, fallback=True)
+    if state.get('state') in ('current', 'updated'):
+        # Check the actual readback before writing either success or history.
+        # Legacy checks lack a revision. Never migrate those from a fallback.
+        if expected_revision is None:
+            previous = state.get('installed')
+            matches = (isinstance(previous, dict) and
+                       all(previous.get(k) == meta.get(k) for k in ('patch','sourceSeq','snapshotAt')) and
+                       (previous.get('revision') == revision or
+                        ('revision' not in previous and source == 'active.json')))
+        else:
+            matches = expected_revision == revision
+        if not matches:
+            state.update(state='kept-previous', nextCheck=0, error='Installed snapshot differs from checked revision')
+    if state.get('state') != 'updated':
+        state.pop('change', None)
     state['installed']={k:meta.get(k) for k in ('patch','sourceSeq','snapshotAt','window','balanceScope')}
+    state['installed']['revision'] = revision
     coverage=statistics_coverage(meta,game_build)
     state['statisticsCoverage']=coverage
     event=regional_window_status(meta,baseline_dir)
@@ -621,12 +840,29 @@ def save_status(state,cache,baseline_dir,game_build, *, record=False):
     return state
 
 
+def _cached_status(cache):
+    # A malformed file or a wall-clock correction must not permanently disable
+    # checks. The actual installed data has independent, verified pointers.
+    try:
+        state = load_source((cache / 'status.json').read_bytes())
+        if not isinstance(state, dict):
+            return {}
+        due = state.get('nextCheck', 0)
+        if type(due) not in (int, float) or not 0 <= due <= time.time() + INTERVAL:
+            return {}
+        if state.get('state') not in ('current', 'updated', 'pending-idle', 'deferred-game', 'kept-previous'):
+            return {}
+        if state.get('state') == 'pending-idle' and not (cache / 'pending.json').exists():
+            state['nextCheck'] = 0
+        return state
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=False,
         prepare_only=False, game_build=None, feed=None):
     cache.mkdir(parents=True, exist_ok=True)
-    state = {}
-    with contextlib.suppress(OSError, ValueError):
-        state = read(cache / 'status.json')
+    state = _cached_status(cache)
     if game_build:
         from match_headliner import rule_pack
         modes=rule_pack(game_build,cache)
@@ -647,21 +883,52 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         state['channel'] = PLAYER_CHANNEL
     else:
         state.pop('channel', None)
+    activated = False
+    expected_revision = None
     if not prepare_only and (cache / 'pending.json').exists():
         try:
-            result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build)
-            state.update(state=result)
-            if result in ('updated', 'current'):
+            pending = read_pointer(cache / 'pending.json')
+            result = activate(pending, cache, baseline_dir, busy, game_build, report=state, staged=True)
+            if result in ('current', 'superseded'):
+                # Leftovers are not new activations. A delete-denying reader
+                # must not block the next due feed check or create extra events.
+                with contextlib.suppress(OSError):
+                    (cache / 'pending.json').unlink()
+                if state.get('state') == 'pending-idle':
+                    state['nextCheck'] = 0
+            elif result == 'updated':
+                state.update(state=result, error=None)
+                activated = True
+                expected_revision = pending['revision']
+                if build_changed:
+                    state['nextCheck'] = 0
+                else:
+                    state.setdefault('nextCheck', 0)
                 _retire_idle(cache, busy)
-        except (OSError, ValueError, KeyError, TypeError):
-            (cache / 'pending.json').unlink(missing_ok=True)
-    if not force and not build_changed and time.time() < state.get('nextCheck', 0):
-        return save_status(state,cache,baseline_dir,game_build)
+            else:
+                state.update(state=result, error=None)
+        except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            with contextlib.suppress(OSError):
+                (cache / 'pending.json').unlink(missing_ok=True)
+            state['nextCheck'] = 0
+        except OSError as error:
+            # Keep a staged publication on sharing violations and failed commits.
+            # The next idle attempt can activate it even without the feed.
+            state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
+                         nextCheck=time.time() + RETRY, error=str(error)[:300])
+            return save_status(state,cache,baseline_dir,game_build,record=True)
+    # A completed local activation stands on its own. A due network check runs
+    # on the next poll, and cannot relabel this commit as "kept previous".
+    if not force and (activated or (not build_changed and time.time() < state.get('nextCheck', 0))):
+        return save_status(state,cache,baseline_dir,game_build,record=activated,expected_revision=expected_revision)
     try:
         read_feed = download is None
         if read_feed:
             base = feed or player_feed()
-            download = lambda name, expected=None: fetch_bytes(base, name, expected)
+            if public_feed and base.startswith('https://'):
+                download = _player_download(busy, state)
+            else:
+                download = lambda name, expected=None: fetch_bytes(base, name, expected)
         latest = player_manifest(download) if read_feed else load_source(download('latest.json'))
         resource_info = None
         if 'resources' in latest.get('knowledge_base', {}):
@@ -674,14 +941,9 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                 raise ValueError('Invalid knowledge-base release revision')
             release_path = 'releases/' + revision + '/'
         state['upstream'] = {k:latest.get(k) for k in ('patch','seq','snapshot_at')}
-        baseline = read(baseline_dir / 'winrate.json')
+        baseline = {'meta': read(baseline_dir / 'winrate.json')['meta']}
         manifest_valid(latest, baseline, game_build)
-        current = baseline['meta']
-        for name in ('active.json','previous.json'):
-            try:
-                _, _, current = verified(read(cache / name), cache, baseline_dir)
-                break
-            except (OSError, ValueError, KeyError, TypeError):pass
+        expected_revision, current, _, _ = _installed(cache, baseline_dir, embedded=baseline['meta'])
         if older_snapshot(latest['patch'], latest['snapshot_at'], latest['seq'], current):
             raise ValueError('Upstream snapshot is older; keeping installed data')
         if current.get('resourcesSha256') and not resource_info:
@@ -692,7 +954,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         else:
             raw = {}
             for name in NAMES:
-                if (not read_feed or base.startswith('https://')) and busy():
+                if not public_feed and (not read_feed or base.startswith('https://')) and busy():
                     state.update(state='deferred-game', nextCheck=0, error=None)
                     return save_status(state, cache, baseline_dir, game_build, record=True)
                 raw[name] = download(release_path + latest['path'] + '/' + name, latest['files'][name])
@@ -700,6 +962,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             if public_feed and not resource_info and len(equipment) != len(playbook_equipment.TABLES):
                 raise ValueError('Incomplete equipment data in GitHub release')
             raw.update(equipment)
+            del equipment
             info = reviewed_playbooks.descriptor(latest)
             if public_feed and not resource_info and not info:
                 raise ValueError('Missing reviewed guides in GitHub release')
@@ -713,16 +976,19 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                 raw[resource_update.FILE] = download(release_path + resource_update.FILE, resource_info)
             if info:
                 raw[reviewed_playbooks.FILE] = download(release_path + reviewed_playbooks.FILE, info)
-            descriptor = publish(latest, raw, cache, baseline_dir, game_build)
-            result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build)
+            descriptor = publish(latest, raw, cache, baseline_dir, game_build, _consume=True)
+            expected_revision = descriptor['revision']
+            result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build, report=state)
         if result in ('updated', 'current') and not prepare_only:
             _retire_idle(cache, busy)
         state.update(state=result, checkedAt=datetime.now(timezone.utc).isoformat(), nextCheck=time.time() + INTERVAL,
                      snapshotAt=latest['snapshot_at'], sourceSeq=latest['seq'], window=latest['window'], error=None)
+    except _GameStarted:
+        state.update(state='deferred-game', nextCheck=0, error=None)
     except Exception as error:
         state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
                      nextCheck=time.time() + RETRY, error=str(error)[:300])
-    return save_status(state,cache,baseline_dir,game_build,record=True)
+    return save_status(state,cache,baseline_dir,game_build,record=True,expected_revision=expected_revision)
 
 
 def main():
@@ -737,11 +1003,16 @@ def main():
     import msvcrt
     args.cache.mkdir(parents=True, exist_ok=True)
     with (args.cache / 'update.lock').open('a+b') as lock:
-        lock.seek(0); lock.write(b'0'); lock.flush(); lock.seek(0)
+        if lock.tell() == 0:
+            lock.write(b'0')
+            lock.flush()
+        lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return 0
+            # The desktop must not display another process's previous success
+            # as this invocation's result. It retries an occupied lock later.
+            return LOCK_BUSY
         result = run(args.cache, args.baseline, force=args.force, prepare_only=args.prepare_only,
                      game_build=installed_game_build(), feed=args.feed)
         print(json.dumps(result, ensure_ascii=False))

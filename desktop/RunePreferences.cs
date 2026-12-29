@@ -9,6 +9,9 @@ internal sealed partial class LeagueSkin {
     internal Button NavLibrary, NavDatabase, NavSettings, NavRanked, NavRankedSettings, NavRankedLedger, NavRankedPreview, NavCardLayoutsTab, ButtonForData;
     internal Button QuickRankedSettings, QuickRankedPreview, QuickAramDatabase, QuickAramSettings;
     internal Button RankedClearLedger, RankedSyncNow, RankedLedgerRefresh, CleanOldCacheButton;
+    internal Button UpdaterSaveConfigButton, UpdaterClearTokenButton, UpdaterCheckButton, UpdaterDownloadButton, UpdaterRestartButton;
+    internal TextBox UpdaterRepoBox;
+    internal PasswordBox UpdaterTokenBox;
     internal Button PreviewRankedBp, PreviewRankedLoading, PreviewRankedIngame, PreviewRankedStop;
     internal Button RestartAsAdmin, RankedRestartAsAdmin;
     internal Action<Action<ShortcutSettings>> ChangePreference;
@@ -65,6 +68,12 @@ internal sealed partial class LeagueSkin {
         QuickAramDatabase=Button("QuickAramDatabase"); QuickAramSettings=Button("QuickAramSettings");
         RankedClearLedger=Button("RankedClearLedger"); RankedSyncNow=Button("RankedSyncNow");
         RankedLedgerRefresh=Button("RankedLedgerRefresh"); CleanOldCacheButton=Button("CleanOldCacheButton");
+        UpdaterSaveConfigButton=Button("UpdaterSaveConfigButton"); UpdaterClearTokenButton=Button("UpdaterClearTokenButton");
+        UpdaterCheckButton=Button("UpdaterCheckButton"); UpdaterDownloadButton=Button("UpdaterDownloadButton");
+        UpdaterRestartButton=Button("UpdaterRestartButton");
+        UpdaterRepoBox=(TextBox)Element("UpdaterRepoBox");
+        UpdaterTokenBox=(PasswordBox)Element("UpdaterTokenBox");
+        UpdaterTokenBox.PasswordChanged+=delegate { UpdateUpdaterTokenHintVisibility(); };
         PreviewRankedBp=Button("PreviewRankedBp"); PreviewRankedLoading=Button("PreviewRankedLoading");
         PreviewRankedIngame=Button("PreviewRankedIngame"); PreviewRankedStop=Button("PreviewRankedStop");
         RestartAsAdmin=Button("RestartAsAdmin"); RankedRestartAsAdmin=Button("RankedRestartAsAdmin");
@@ -339,6 +348,64 @@ internal sealed partial class LeagueSkin {
         }
         CleanOldCacheButton.IsEnabled = !busy;
         CleanOldCacheButton.Content = busy ? "正在清理…" : "清理旧版缓存";
+    }
+    void UpdateUpdaterTokenHintVisibility() {
+        var hint = Element("UpdaterTokenHint");
+        if (hint != null && UpdaterTokenBox != null)
+            hint.Visibility = String.IsNullOrEmpty(UpdaterTokenBox.Password) ? Visibility.Visible : Visibility.Collapsed;
+    }
+    internal void SetUpdaterConfigState(string repo, bool hasSavedToken, bool clearInput = false) {
+        if (UpdaterRepoBox != null && !String.IsNullOrWhiteSpace(repo))
+            UpdaterRepoBox.Text = repo;
+        if (clearInput && UpdaterTokenBox != null)
+            UpdaterTokenBox.Clear();
+        var badge = Text("UpdaterTokenBadge");
+        badge.Text = hasSavedToken ? "已加密保存" : "未配置口令";
+        badge.View.Foreground = Brush(hasSavedToken ? "#4CD8C8" : "#9E988C");
+        var shell = Element("UpdaterTokenBadgeShell") as Border;
+        if (shell != null) {
+            shell.Background = Brush(hasSavedToken ? "#0B191A" : "#0E1117");
+            shell.BorderBrush = Brush(hasSavedToken ? "#1C4043" : "#262A34");
+        }
+        var hint = Text("UpdaterTokenHint");
+        hint.Text = hasSavedToken ? "已加密保存（留空保持不变）" : "输入私有访问口令（仅本机加密保存）";
+        UpdaterClearTokenButton.IsEnabled = hasSavedToken;
+        UpdateUpdaterTokenHintVisibility();
+    }
+    internal void SetUpdaterStatus(string message, bool isError = false, bool highlight = false,
+                                   bool busyCheck = false, bool busyDownload = false,
+                                   bool canDownload = false, bool canRestart = false, bool restartBlockedInMatch = false) {
+        var label = Text("UpdaterStatusText");
+        label.Text = String.IsNullOrWhiteSpace(message) ? "配置私有口令后可一键检查、下载并校验新版。" : message;
+        label.View.Foreground = Brush(isError ? "#E49D8A" : highlight ? "#4CD8C8" : restartBlockedInMatch ? "#E2B96F" : "#D4CEBF");
+        UpdaterCheckButton.IsEnabled = !busyCheck && !busyDownload;
+        UpdaterCheckButton.Content = busyCheck ? "检查中…" : "检查更新";
+        UpdaterSaveConfigButton.IsEnabled = !busyDownload;
+        UpdaterDownloadButton.Visibility = canDownload || busyDownload ? Visibility.Visible : Visibility.Collapsed;
+        UpdaterDownloadButton.IsEnabled = canDownload && !busyDownload && !busyCheck;
+        UpdaterDownloadButton.Content = busyDownload ? "下载校验中…" : "下载并更新";
+        UpdaterRestartButton.Visibility = canRestart || restartBlockedInMatch ? Visibility.Visible : Visibility.Collapsed;
+        UpdaterRestartButton.IsEnabled = canRestart && !restartBlockedInMatch && !busyDownload;
+        if (!busyDownload) VisibleIf("UpdaterProgressRow", false);
+    }
+    internal void SetUpdaterProgress(long bytesRead, long totalBytes) {
+        VisibleIf("UpdaterProgressRow", true);
+        var bar = (ProgressBar)Element("UpdaterProgressBar");
+        var pctText = Text("UpdaterProgressPercent");
+        if (totalBytes > 0) {
+            double pct = Math.Max(0.0, Math.Min(100.0, bytesRead * 100.0 / totalBytes));
+            bar.IsIndeterminate = false;
+            bar.Value = pct;
+            double curMb = bytesRead / (1024.0 * 1024.0);
+            double totMb = totalBytes / (1024.0 * 1024.0);
+            pctText.Text = Math.Round(pct).ToString("0", System.Globalization.CultureInfo.InvariantCulture)
+                + "% · " + curMb.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture)
+                + "/" + totMb.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture) + " MB";
+        } else {
+            bar.IsIndeterminate = true;
+            double curMb = bytesRead / (1024.0 * 1024.0);
+            pctText.Text = curMb.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture) + " MB";
+        }
     }
     internal void ShowRankedLedgerDashboard(RankedLedgerDashboard data, string error=null) {
         var emptyPanel = Element("RankedLedgerEmptyState");

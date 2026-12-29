@@ -59,7 +59,6 @@ def is_ranked_addition(name):
         or bool(RANKED_PERK_ICON_PATTERN.fullmatch(name))
         or bool(RANKED_SPELL_ICON_PATTERN.fullmatch(name))
     )
-APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
 CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
       'StandaloneBundle', 'LeagueAutoStart', 'LeagueClientBinding', 'LeagueLinkSetup',
@@ -178,7 +177,8 @@ def compile_desktop(work, version):
     framework = system / 'Microsoft.NET/Framework64/v4.0.30319'
     metadata = system / 'System32/WinMetadata'
     references = ['System.Web.Extensions.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
-                  'System.Runtime.Serialization.dll', 'System.Xaml.dll', 'System.IO.Compression.dll']
+                  'System.Runtime.Serialization.dll', 'System.Xaml.dll', 'System.IO.Compression.dll',
+                  'System.Security.dll']
     references.extend(str(framework / 'WPF' / (x + '.dll')) for x in
                       ('WindowsBase', 'PresentationCore', 'PresentationFramework', 'WindowsFormsIntegration'))
     references.append(str(framework / 'System.Runtime.dll'))
@@ -193,14 +193,11 @@ def compile_desktop(work, version):
         f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0")]\n',
         encoding='utf-8-sig')
     target = work / f'HextechAssistant-{version}.exe'
-    endpoint = work / 'assistant-update-url.txt'
-    endpoint.write_text(APP_VERSION_URL, encoding='utf-8')
     command = [str(framework / 'csc.exe'), '/nologo', '/nowarn:0649', '/target:winexe',
                '/platform:x64', '/codepage:65001', '/optimize+',
                '/win32manifest:' + str(DESKTOP / 'DesktopApp.manifest'),
                '/win32icon:' + str(work / 'logo.ico'), '/out:' + str(target)]
-    for file, alias in ((endpoint, 'Rune.assistant.update'),
-                        (work / 'payload.zip', 'Rune.payload.zip'), (work / 'payload.id', 'Rune.payload.id'),
+    for file, alias in ((work / 'payload.zip', 'Rune.payload.zip'), (work / 'payload.id', 'Rune.payload.id'),
                         (helper, 'Rune.league.link'), (DESKTOP / 'RuneSkin.xaml', 'Rune.skin.xaml'),
                         (DESKTOP / 'RuneTray.xaml', 'Rune.tray.xaml')):
         command.append(f'/resource:{file},{alias}')

@@ -8,6 +8,7 @@ from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 
+from data_integrity import load_source
 from runtime_paths import HERE, PROBE
 
 DATA = HERE.parent / 'data'
@@ -20,6 +21,21 @@ _pointer_state = None
 
 def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def read_pointer(path):
+    # A duplicate key must not silently select another cached publication.
+    doc = load_source(Path(path).read_text(encoding='utf-8'))
+    # Match the JS reader's structural limit before serialising a cache key.
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > 128:
+                raise ValueError('Excessive snapshot pointer nesting')
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return doc
 
 
 def stamp(value):
@@ -121,7 +137,7 @@ def regional_window_status(meta, directory=DATA, now=None):
     return dict(event, active=active, sampleScope=scope, sampleGap=scope!=expected)
 
 
-def verified(pointer, cache=CACHE, baseline=DATA):
+def verified(pointer, cache=CACHE, baseline=DATA, *, _catalog=None):
     if not isinstance(pointer, dict):
         raise ValueError('Invalid snapshot descriptor')
     revision = pointer['revision']
@@ -202,10 +218,13 @@ def verified(pointer, cache=CACHE, baseline=DATA):
     overview = read(paths['hero-overview.json'])
     if any(overview['meta'][k] != meta[k] for k in ('patch', 'snapshotAt', 'sourceSeq')):
         raise ValueError('Hero and augment snapshots differ')
+    # Only hand out references after ALL validation has succeeded, including the overview.
+    if _catalog is not None and pointer['format'] == 2:
+        _catalog.update(extra)
     return revision, paths, meta
 
 
-def resolve(force=False):
+def resolve(force=False, *, _catalog=None):
     global _resolved, _checked, _pointer_state
     now = time.monotonic()
     if not force and _resolved is not None and now - _checked < 2:
@@ -219,19 +238,25 @@ def resolve(force=False):
     if not force and _resolved is not None and state==_pointer_state:return _resolved
     _pointer_state=state
     try:
-        pointer = read(CACHE / 'active.json')
+        pointer = read_pointer(CACHE / 'active.json')
         # Hash only on a changed pointer, not on the render loop.
         signature = json.dumps(pointer, sort_keys=True)
         if not force and _resolved is not None and _resolved[0] == signature:
             return _resolved
-        revision, paths, meta = verified(pointer,CACHE,DATA)
+        revision, paths, meta = verified(pointer,CACHE,DATA,_catalog=_catalog)
         _resolved = (signature, revision, paths, meta)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        # A sharing violation can clear without touching either pointer. Retry
+        # on the next normal poll instead of pinning the fallback indefinitely.
+        if isinstance(error, OSError) and not isinstance(error, FileNotFoundError):
+            _pointer_state = None
         try:
-            pointer = read(CACHE / 'previous.json')
-            revision, paths, meta = verified(pointer,CACHE,DATA)
+            pointer = read_pointer(CACHE / 'previous.json')
+            revision, paths, meta = verified(pointer,CACHE,DATA,_catalog=_catalog)
             _resolved = ('previous:' + revision, revision, paths, meta)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as previous_error:
+            if isinstance(previous_error, OSError) and not isinstance(previous_error, FileNotFoundError):
+                _pointer_state = None
             paths = {name: DATA / name for name in FILES}
             meta = read(paths['winrate.json'])['meta']
             _resolved = ('embedded', 'embedded:' + meta['snapshotAt'], paths, meta)
@@ -254,6 +279,19 @@ def _resources(rev, path):
 def resources():
     _, rev, paths, meta = resolve()
     return _resources(rev, paths['winrate.json']) if meta.get('resourcesSha256') else {}
+
+
+def worker_catalog(section, previous):
+    """One-shot input to a worker's own index. Don't pin the full icon and item catalog."""
+    catalog = {}
+    _, rev, paths, meta = resolve(_catalog=catalog)
+    if rev == previous or not meta.get('resourcesSha256'):
+        return rev, None
+    # Another consumer may already have resolved this revision. In that case
+    # read it once for this index, keeping the same revision and path together.
+    if not catalog:
+        catalog = read(paths['winrate.json'])['resources']
+    return rev, catalog.get(section)
 
 
 def asset_path(kind, ident):

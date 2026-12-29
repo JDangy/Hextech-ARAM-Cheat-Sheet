@@ -780,6 +780,13 @@ internal sealed class AssistantWindow : Form {
     bool updatingData;
     bool checkingVersion, manualVersionCheck;
     Version pendingRelease;
+    AssistantUpdate.ReleaseInfo latestPrivateRelease;
+    AssistantUpdate.DownloadResult stagedPrivateUpdate;
+    bool downloadingUpdate;
+    bool updaterInMatchState;
+    string lastUpdaterMessage;
+    bool lastUpdaterIsError;
+    bool lastUpdaterHighlight;
     DateTime nextDataCheck=DateTime.MinValue;
     DateTime nextFrameCheck = DateTime.MinValue;
     DateTime nextWindowModeCheck, nextConfigLookup;
@@ -825,6 +832,12 @@ internal sealed class AssistantWindow : Form {
         skin.Minimize.Click += delegate { HideToTray(); };
         skin.Close.Click += delegate { HideToTray(); };
         skin.CheckAppUpdate.Click += delegate { CheckVersion(true); };
+        skin.OpenReleaseAction.Click += delegate { OpenUpdaterPanel(true); };
+        skin.UpdaterSaveConfigButton.Click += delegate { SaveUpdaterConfig(); };
+        skin.UpdaterClearTokenButton.Click += delegate { ClearUpdaterToken(); };
+        skin.UpdaterCheckButton.Click += delegate { CheckVersion(true); };
+        skin.UpdaterDownloadButton.Click += async delegate { await DownloadPrivateUpdateAsync(); };
+        skin.UpdaterRestartButton.Click += delegate { ApplyStagedUpdateAndRestart(); };
         skin.NavStatus.Click += delegate { nextConfigLookup = nextWindowModeCheck = DateTime.MinValue; };
         Activated += delegate {
             nextWindowModeCheck = DateTime.MinValue;
@@ -883,6 +896,7 @@ internal sealed class AssistantWindow : Form {
         skin.NavAutoLaunch.Click += async delegate {
            
             skin.ShowPage("autolaunch");
+            RefreshUpdaterPanelState();
             await Task.WhenAll(UpdateAutoLaunch(null), RefreshCacheCleanerSummaryAsync());
         };
         skin.AutoLaunchToggle.Click += async delegate { await UpdateAutoLaunch(skin.AutoLaunchToggle.IsChecked == true); };
@@ -926,6 +940,7 @@ internal sealed class AssistantWindow : Form {
             if (!closing && running) RefreshHealth();
             else if (!closing) UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
             if (!closing && !exitRequested) RefreshReleaseNotice();
+            if (!closing && !exitRequested) RefreshStagedUpdateMatchGuard();
             if (!closing && Visible && WindowState == FormWindowState.Normal && skin.CurrentPage=="status")
                 RefreshWindowMode();
             if (!preview && !closing && (rankedSyncActive || (Visible && skin.CurrentPage == "ranked-preview")))
@@ -955,6 +970,7 @@ internal sealed class AssistantWindow : Form {
         };
         SetScreen("checking"); Arrange();
         RefreshDataLabel(null);
+        RefreshUpdaterPanelState();
         var initSettings = ReadShortcutSettings();
         rankedLedgerEnabled = initSettings.rankedLedger;
         rankedCustomPracticeEnabled = initSettings.rankedCustomPractice;
@@ -975,22 +991,218 @@ internal sealed class AssistantWindow : Form {
     }
     // Both startup paths run on the UI thread. A manual click while the startup
     // request is pending asks for its result without starting a second request.
+    bool IsMatchActiveForUpdate() {
+        if (gamePresent || dataUpdateBlocked) return true;
+        double now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+        double startedUnix = startedAt == DateTime.MinValue ? 0 : (startedAt - new DateTime(1970, 1, 1)).TotalSeconds;
+        return AssistantUpdate.IsMatchActive(false, Path.Combine(Program.Output, "states.jsonl"), now, startedUnix);
+    }
+    void RefreshUpdaterPanelState(bool clearTokenBox = false) {
+        if (closing || IsDisposed) return;
+        var cfg = AssistantUpdate.LoadConfig();
+        bool hasToken = cfg.HasProtectedToken && !String.IsNullOrWhiteSpace(cfg.ReadToken());
+        skin.SetUpdaterConfigState(cfg.EffectiveRepo, hasToken, clearTokenBox);
+        bool inMatch = IsMatchActiveForUpdate();
+        updaterInMatchState = inMatch;
+        bool hasStaged = stagedPrivateUpdate != null && stagedPrivateUpdate.Succeeded;
+        bool hasAvailable = latestPrivateRelease != null && latestPrivateRelease.Version != null;
+        string msg = lastUpdaterMessage;
+        bool isErr = lastUpdaterIsError;
+        bool hi = lastUpdaterHighlight;
+        if (hasStaged) {
+            msg = inMatch
+                ? ("新版 " + stagedPrivateUpdate.Version + " 已校验就绪 · 对局中已暂缓，局外点击「重启并更新」")
+                : ("新版 " + stagedPrivateUpdate.Version + " 已校验就绪，点击「重启并更新」完成升级");
+            isErr = false;
+            hi = !inMatch;
+        } else if (String.IsNullOrWhiteSpace(msg)) {
+            msg = hasToken
+                ? ("当前版本 " + (skin.VersionLabel ?? "预览版") + " · 已配置私有口令，可随时检查更新")
+                : "配置私有口令后可一键检查、下载并校验新版。";
+            isErr = false;
+            hi = false;
+        }
+        skin.SetUpdaterStatus(msg, isErr, hi, checkingVersion, downloadingUpdate,
+            !hasStaged && hasAvailable, hasStaged && !inMatch, hasStaged && inMatch);
+    }
+    void RefreshStagedUpdateMatchGuard() {
+        if (stagedPrivateUpdate == null || !stagedPrivateUpdate.Succeeded) return;
+        bool inMatch = IsMatchActiveForUpdate();
+        if (inMatch != updaterInMatchState) RefreshUpdaterPanelState();
+    }
+    void SaveUpdaterConfig() {
+        if (preview || closing || downloadingUpdate) return;
+        string repo = skin.UpdaterRepoBox.Text;
+        string newToken = skin.UpdaterTokenBox.Password;
+        try {
+            var saved = AssistantUpdate.SaveConfig(repo, newToken, true, true);
+            bool hasToken = saved.HasProtectedToken && !String.IsNullOrWhiteSpace(saved.ReadToken());
+            lastUpdaterMessage = hasToken ? "配置已加密保存，点击「检查更新」验证连接。" : "仓库地址已保存，请填入私有口令后检查更新。";
+            lastUpdaterIsError = false;
+            lastUpdaterHighlight = hasToken;
+            Program.Log("assistant updater config saved: repo=" + saved.EffectiveRepo + " hasToken=" + hasToken);
+            RefreshUpdaterPanelState(true);
+        } catch (ArgumentException ex) {
+            lastUpdaterMessage = ex.Message;
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState(false);
+        } catch (Exception ex) {
+            Program.Log("assistant updater config save failed: " + ex.GetType().Name);
+            lastUpdaterMessage = "保存配置失败，请稍后重试。";
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState(false);
+        }
+    }
+    void ClearUpdaterToken() {
+        if (preview || closing || downloadingUpdate) return;
+        try {
+            AssistantUpdate.ClearToken();
+            latestPrivateRelease = null;
+            pendingRelease = null;
+            lastUpdaterMessage = "已清除本机保存的私有口令。";
+            lastUpdaterIsError = false;
+            lastUpdaterHighlight = false;
+            skin.ShowVersionResult(new AssistantUpdate.Result(""), false, false);
+            Program.Log("assistant updater token cleared");
+            RefreshUpdaterPanelState(true);
+        } catch (Exception ex) {
+            Program.Log("assistant updater token clear failed: " + ex.GetType().Name);
+            lastUpdaterMessage = "清除口令失败，请稍后重试。";
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState(false);
+        }
+    }
+    async void OpenUpdaterPanel(bool autoStartDownload) {
+        if (closing || IsDisposed) return;
+        RestoreWindow();
+        skin.ShowPage("autolaunch");
+        RefreshUpdaterPanelState();
+        if (autoStartDownload && stagedPrivateUpdate == null && latestPrivateRelease != null && !downloadingUpdate) {
+            await DownloadPrivateUpdateAsync();
+        }
+    }
     async void CheckVersion(bool manual) {
         if (closing || exitRequested || IsDisposed) return;
         if (manual) {
             manualVersionCheck = true;
             skin.BeginVersionCheck();
+            lastUpdaterMessage = "正在检查私有更新…";
+            lastUpdaterIsError = false;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
         }
         if (checkingVersion) return;
         checkingVersion = true;
         string label = skin.VersionLabel;
-        var result = await Task.Run(() => AssistantUpdate.Inspect(label));
+        bool isManual = manualVersionCheck;
+        var result = await Task.Run(() => AssistantUpdate.Inspect(label, isManual));
         checkingVersion = false;
         if (closing || exitRequested || IsDisposed) return;
+        if (result.SkippedNoToken && !manualVersionCheck) {
+            manualVersionCheck = false;
+            RefreshUpdaterPanelState();
+            return;
+        }
         Program.Log("assistant update " + (manualVersionCheck ? "manual" : "startup") + " " + label + " | " + result.Message);
-        skin.ShowVersionResult(result, manualVersionCheck);
+        if (result.Available != null && result.Release != null) {
+            latestPrivateRelease = result.Release;
+            if (stagedPrivateUpdate != null && stagedPrivateUpdate.Version != result.Available)
+                stagedPrivateUpdate = null;
+        } else if (!result.IsError && !result.NeedsToken) {
+            latestPrivateRelease = null;
+        }
+        bool stagedReady = stagedPrivateUpdate != null && stagedPrivateUpdate.Succeeded
+            && result.Available != null && stagedPrivateUpdate.Version == result.Available;
+        skin.ShowVersionResult(result, manualVersionCheck, stagedReady);
+        lastUpdaterMessage = result.Message;
+        lastUpdaterIsError = result.IsError || result.NeedsToken;
+        lastUpdaterHighlight = !result.IsError && !result.NeedsToken && result.Available != null;
+        RefreshUpdaterPanelState();
         pendingRelease = manualVersionCheck ? null : result.Available;
         manualVersionCheck = false;
+    }
+    async Task DownloadPrivateUpdateAsync() {
+        if (preview || closing || exitRequested || downloadingUpdate) return;
+        if (latestPrivateRelease == null) {
+            CheckVersion(true);
+            return;
+        }
+        var cfg = AssistantUpdate.LoadConfig();
+        string token = cfg.ReadToken();
+        if (String.IsNullOrWhiteSpace(token)) {
+            lastUpdaterMessage = AssistantUpdate.MissingTokenPrompt;
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
+            return;
+        }
+        downloadingUpdate = true;
+        lastUpdaterMessage = "正在下载并校验新版 " + latestPrivateRelease.Version + "…";
+        lastUpdaterIsError = false;
+        lastUpdaterHighlight = false;
+        RefreshUpdaterPanelState();
+        skin.SetUpdaterProgress(0, latestPrivateRelease.ExeAsset != null ? latestPrivateRelease.ExeAsset.Size : 0);
+        var release = latestPrivateRelease;
+        Action<long, long> onProgress = delegate(long readBytes, long totalBytes) {
+            if (closing || IsDisposed) return;
+            try {
+                BeginInvoke((MethodInvoker)delegate {
+                    if (!closing && !IsDisposed && downloadingUpdate)
+                        skin.SetUpdaterProgress(readBytes, totalBytes);
+                });
+            } catch (InvalidOperationException) { }
+        };
+        var dl = await Task.Run(() => AssistantUpdate.DownloadAndVerify(release, token, null, onProgress));
+        downloadingUpdate = false;
+        if (closing || exitRequested || IsDisposed) return;
+        Program.Log("assistant update download " + release.Version + " | ok=" + dl.Succeeded + " | " + dl.Message);
+        if (dl.Succeeded) {
+            stagedPrivateUpdate = dl;
+            skin.ShowVersionResult(new AssistantUpdate.Result(dl.Message, dl.Version, release), false, true);
+        } else {
+            lastUpdaterMessage = dl.Message;
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+        }
+        RefreshUpdaterPanelState();
+    }
+    void ApplyStagedUpdateAndRestart() {
+        if (preview || closing || exitRequested || downloadingUpdate) return;
+        if (stagedPrivateUpdate == null || !stagedPrivateUpdate.Succeeded) return;
+        if (IsMatchActiveForUpdate()) {
+            RefreshUpdaterPanelState();
+            return;
+        }
+        string verifiedSha;
+        if (!AssistantUpdate.VerifyFileIntegrity(stagedPrivateUpdate.FilePath, 0, stagedPrivateUpdate.Sha256, out verifiedSha)) {
+            stagedPrivateUpdate = null;
+            lastUpdaterMessage = "安装文件校验失效，请重新下载。";
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
+            return;
+        }
+        try {
+            var info = new ProcessStartInfo(stagedPrivateUpdate.FilePath) {
+                WorkingDirectory = Path.GetDirectoryName(stagedPrivateUpdate.FilePath),
+                UseShellExecute = false
+            };
+            using (var next = Process.Start(info)) {
+                if (next == null) throw new IOException("未能启动新版程序");
+            }
+            Program.Log("assistant update handover: launched " + stagedPrivateUpdate.Version);
+            exitRequested = true;
+            Close();
+        } catch (Exception ex) {
+            Program.Log("assistant update handover failed: " + ex.Message);
+            lastUpdaterMessage = "无法启动新版安装包，请稍后重试。";
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
+        }
     }
     void RefreshReleaseNotice() {
         if (gamePresent || dataUpdateBlocked || (clientPresent && (busy || (running && screen != "ready")))) {
@@ -998,7 +1210,7 @@ internal sealed class AssistantWindow : Form {
             return;
         }
         if (pendingRelease == null || StartupNotification.IsShowing) return;
-        StartupNotification.NotifyRelease(this, pendingRelease, skin.VisitRelease);
+        StartupNotification.NotifyRelease(this, pendingRelease, delegate { OpenUpdaterPanel(false); });
         pendingRelease = null;
     }
     internal void OnClientExited() {
@@ -1748,6 +1960,7 @@ internal sealed class AssistantWindow : Form {
             var result=await Task.Run(delegate {
                 using(var process=job.Start(Program.PythonCommand("data_update.py",""))) {
                     int exitCode=WaitForDataUpdate(process);
+                    if(exitCode==75) return null;
                     var status=Program.ReadJson<DataUpdateStatus>(Path.Combine(Program.Profile,@"data-updates-v2\status.json"));
                     if(status==null || (exitCode!=0 && !(exitCode==1 && status.state=="kept-previous")))
                         throw new IOException("未取得本次数据检查结果");
@@ -1755,6 +1968,10 @@ internal sealed class AssistantWindow : Form {
                 }
             });
             if(closing||IsDisposed)return;
+            if(result==null) {
+                nextDataCheck=DateTime.UtcNow.AddMinutes(1);
+                return;
+            }
             double now=(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds;
             nextDataCheck=DateTime.UtcNow.AddSeconds(result.state=="pending-idle"||result.state=="deferred-game"?60:Math.Max(60,Math.Min(900,result.nextCheck-now)));
             RefreshDataLabel(result);
@@ -1868,6 +2085,8 @@ internal sealed class AssistantWindow : Form {
         finally {
             // Covers a supervisor crash leaving descendants alive, too.
             job.Terminate();
+            perfJob.Terminate();
+            if (perfWorker != null) { perfWorker.Dispose(); perfWorker = null; }
             if (supervisor != null) { supervisor.Dispose(); supervisor = null; }
         }
         }
@@ -2092,10 +2311,11 @@ internal sealed class AssistantWindow : Form {
             await Task.Delay(30000);
             if (preview || closing || IsDisposed) return;
             var res = await Task.Run(() => CacheCleaner.CleanDefault());
+            int removedInstallers = await Task.Run(() => AssistantUpdate.CleanupOldUpdates(skin.VersionLabel));
             Program.Log(String.Format(
                 System.Globalization.CultureInfo.InvariantCulture,
-                "cache cleaner auto: removed={0} freed={1:0.1}MB skipped={2}",
-                res.RemovedDirs, res.FreedBytes / (1024.0 * 1024.0), res.SkippedDirs));
+                "cache cleaner auto: removed={0} freed={1:0.1}MB skipped={2} oldUpdates={3}",
+                res.RemovedDirs, res.FreedBytes / (1024.0 * 1024.0), res.SkippedDirs, removedInstallers));
             if (!closing && !IsDisposed && skin.CurrentPage == "autolaunch") {
                 await RefreshCacheCleanerSummaryAsync();
             }

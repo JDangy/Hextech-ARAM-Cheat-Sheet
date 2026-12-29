@@ -200,8 +200,11 @@ def _protected(cache):
                 raise
             continue
         doc = _snapshot_json(path)
+        descriptor = dict(doc)
+        if name == 'pending' and 'preparedAgainst' in descriptor:
+            require(SHA256.fullmatch(descriptor.pop('preparedAgainst')), 'invalid staging base')
         require(SHA256.fullmatch(doc['revision'])
-                and doc == _snapshot_descriptor(cache / 'versions' / doc['revision']),
+                and descriptor == _snapshot_descriptor(cache / 'versions' / doc['revision']),
                 'cache pointer mismatch')
         pointers[name] = doc
     return pointers

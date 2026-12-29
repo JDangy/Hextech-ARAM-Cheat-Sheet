@@ -1,107 +1,826 @@
 using System;
 using System.IO;
 using System.Net;
-using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 
-// This is a read-only version check. The statistics feed has a separate lifecycle.
+// Private GitHub Release auto-updater (Scheme A):
+// - Encrypted local token via Windows DPAPI (CurrentUser), never plaintext on disk or logs.
+// - Two-step private asset download: Authorization is NEVER sent to redirect targets.
+// - Mandatory SHA256SUMS.txt + PE header verification (no skip switch).
+// - In-match protection: never interrupts or restarts during active matches.
 internal static class AssistantUpdate {
-    [DataContract]
-    sealed class Release {
-        [DataMember(Name="version", IsRequired=true)] public string Version;
-    }
+    internal const string DefaultRepo = "JDangy/hextech-assistant-releases";
+    internal const string DefaultApiBase = "https://api.github.com";
+    internal const string UserAgent = "HextechAssistant-Updater/1";
+    internal const string ApiVersion = "2022-11-28";
+    internal const int MaxReleaseJsonBytes = 524288;
+    internal const int MaxShaSumsBytes = 65536;
+    internal const int MaxTransientRetries = 3;
+    internal const string MissingTokenPrompt = "请先在「系统 → 启动与诊断 → 助手自动更新」填入私有更新口令";
 
-    internal static Version ReadVersion(Stream body) {
-        const int limit = 16384;
-        var bytes = new byte[limit + 1];
-        int count = 0, n;
-        while (count <= limit && (n = body.Read(bytes, count, bytes.Length - count)) != 0)
-            count += n;
-        if (count > limit) throw new InvalidDataException();
-        using (var data = new MemoryStream(bytes, 0, count)) {
-            var release = (Release)new DataContractJsonSerializer(typeof(Release)).ReadObject(data);
-            Version version;
-            if (release == null || !Version.TryParse(release.Version, out version) ||
-                version.Build < 0 || version.Revision >= 0 || version.ToString() != release.Version)
-                throw new InvalidDataException();
-            return version;
+    static readonly Regex RepoRegex = new Regex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.CultureInvariant);
+    static readonly Regex ShaLineRegex = new Regex(@"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$", RegexOptions.CultureInvariant);
+    static readonly Regex UpdateFileRegex = new Regex(@"^HextechAssistant-([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})\.exe(\.part)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static readonly byte[] TokenEntropy = Encoding.UTF8.GetBytes("LOLHextechAssistant.PrivateUpdater.v1");
+
+    [DataContract]
+    internal sealed class UpdaterConfig {
+        [DataMember(Name = "repo")] public string repo;
+        [DataMember(Name = "tokenProtected")] public string tokenProtected;
+        [DataMember(Name = "autoCheckOnStartup")] public bool? autoCheckOnStartup;
+
+        internal string EffectiveRepo {
+            get { return IsValidRepo(repo) ? repo.Trim() : DefaultRepo; }
+        }
+        internal bool AutoCheck {
+            get { return !autoCheckOnStartup.HasValue || autoCheckOnStartup.Value; }
+        }
+        internal bool HasProtectedToken {
+            get { return !String.IsNullOrWhiteSpace(tokenProtected); }
+        }
+        internal string ReadToken() {
+            return UnprotectToken(tokenProtected);
         }
     }
 
-    static Version PublishedVersion() {
-        using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.assistant.update")) {
-            if (source == null) return null;
-            Uri address;
-            using (var reader = new StreamReader(source)) address = new Uri(reader.ReadToEnd());
-            if (address.Scheme != Uri.UriSchemeHttps || address.UserInfo.Length > 0) throw new InvalidDataException();
-            // The standalone .NET Framework launcher can inherit only SSL 3 / TLS 1.0.
-            // Keep OS negotiation (0) and modern protocol sets unchanged.
-            var protocols = ServicePointManager.SecurityProtocol;
-            const SecurityProtocolType legacy = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11;
-            if (protocols != 0 && (protocols & ~legacy) == 0)
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            var request = (HttpWebRequest)WebRequest.Create(address);
-            request.Timeout = request.ReadWriteTimeout = 5000;
-            request.AllowAutoRedirect = false;
-            request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
-            using (var response = (HttpWebResponse)request.GetResponse()) {
-                if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException();
-                using (var stream = response.GetResponseStream()) return ReadVersion(stream);
-            }
+    [DataContract]
+    sealed class GitHubAsset {
+        [DataMember(Name = "id")] public long id;
+        [DataMember(Name = "name")] public string name;
+        [DataMember(Name = "url")] public string url;
+        [DataMember(Name = "size")] public long size;
+        [DataMember(Name = "state")] public string state;
+    }
+
+    [DataContract]
+    sealed class GitHubRelease {
+        [DataMember(Name = "tag_name")] public string tag_name;
+        [DataMember(Name = "draft")] public bool draft;
+        [DataMember(Name = "prerelease")] public bool prerelease;
+        [DataMember(Name = "assets")] public GitHubAsset[] assets;
+    }
+
+    sealed class IncompleteReleaseException : Exception {
+        internal IncompleteReleaseException(string message) : base(message) { }
+    }
+
+    internal sealed class ReleaseAssetInfo {
+        internal readonly string Name;
+        internal readonly string ApiUrl;
+        internal readonly long Size;
+        internal ReleaseAssetInfo(string name, string apiUrl, long size) {
+            Name = name;
+            ApiUrl = apiUrl;
+            Size = size;
+        }
+    }
+
+    internal sealed class ReleaseInfo {
+        internal readonly Version Version;
+        internal readonly string TagName;
+        internal readonly ReleaseAssetInfo ExeAsset;
+        internal readonly ReleaseAssetInfo ShaAsset;
+        internal ReleaseInfo(Version version, string tagName, ReleaseAssetInfo exeAsset, ReleaseAssetInfo shaAsset) {
+            Version = version;
+            TagName = tagName;
+            ExeAsset = exeAsset;
+            ShaAsset = shaAsset;
         }
     }
 
     internal sealed class Result {
         internal readonly string Message;
-        // Set only if the published release is newer than both local copies.
         internal readonly Version Available;
-        internal Result(string message, Version available = null) {
+        internal readonly ReleaseInfo Release;
+        internal readonly bool NeedsToken;
+        internal readonly bool SkippedNoToken;
+        internal readonly bool IsError;
+
+        internal Result(string message, Version available = null, ReleaseInfo release = null,
+                        bool needsToken = false, bool skippedNoToken = false, bool isError = false) {
             Message = message;
             Available = available;
+            Release = release;
+            NeedsToken = needsToken;
+            SkippedNoToken = skippedNoToken;
+            IsError = isError;
         }
     }
 
-    internal static Result Compare(Version current, Version linked, Version published) {
-        if (published != null && published > current && (linked == null || published > linked))
-            return new Result("发现新版 " + published, published);
+    internal sealed class DownloadResult {
+        internal readonly bool Succeeded;
+        internal readonly string FilePath;
+        internal readonly string Sha256;
+        internal readonly Version Version;
+        internal readonly string Message;
+
+        internal DownloadResult(bool succeeded, string filePath, string sha256, Version version, string message) {
+            Succeeded = succeeded;
+            FilePath = filePath;
+            Sha256 = sha256;
+            Version = version;
+            Message = message;
+        }
+    }
+
+    internal static string DefaultConfigPath() {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"LOLHextechAssistant\updater-config.json");
+    }
+
+    internal static string DefaultUpdatesDir() {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"LOLHextechAssistant\updates");
+    }
+
+    internal static bool IsValidRepo(string repo) {
+        if (String.IsNullOrWhiteSpace(repo)) return false;
+        string trimmed = repo.Trim();
+        if (!RepoRegex.IsMatch(trimmed)) return false;
+        string[] parts = trimmed.Split('/');
+        if (parts.Length != 2) return false;
+        foreach (string part in parts) {
+            if (part == "." || part == ".." || part.Contains("..")) return false;
+        }
+        return true;
+    }
+
+    internal static string ProtectToken(string plainToken) {
+        if (String.IsNullOrWhiteSpace(plainToken)) return null;
+        byte[] raw = Encoding.UTF8.GetBytes(plainToken.Trim());
+        try {
+            byte[] protectedBytes = ProtectedData.Protect(raw, TokenEntropy, DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(protectedBytes);
+        } finally {
+            Array.Clear(raw, 0, raw.Length);
+        }
+    }
+
+    internal static string UnprotectToken(string protectedBase64) {
+        if (String.IsNullOrWhiteSpace(protectedBase64)) return null;
+        byte[] cipher = null;
+        byte[] plain = null;
+        try {
+            cipher = Convert.FromBase64String(protectedBase64.Trim());
+            plain = ProtectedData.Unprotect(cipher, TokenEntropy, DataProtectionScope.CurrentUser);
+            string token = Encoding.UTF8.GetString(plain).Trim();
+            return String.IsNullOrWhiteSpace(token) ? null : token;
+        } catch (FormatException) {
+            return null;
+        } catch (CryptographicException) {
+            return null;
+        } finally {
+            if (plain != null) Array.Clear(plain, 0, plain.Length);
+            if (cipher != null) Array.Clear(cipher, 0, cipher.Length);
+        }
+    }
+
+    internal static UpdaterConfig LoadConfig(string configPath = null) {
+        string path = String.IsNullOrWhiteSpace(configPath) ? DefaultConfigPath() : configPath;
+        var fallback = new UpdaterConfig { repo = DefaultRepo, autoCheckOnStartup = true };
+        try {
+            if (!File.Exists(path)) return fallback;
+            var info = new FileInfo(path);
+            if (info.Length <= 0 || info.Length > 65536) return fallback;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                var loaded = (UpdaterConfig)new DataContractJsonSerializer(typeof(UpdaterConfig)).ReadObject(stream);
+                if (loaded == null) return fallback;
+                if (!IsValidRepo(loaded.repo)) loaded.repo = DefaultRepo;
+                if (!loaded.autoCheckOnStartup.HasValue) loaded.autoCheckOnStartup = true;
+                return loaded;
+            }
+        } catch (IOException) {
+            return fallback;
+        } catch (UnauthorizedAccessException) {
+            return fallback;
+        } catch (SerializationException) {
+            return fallback;
+        }
+    }
+
+    static void WriteConfigAtomic(UpdaterConfig config, string path) {
+        string dir = Path.GetDirectoryName(path);
+        if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                new DataContractJsonSerializer(typeof(UpdaterConfig)).WriteObject(stream, config);
+                stream.Flush(true);
+            }
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+        } finally {
+            TryDeleteFile(temp);
+        }
+    }
+
+    internal static UpdaterConfig SaveConfig(string repo, string plainToken, bool keepExistingTokenIfBlank,
+                                             bool autoCheckOnStartup = true, string configPath = null) {
+        string normalizedRepo = String.IsNullOrWhiteSpace(repo) ? DefaultRepo : repo.Trim();
+        if (!IsValidRepo(normalizedRepo))
+            throw new ArgumentException("更新仓库格式无效，应为 owner/repo");
+        string path = String.IsNullOrWhiteSpace(configPath) ? DefaultConfigPath() : configPath;
+        string tokenProtected = null;
+        if (!String.IsNullOrWhiteSpace(plainToken)) {
+            tokenProtected = ProtectToken(plainToken);
+        } else if (keepExistingTokenIfBlank) {
+            tokenProtected = LoadConfig(path).tokenProtected;
+        }
+        var updated = new UpdaterConfig {
+            repo = normalizedRepo,
+            tokenProtected = tokenProtected,
+            autoCheckOnStartup = autoCheckOnStartup
+        };
+        WriteConfigAtomic(updated, path);
+        return updated;
+    }
+
+    internal static UpdaterConfig ClearToken(string configPath = null) {
+        string path = String.IsNullOrWhiteSpace(configPath) ? DefaultConfigPath() : configPath;
+        var current = LoadConfig(path);
+        current.tokenProtected = null;
+        WriteConfigAtomic(current, path);
+        return current;
+    }
+
+    internal static Version ParseTagVersion(string tag) {
+        if (String.IsNullOrWhiteSpace(tag)) return null;
+        string cleaned = tag.Trim();
+        if (cleaned.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            cleaned = cleaned.Substring(1);
+        Version parsed;
+        if (!Version.TryParse(cleaned, out parsed)) return null;
+        if (parsed.Build < 0 || parsed.Revision >= 0 || parsed.ToString() != cleaned) return null;
+        return parsed;
+    }
+
+    internal static Uri ValidateEndpointUri(string rawUrl, bool allowLoopbackHttp = false) {
+        if (String.IsNullOrWhiteSpace(rawUrl)) throw new InvalidDataException("Empty URL");
+        Uri uri;
+        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out uri))
+            throw new InvalidDataException("Invalid URL");
+        if (!String.IsNullOrEmpty(uri.UserInfo))
+            throw new InvalidDataException("URL credentials are not allowed");
+        if (uri.Scheme == Uri.UriSchemeHttps) return uri;
+        if (allowLoopbackHttp && uri.Scheme == Uri.UriSchemeHttp &&
+            (String.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+             String.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase))) {
+            return uri;
+        }
+        throw new InvalidDataException("Unsupported URL scheme");
+    }
+
+    internal static ReleaseInfo ParseReleaseJson(Stream body, bool allowLoopbackHttp = false) {
+        byte[] bytes = ReadStreamBounded(body, MaxReleaseJsonBytes);
+        GitHubRelease release;
+        using (var data = new MemoryStream(bytes, 0, bytes.Length)) {
+            release = (GitHubRelease)new DataContractJsonSerializer(typeof(GitHubRelease)).ReadObject(data);
+        }
+        if (release == null) throw new InvalidDataException("Empty release payload");
+        if (release.draft) return null;
+        Version version = ParseTagVersion(release.tag_name);
+        if (version == null) throw new InvalidDataException("Invalid release tag");
+        string expectedExe = "HextechAssistant-" + version + ".exe";
+        ReleaseAssetInfo exeAsset = null;
+        ReleaseAssetInfo shaAsset = null;
+        if (release.assets != null) {
+            foreach (var asset in release.assets) {
+                if (asset == null || String.IsNullOrWhiteSpace(asset.name) || String.IsNullOrWhiteSpace(asset.url))
+                    continue;
+                if (!String.Equals(asset.state, "uploaded", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (String.Equals(asset.name.Trim(), expectedExe, StringComparison.OrdinalIgnoreCase)) {
+                    if (asset.size <= 0) continue;
+                    ValidateEndpointUri(asset.url, allowLoopbackHttp);
+                    exeAsset = new ReleaseAssetInfo(expectedExe, asset.url.Trim(), asset.size);
+                } else if (String.Equals(asset.name.Trim(), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) {
+                    if (asset.size <= 0 || asset.size > MaxShaSumsBytes) continue;
+                    ValidateEndpointUri(asset.url, allowLoopbackHttp);
+                    shaAsset = new ReleaseAssetInfo("SHA256SUMS.txt", asset.url.Trim(), asset.size);
+                }
+            }
+        }
+        if (exeAsset == null || shaAsset == null)
+            throw new IncompleteReleaseException("发布包正在上传或缺少校验清单，请稍后再试");
+        return new ReleaseInfo(version, release.tag_name.Trim(), exeAsset, shaAsset);
+    }
+
+    internal static string ParseExpectedSha256(string sha256SumsText, string expectedFileName) {
+        if (String.IsNullOrWhiteSpace(sha256SumsText) || String.IsNullOrWhiteSpace(expectedFileName))
+            return null;
+        string target = expectedFileName.Trim();
+        using (var reader = new StringReader(sha256SumsText)) {
+            string line;
+            while ((line = reader.ReadLine()) != null) {
+                string cleaned = line.Trim().TrimStart('\uFEFF');
+                if (cleaned.Length == 0 || cleaned.StartsWith("#", StringComparison.Ordinal)) continue;
+                Match match = ShaLineRegex.Match(cleaned);
+                if (!match.Success) continue;
+                string hash = match.Groups[1].Value.ToLowerInvariant();
+                string name = match.Groups[2].Value.Trim();
+                if (name.StartsWith("./", StringComparison.Ordinal)) name = name.Substring(2);
+                if (name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0 || name.Contains("..")) continue;
+                if (String.Equals(name, target, StringComparison.OrdinalIgnoreCase))
+                    return hash;
+            }
+        }
+        return null;
+    }
+
+    static void EnsureTls12() {
+        var protocols = ServicePointManager.SecurityProtocol;
+        const SecurityProtocolType legacy = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11;
+        if (protocols != 0 && (protocols & ~legacy) == 0)
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+    }
+
+    static HttpWebRequest CreateApiRequest(Uri uri, string token, string accept, int timeoutMs) {
+        EnsureTls12();
+        var request = (HttpWebRequest)WebRequest.Create(uri);
+        request.Method = "GET";
+        request.Accept = accept;
+        request.UserAgent = UserAgent;
+        request.Headers["Authorization"] = "Bearer " + token;
+        request.Headers["X-GitHub-Api-Version"] = ApiVersion;
+        request.AllowAutoRedirect = false;
+        request.Timeout = request.ReadWriteTimeout = timeoutMs;
+        request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+        return request;
+    }
+
+    static HttpWebRequest CreateSignedDownloadRequest(Uri uri, long rangeOffset, int timeoutMs) {
+        EnsureTls12();
+        var request = (HttpWebRequest)WebRequest.Create(uri);
+        request.Method = "GET";
+        request.UserAgent = UserAgent;
+        // CRITICAL: Never attach Authorization or GitHub API headers to the signed redirect target.
+        request.AllowAutoRedirect = false;
+        request.Timeout = request.ReadWriteTimeout = timeoutMs;
+        request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+        if (rangeOffset > 0) request.AddRange(rangeOffset);
+        return request;
+    }
+
+    static HttpWebResponse GetResponseAllowingStatus(HttpWebRequest request, params int[] allowedCodes) {
+        try {
+            return (HttpWebResponse)request.GetResponse();
+        } catch (WebException ex) {
+            var response = ex.Response as HttpWebResponse;
+            if (response != null) {
+                int code = (int)response.StatusCode;
+                for (int i = 0; i < allowedCodes.Length; i++) {
+                    if (allowedCodes[i] == code) return response;
+                }
+            }
+            throw;
+        }
+    }
+
+    static byte[] ReadStreamBounded(Stream stream, int maxBytes) {
+        var buffer = new byte[8192];
+        using (var memory = new MemoryStream()) {
+            int n;
+            while ((n = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                if (memory.Length + n > maxBytes)
+                    throw new InvalidDataException("Response exceeds size limit");
+                memory.Write(buffer, 0, n);
+            }
+            return memory.ToArray();
+        }
+    }
+
+    internal static Uri ResolveAssetRedirect(string assetApiUrl, string token, bool allowLoopbackHttp = false, int timeoutMs = 15000) {
+        Uri apiUri = ValidateEndpointUri(assetApiUrl, allowLoopbackHttp);
+        var request = CreateApiRequest(apiUri, token, "application/octet-stream", timeoutMs);
+        using (var response = GetResponseAllowingStatus(request, 302, 303, 307, 308)) {
+            int code = (int)response.StatusCode;
+            if (code != 302 && code != 303 && code != 307 && code != 308)
+                throw new InvalidDataException("Expected asset redirect, got HTTP " + code);
+            string location = response.Headers["Location"];
+            if (String.IsNullOrWhiteSpace(location))
+                throw new InvalidDataException("Redirect missing Location header");
+            Uri resolved;
+            if (!Uri.TryCreate(apiUri, location.Trim(), out resolved))
+                throw new InvalidDataException("Invalid redirect Location");
+            return ValidateEndpointUri(resolved.AbsoluteUri, allowLoopbackHttp);
+        }
+    }
+
+    static bool IsTransientError(Exception error) {
+        if (error is IOException && !(error is InvalidDataException)) return true;
+        var web = error as WebException;
+        if (web == null) return false;
+        using (var response = web.Response as HttpWebResponse) {
+            if (response != null) {
+                int code = (int)response.StatusCode;
+                return code == 408 || code == 500 || code == 502 || code == 503 || code == 504;
+            }
+        }
+        return web.Status == WebExceptionStatus.Timeout
+            || web.Status == WebExceptionStatus.ConnectFailure
+            || web.Status == WebExceptionStatus.ConnectionClosed
+            || web.Status == WebExceptionStatus.KeepAliveFailure
+            || web.Status == WebExceptionStatus.ReceiveFailure
+            || web.Status == WebExceptionStatus.SendFailure
+            || web.Status == WebExceptionStatus.PipelineFailure
+            || web.Status == WebExceptionStatus.NameResolutionFailure;
+    }
+
+    static byte[] DownloadSmallAssetTwoStep(string assetApiUrl, string token, int maxBytes,
+                                            CancellationToken cancel, bool allowLoopbackHttp, int retryDelayMs) {
+        Exception last = null;
+        for (int attempt = 0; attempt <= MaxTransientRetries; attempt++) {
+            cancel.ThrowIfCancellationRequested();
+            try {
+                Uri location = ResolveAssetRedirect(assetApiUrl, token, allowLoopbackHttp, 15000);
+                var dl = CreateSignedDownloadRequest(location, 0, 20000);
+                using (var response = (HttpWebResponse)dl.GetResponse()) {
+                    if (response.StatusCode != HttpStatusCode.OK)
+                        throw new InvalidDataException("Unexpected HTTP status " + (int)response.StatusCode);
+                    using (var stream = response.GetResponseStream()) {
+                        if (stream == null) throw new InvalidDataException("Empty response stream");
+                        return ReadStreamBounded(stream, maxBytes);
+                    }
+                }
+            } catch (Exception ex) {
+                if (ex is OperationCanceledException || !IsTransientError(ex) || attempt >= MaxTransientRetries)
+                    throw;
+                last = ex;
+                WaitRetryDelay(retryDelayMs * (attempt + 1), cancel);
+            }
+        }
+        throw last ?? new IOException("Download failed");
+    }
+
+    static void WaitRetryDelay(int delayMs, CancellationToken cancel) {
+        if (delayMs <= 0) return;
+        if (cancel.CanBeCanceled) cancel.WaitHandle.WaitOne(delayMs);
+        else Thread.Sleep(delayMs);
+        cancel.ThrowIfCancellationRequested();
+    }
+
+    internal static bool HasValidPeHeader(string filePath) {
+        try {
+            using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                if (stream.Length < 64) return false;
+                byte[] magic = new byte[2];
+                return stream.Read(magic, 0, 2) == 2 && magic[0] == 0x4D && magic[1] == 0x5A;
+            }
+        } catch (IOException) {
+            return false;
+        } catch (UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    internal static string ComputeFileSha256(string filePath) {
+        using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var sha = SHA256.Create()) {
+            byte[] hash = sha.ComputeHash(stream);
+            return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+        }
+    }
+
+    internal static bool VerifyFileIntegrity(string filePath, long expectedSize, string expectedSha256, out string actualSha256) {
+        actualSha256 = null;
+        if (String.IsNullOrWhiteSpace(filePath) || String.IsNullOrWhiteSpace(expectedSha256) || !File.Exists(filePath))
+            return false;
+        try {
+            var info = new FileInfo(filePath);
+            if (expectedSize > 0 && info.Length != expectedSize) return false;
+            if (!HasValidPeHeader(filePath)) return false;
+            actualSha256 = ComputeFileSha256(filePath);
+            return String.Equals(actualSha256, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase);
+        } catch (IOException) {
+            return false;
+        } catch (UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    internal static DownloadResult DownloadAndVerify(ReleaseInfo release, string token, string updatesDir = null,
+                                                     Action<long, long> onProgress = null,
+                                                     CancellationToken cancel = default(CancellationToken),
+                                                     bool allowLoopbackHttp = false, int retryDelayMs = 600) {
+        if (release == null || release.ExeAsset == null || release.ShaAsset == null)
+            return new DownloadResult(false, null, null, null, "更新信息不完整，请重新检查更新");
+        if (String.IsNullOrWhiteSpace(token))
+            return new DownloadResult(false, null, null, release.Version, MissingTokenPrompt);
+
+        string dir = String.IsNullOrWhiteSpace(updatesDir) ? DefaultUpdatesDir() : updatesDir;
+        Directory.CreateDirectory(dir);
+        string finalPath = Path.Combine(dir, release.ExeAsset.Name);
+        string partPath = finalPath + ".part";
+
+        try {
+            // 1. Download and parse SHA256SUMS.txt via two-step redirect (no auth on redirect target).
+            byte[] shaBytes = DownloadSmallAssetTwoStep(
+                release.ShaAsset.ApiUrl, token, MaxShaSumsBytes, cancel, allowLoopbackHttp, retryDelayMs);
+            string shaText = Encoding.UTF8.GetString(shaBytes);
+            string expectedSha = ParseExpectedSha256(shaText, release.ExeAsset.Name);
+            if (String.IsNullOrEmpty(expectedSha)) {
+                TryDeleteFile(partPath);
+                return new DownloadResult(false, null, null, release.Version, "未找到安装包校验值，已中止更新");
+            }
+
+            // Reuse already-verified installer if present.
+            string existingSha;
+            if (VerifyFileIntegrity(finalPath, release.ExeAsset.Size, expectedSha, out existingSha)) {
+                long finalSize = new FileInfo(finalPath).Length;
+                if (onProgress != null) onProgress(finalSize, finalSize);
+                return new DownloadResult(true, finalPath, existingSha, release.Version,
+                    "新版 " + release.Version + " 已校验就绪");
+            }
+
+            // 2. Download installer .part with Range resume and up to 3 transient retries.
+            DownloadInstallerPart(release.ExeAsset, token, partPath, onProgress, cancel, allowLoopbackHttp, retryDelayMs);
+
+            // 3. Mandatory full verification (size + PE MZ header + SHA256). No bypass allowed.
+            string actualSha;
+            if (!VerifyFileIntegrity(partPath, release.ExeAsset.Size, expectedSha, out actualSha)) {
+                TryDeleteFile(partPath);
+                return new DownloadResult(false, null, null, release.Version, "安装包完整性校验失败，已自动删除损坏文件");
+            }
+
+            // 4. Atomic move into final verified path.
+            if (File.Exists(finalPath)) {
+                try { File.Replace(partPath, finalPath, null); }
+                catch (IOException) {
+                    File.Delete(finalPath);
+                    File.Move(partPath, finalPath);
+                }
+            } else {
+                File.Move(partPath, finalPath);
+            }
+
+            return new DownloadResult(true, finalPath, actualSha, release.Version,
+                "新版 " + release.Version + " 已校验就绪");
+        } catch (OperationCanceledException) {
+            return new DownloadResult(false, null, null, release.Version, "已取消下载");
+        } catch (Exception error) {
+            return new DownloadResult(false, null, null, release.Version, Failure(error, true));
+        }
+    }
+
+    static void DownloadInstallerPart(ReleaseAssetInfo asset, string token, string partPath,
+                                      Action<long, long> onProgress, CancellationToken cancel,
+                                      bool allowLoopbackHttp, int retryDelayMs) {
+        long expectedSize = asset.Size;
+        if (File.Exists(partPath)) {
+            long existingLen = new FileInfo(partPath).Length;
+            if (expectedSize > 0 && existingLen == expectedSize) {
+                if (onProgress != null) onProgress(existingLen, expectedSize);
+                return;
+            }
+            if (expectedSize > 0 && existingLen > expectedSize)
+                TryDeleteFile(partPath);
+        }
+
+        Exception last = null;
+        for (int attempt = 0; attempt <= MaxTransientRetries; attempt++) {
+            cancel.ThrowIfCancellationRequested();
+            try {
+                long offset = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                if (expectedSize > 0 && offset > expectedSize) {
+                    TryDeleteFile(partPath);
+                    offset = 0;
+                }
+                if (expectedSize > 0 && offset == expectedSize) {
+                    if (onProgress != null) onProgress(offset, expectedSize);
+                    return;
+                }
+
+                Uri location = ResolveAssetRedirect(asset.ApiUrl, token, allowLoopbackHttp, 15000);
+                var dl = CreateSignedDownloadRequest(location, offset, 30000);
+                using (var response = GetResponseAllowingStatus(dl, 416)) {
+                    int status = (int)response.StatusCode;
+                    if (status == 416) {
+                        TryDeleteFile(partPath);
+                        if (attempt < MaxTransientRetries) {
+                            WaitRetryDelay(retryDelayMs, cancel);
+                            continue;
+                        }
+                        throw new InvalidDataException("Range not satisfiable");
+                    }
+                    bool append = false;
+                    if (status == 206 && offset > 0) {
+                        string contentRange = response.Headers["Content-Range"];
+                        if (!String.IsNullOrEmpty(contentRange) &&
+                            !contentRange.StartsWith("bytes " + offset + "-", StringComparison.OrdinalIgnoreCase)) {
+                            throw new InvalidDataException("Unexpected Content-Range");
+                        }
+                        append = true;
+                    } else if (status == 200) {
+                        offset = 0;
+                        append = false;
+                    } else {
+                        throw new InvalidDataException("Unexpected download status HTTP " + status);
+                    }
+
+                    long total = expectedSize > 0
+                        ? expectedSize
+                        : (response.ContentLength > 0 ? offset + response.ContentLength : -1);
+                    long bytesRead = offset;
+                    if (onProgress != null) onProgress(bytesRead, total);
+
+                    using (var input = response.GetResponseStream()) {
+                        if (input == null) throw new IOException("Empty download stream");
+                        using (var output = new FileStream(partPath, append ? FileMode.OpenOrCreate : FileMode.Create, FileAccess.Write, FileShare.None)) {
+                            if (append) {
+                                output.Seek(offset, SeekOrigin.Begin);
+                                output.SetLength(offset);
+                            }
+                            byte[] buffer = new byte[65536];
+                            long lastReported = bytesRead;
+                            int n;
+                            while ((n = input.Read(buffer, 0, buffer.Length)) > 0) {
+                                cancel.ThrowIfCancellationRequested();
+                                output.Write(buffer, 0, n);
+                                bytesRead += n;
+                                if (onProgress != null && (bytesRead - lastReported >= 131072 || (total > 0 && bytesRead >= total))) {
+                                    lastReported = bytesRead;
+                                    onProgress(bytesRead, total);
+                                }
+                            }
+                            output.Flush(true);
+                        }
+                    }
+                    if (onProgress != null) onProgress(bytesRead, total > 0 ? total : bytesRead);
+                    if (expectedSize > 0 && bytesRead < expectedSize)
+                        throw new IOException("Download truncated before completion");
+                    return;
+                }
+            } catch (Exception ex) {
+                if (ex is OperationCanceledException || !IsTransientError(ex) || attempt >= MaxTransientRetries)
+                    throw;
+                last = ex;
+                WaitRetryDelay(retryDelayMs * (attempt + 1), cancel);
+            }
+        }
+        throw last ?? new IOException("Download failed");
+    }
+
+    internal static int CleanupOldUpdates(string currentVersionLabel, string updatesDir = null) {
+        Version current = Program.ParseAppVersion(currentVersionLabel);
+        if (current == null) return 0;
+        string dir = String.IsNullOrWhiteSpace(updatesDir) ? DefaultUpdatesDir() : updatesDir;
+        if (!Directory.Exists(dir)) return 0;
+        int removed = 0;
+        try {
+            var folder = new DirectoryInfo(dir);
+            if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) return 0;
+            foreach (var file in folder.GetFiles()) {
+                try {
+                    if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    Match m = UpdateFileRegex.Match(file.Name);
+                    if (!m.Success) continue;
+                    Version fileVer;
+                    if (!Version.TryParse(m.Groups[1].Value, out fileVer)) continue;
+                    if (fileVer <= current) {
+                        file.Delete();
+                        removed++;
+                    }
+                } catch (IOException) { }
+                  catch (UnauthorizedAccessException) { }
+            }
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+        return removed;
+    }
+
+    internal static bool IsMatchActive(bool gamePresent, string statesJsonlPath, double nowUnix, double minWallUnix = 0) {
+        if (gamePresent) return true;
+        if (String.IsNullOrWhiteSpace(statesJsonlPath) || !File.Exists(statesJsonlPath)) return false;
+        try {
+            using (var stream = new FileStream(statesJsonlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                if (stream.Length <= 0) return false;
+                stream.Seek(Math.Max(0, stream.Length - 16384), SeekOrigin.Begin);
+                using (var reader = new StreamReader(stream, Encoding.UTF8)) {
+                    string all = reader.ReadToEnd().TrimEnd();
+                    if (all.Length == 0) return false;
+                    int last = all.LastIndexOf('\n');
+                    string line = last < 0 ? all : all.Substring(last + 1);
+                    using (var memory = new MemoryStream(Encoding.UTF8.GetBytes(line))) {
+                        var state = (GameState)new DataContractJsonSerializer(typeof(GameState)).ReadObject(memory);
+                        if (state == null || String.IsNullOrWhiteSpace(state.state)) return false;
+                        if (state.wall < minWallUnix || nowUnix < state.wall || nowUnix - state.wall >= 30)
+                            return false;
+                        return state.state == "champ_select"
+                            || state.state == "loading"
+                            || state.state == "waiting"
+                            || state.state == "in_game"
+                            || state.state == "death";
+                    }
+                }
+            }
+        } catch (IOException) {
+            return false;
+        } catch (UnauthorizedAccessException) {
+            return false;
+        } catch (SerializationException) {
+            return false;
+        }
+    }
+
+    internal static ReleaseInfo FetchLatestRelease(string repo, string token, string apiBaseUrl = null, bool allowLoopbackHttp = false) {
+        if (!IsValidRepo(repo)) throw new InvalidDataException("Invalid repository");
+        string baseUrl = String.IsNullOrWhiteSpace(apiBaseUrl) ? DefaultApiBase : apiBaseUrl.Trim().TrimEnd('/');
+        Uri address = ValidateEndpointUri(baseUrl + "/repos/" + repo.Trim() + "/releases/latest", allowLoopbackHttp);
+        var request = CreateApiRequest(address, token, "application/vnd.github+json", 10000);
+        using (var response = (HttpWebResponse)request.GetResponse()) {
+            if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Unexpected HTTP status");
+            using (var stream = response.GetResponseStream()) {
+                if (stream == null) throw new InvalidDataException("Empty response stream");
+                return ParseReleaseJson(stream, allowLoopbackHttp);
+            }
+        }
+    }
+
+    internal static Result Compare(Version current, Version linked, ReleaseInfo published) {
+        Version publishedVersion = published == null ? null : published.Version;
+        if (publishedVersion != null && publishedVersion > current && (linked == null || publishedVersion > linked))
+            return new Result("发现新版 " + publishedVersion, publishedVersion, published);
         if (linked != null && linked > current)
             return new Result("本机已有新版 " + linked + "，退出后从开始菜单重新打开");
-        if (published == null) return new Result("当前版本 " + current + "  ·  暂未开通在线更新");
-        return new Result(current == published ? current + " 已是最新版" : "当前版本 " + current + " 高于发布版 " + published);
+        if (publishedVersion == null)
+            return new Result("当前暂无已发布的正式版本");
+        return new Result(current == publishedVersion
+            ? current + " 已是最新版"
+            : "当前版本 " + current + " 高于发布版 " + publishedVersion);
+    }
+
+    internal static Result Compare(Version current, Version linked, Version published) {
+        return Compare(current, linked, published == null ? null : new ReleaseInfo(published, "v" + published, null, null));
     }
 
     internal static string Describe(Version current, Version linked, Version published) {
         return Compare(current, linked, published).Message;
     }
 
-    internal static string Failure(Exception error) {
+    internal static string Failure(Exception error, bool downloading = false) {
+        if (error is IncompleteReleaseException) return error.Message;
         var web = error as WebException;
         if (web != null) {
             using (var response = web.Response as HttpWebResponse) {
-                if (response != null) return "读取版本清单失败（HTTP " + (int)response.StatusCode + "）";
+                if (response != null) {
+                    int code = (int)response.StatusCode;
+                    if (code == 401 || code == 403) return "私有口令无效或缺少读取权限";
+                    if (code == 404) return "未找到更新仓库或暂无已发布版本";
+                    if (code == 429) return "请求受限，请稍后再试";
+                    return (downloading ? "下载更新失败" : "读取更新信息失败") + "（HTTP " + code + "）";
+                }
             }
-            if (web.Status == WebExceptionStatus.Timeout) return "检查超时，请稍后重试";
+            if (web.Status == WebExceptionStatus.Timeout)
+                return downloading ? "下载超时，请稍后重试" : "检查超时，请稍后重试";
             if (web.Status == WebExceptionStatus.SecureChannelFailure || web.Status == WebExceptionStatus.TrustFailure)
                 return "GitHub 安全连接失败";
-            return "无法连接 GitHub\n请检查网络";
+            return "无法连接 GitHub，请检查网络";
         }
-        if (error is InvalidDataException || error is SerializationException) return "版本清单格式错误";
-        return "检查失败，请稍后重试";
+        if (error is InvalidDataException || error is SerializationException)
+            return downloading ? "安装包响应异常，请稍后重试" : "更新清单格式异常";
+        return downloading ? "下载失败，请稍后重试" : "检查失败，请稍后重试";
     }
 
-    internal static Result Inspect(string label) {
-        Version current;
-        if (!Version.TryParse(label, out current)) return new Result("预览版暂不支持检查更新");
-        Version linked = null;
-        try { linked = LeagueAutoStart.LinkedVersion(); }
-        catch (Exception) { /* A missing or inaccessible linkage must not prevent online checks. */ }
-        try { return Compare(current, linked, PublishedVersion()); }
-        catch (Exception error) {
-            if (linked != null && linked > current) return Compare(current, linked, null);
-            return new Result(Failure(error));
+    internal static Result Inspect(string label, bool manual = true, string configPath = null,
+                                   string apiBaseUrl = null, bool allowLoopbackHttp = false,
+                                   Version linkedOverride = null) {
+        Version current = Program.ParseAppVersion(label);
+        if (current == null) return new Result("预览版暂不支持检查更新");
+        UpdaterConfig config = LoadConfig(configPath);
+        if (!manual && !config.AutoCheck)
+            return new Result("已关闭启动自动检查", skippedNoToken: true);
+        string token = config.ReadToken();
+        if (String.IsNullOrWhiteSpace(token)) {
+            if (!manual) return new Result("未配置私有更新口令，已跳过自动检查", skippedNoToken: true);
+            return new Result(MissingTokenPrompt, needsToken: true);
+        }
+        Version linked = linkedOverride;
+        if (linked == null && String.IsNullOrWhiteSpace(configPath) && String.IsNullOrWhiteSpace(apiBaseUrl)) {
+            try { linked = LeagueAutoStart.LinkedVersion(); }
+            catch (Exception) { /* A missing or inaccessible linkage must not prevent online checks. */ }
+        }
+        try {
+            ReleaseInfo published = FetchLatestRelease(config.EffectiveRepo, token, apiBaseUrl, allowLoopbackHttp);
+            return Compare(current, linked, published);
+        } catch (Exception error) {
+            if (linked != null && linked > current) return Compare(current, linked, (ReleaseInfo)null);
+            return new Result(Failure(error, false), isError: true);
         }
     }
 
-    internal static string Check(string label) { return Inspect(label).Message; }
+    internal static string Check(string label) { return Inspect(label, true).Message; }
+
+    static void TryDeleteFile(string path) {
+        if (String.IsNullOrWhiteSpace(path)) return;
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 }

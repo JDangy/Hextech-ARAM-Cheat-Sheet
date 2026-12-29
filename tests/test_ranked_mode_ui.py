@@ -266,6 +266,7 @@ Write-Output 'XAML_LOAD_OK'
             refs = [
                 'System.Web.Extensions.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll',
                 'System.Runtime.Serialization.dll', 'System.Xaml.dll', 'System.IO.Compression.dll',
+                'System.Security.dll',
                 *(str(framework / 'WPF' / (x + '.dll')) for x in
                   ('WindowsBase', 'PresentationCore', 'PresentationFramework', 'WindowsFormsIntegration')),
                 str(framework / 'System.Runtime.dll'),
@@ -275,7 +276,6 @@ Write-Output 'XAML_LOAD_OK'
                 str(framework / 'csc.exe'), '/nologo', '/warnaserror+', '/nowarn:0649',
                 '/target:winexe', '/platform:x64', '/codepage:65001', '/optimize+',
                 f'/out:{target}',
-                f'/resource:{dummy},Rune.assistant.update',
                 f'/resource:{dummy},Rune.payload.zip',
                 f'/resource:{dummy},Rune.payload.id',
                 f'/resource:{dummy},Rune.league.link',

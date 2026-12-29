@@ -488,8 +488,8 @@ SOFTWARE.
         <Path x:Name="StarGlyph" Width="13" Height="13" Stretch="Uniform" Stroke="#D6B87A" StrokeThickness="1.35" StrokeLineJoin="Round" Fill="Transparent" Data="M 8,1 L 10.2,5.5 15,6.2 11.5,9.6 12.3,14.5 8,12.2 3.7,14.5 4.5,9.6 1,6.2 5.8,5.5 Z"/>
        </StackPanel>
       </Button>
-      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查助手更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="每次启动时自动检查一次。点击可立即检查新版本。" AutomationProperties.Name="检查助手更新"/>
-      <Button x:Name="OpenRelease" Style="{StaticResource SidebarAction}" Visibility="Collapsed" Tag="M 8,1 V 10 M 4,6 L 8,10 L 12,6 M 2,10 V 14 H 14 V 10" ToolTip="前往 GitHub 官方发布页下载新版"/>
+      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查助手更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="配置私有口令后，启动时自动检查更新。点击立即检查。" AutomationProperties.Name="检查助手更新"/>
+      <Button x:Name="OpenRelease" Style="{StaticResource SidebarAction}" Visibility="Collapsed" Tag="M 8,1 V 10 M 4,6 L 8,10 L 12,6 M 2,10 V 14 H 14 V 10" ToolTip="打开助手自动更新并下载校验新版"/>
       <TextBlock x:Name="AppUpdateResult" Foreground="#C8AA6E" FontSize="11.5" TextWrapping="Wrap" LineHeight="17" Margin="8,2,8,4">
        <TextBlock.Style>
         <Style TargetType="TextBlock">
@@ -588,6 +588,89 @@ SOFTWARE.
       <Setter Property="MinHeight" Value="31"/>
       <Setter Property="Padding" Value="12,3"/>
       <Setter Property="FontSize" Value="12.5"/>
+     </Style>
+     <Style x:Key="ObsidianInput" TargetType="TextBox">
+      <Setter Property="Background" Value="#06080B"/>
+      <Setter Property="Foreground" Value="#F0E6D2"/>
+      <Setter Property="CaretBrush" Value="#C8AA6E"/>
+      <Setter Property="SelectionBrush" Value="#3A2E19"/>
+      <Setter Property="BorderBrush" Value="#252831"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+       <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+         <Border x:Name="edge" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+          <ScrollViewer x:Name="PART_ContentHost" Margin="2,0" VerticalAlignment="Center"/>
+         </Border>
+         <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+           <Setter TargetName="edge" Property="BorderBrush" Value="#4A4234"/>
+          </Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True">
+           <Setter TargetName="edge" Property="BorderBrush" Value="#C8AA6E"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False">
+           <Setter Property="Opacity" Value=".45"/>
+          </Trigger>
+         </ControlTemplate.Triggers>
+        </ControlTemplate>
+       </Setter.Value>
+      </Setter>
+     </Style>
+     <Style x:Key="ObsidianPassword" TargetType="PasswordBox">
+      <Setter Property="Background" Value="#06080B"/>
+      <Setter Property="Foreground" Value="#F0E6D2"/>
+      <Setter Property="CaretBrush" Value="#C8AA6E"/>
+      <Setter Property="SelectionBrush" Value="#3A2E19"/>
+      <Setter Property="BorderBrush" Value="#252831"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+       <Setter.Value>
+        <ControlTemplate TargetType="PasswordBox">
+         <Border x:Name="edge" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+          <ScrollViewer x:Name="PART_ContentHost" Margin="2,0" VerticalAlignment="Center"/>
+         </Border>
+         <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+           <Setter TargetName="edge" Property="BorderBrush" Value="#4A4234"/>
+          </Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True">
+           <Setter TargetName="edge" Property="BorderBrush" Value="#C8AA6E"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False">
+           <Setter Property="Opacity" Value=".45"/>
+          </Trigger>
+         </ControlTemplate.Triggers>
+        </ControlTemplate>
+       </Setter.Value>
+      </Setter>
+     </Style>
+     <Style x:Key="ObsidianProgress" TargetType="ProgressBar">
+      <Setter Property="Height" Value="5"/>
+      <Setter Property="Minimum" Value="0"/>
+      <Setter Property="Maximum" Value="100"/>
+      <Setter Property="Background" Value="#13161E"/>
+      <Setter Property="Foreground" Value="#C8AA6E"/>
+      <Setter Property="Template">
+       <Setter.Value>
+        <ControlTemplate TargetType="ProgressBar">
+         <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
+          <Border x:Name="PART_Track" CornerRadius="2.5" Background="{TemplateBinding Background}"/>
+          <Border x:Name="PART_Indicator" CornerRadius="2.5" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+         </Grid>
+        </ControlTemplate>
+       </Setter.Value>
+      </Setter>
      </Style>
      <Style x:Key="PreviewCardAction" TargetType="Button" BasedOn="{StaticResource Action}">
       <Setter Property="Background" Value="#0F1116"/>
@@ -1084,58 +1167,107 @@ SOFTWARE.
       <!-- 5. DIAGNOSTICS: AUTO LAUNCH (游戏联动)                                -->
       <!-- =================================================================== -->
       <StackPanel x:Name="AutoLaunchView" Visibility="Collapsed" MaxWidth="680">
-       <Border Style="{StaticResource HextechCard}" Margin="0,0,0,12">
+       <Border Style="{StaticResource HextechCard}" Padding="18,11" Margin="0,0,0,8">
         <StackPanel>
-         <TextBlock Text="启停联动" Style="{StaticResource CardSectionHeader}"/>
+         <TextBlock Text="启停联动" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,6"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="随《英雄联盟》客户端启动" Style="{StaticResource SettingsValue}"/>
-           <TextBlock Text="登录 Windows 时运行轻量联动程序。打开联盟客户端时，海克斯助手自动启动。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+           <TextBlock Text="随《英雄联盟》客户端启动" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="19"/>
+           <TextBlock Text="登录 Windows 时运行轻量联动程序，打开联盟客户端时自动启动助手。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" Margin="0,2,0,0"/>
           </StackPanel>
           <CheckBox x:Name="AutoLaunchToggle" IsChecked="True" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="随《英雄联盟》客户端启动"/>
          </Grid>
-         <Border Style="{StaticResource CardRowRule}"/>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,8"/>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-           <TextBlock Text="随《英雄联盟》客户端关闭" Style="{StaticResource SettingsValue}"/>
-           <TextBlock Text="客户端和对局都结束后，海克斯助手会在右下角提示并自动关闭，无需操作。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+           <TextBlock Text="随《英雄联盟》客户端关闭" Style="{StaticResource SettingsValue}" FontSize="13.5" LineHeight="19"/>
+           <TextBlock Text="客户端和对局结束后，右下角提示并自动退出，无需手动关闭。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" Margin="0,2,0,0"/>
           </StackPanel>
           <CheckBox x:Name="AutoExitToggle" IsChecked="True" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" IsEnabled="False" AutomationProperties.Name="随《英雄联盟》客户端关闭" AutomationProperties.HelpText="手动或自动启动时均可随客户端退出"/>
          </Grid>
         </StackPanel>
        </Border>
-       <Border Style="{StaticResource HextechCard}" Margin="0,0,0,12">
-        <Grid>
-         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-         <StackPanel Margin="0,0,18,0">
-          <TextBlock Text="联盟客户端与环境" Style="{StaticResource CardSectionHeader}"/>
-          <TextBlock x:Name="AutoLaunchDetail" Style="{StaticResource SettingsCopy}" TextWrapping="Wrap"/>
-          <Grid Margin="0,12,0,0">
-           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-           <TextBlock Text="中文识别" Style="{StaticResource SettingsValue}" Margin="0,0,18,0"/>
-           <TextBlock Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Text="{Binding Text, ElementName=OcrValue}"/>
-           <TextBlock Grid.Row="1" Text="启动绑定" Style="{StaticResource SettingsValue}" Margin="0,6,18,0"/>
-           <TextBlock Grid.Row="1" Grid.Column="1" x:Name="AutoLaunchBinding" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0"/>
-           <TextBlock Grid.Row="2" Text="运行权限" Style="{StaticResource SettingsValue}" Margin="0,6,18,0"/>
-           <TextBlock Grid.Row="2" Grid.Column="1" x:Name="RuntimePrivilegeValue" Text="标准权限" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0"/>
-          </Grid>
-         </StackPanel>
-         <Button x:Name="AutoLaunchDetect" Grid.Column="1" Style="{StaticResource SectionAction}" Content="重新检测" VerticalAlignment="Top" AutomationProperties.Name="重新检测客户端、中文识别和启动绑定"/>
-        </Grid>
+       <Border Style="{StaticResource HextechCard}" Padding="18,11" Margin="0,0,0,8">
+        <StackPanel>
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+           <TextBlock Text="联盟客户端与环境" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,4"/>
+           <TextBlock x:Name="AutoLaunchDetail" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" TextWrapping="Wrap"/>
+          </StackPanel>
+          <Button x:Name="AutoLaunchDetect" Grid.Column="1" Style="{StaticResource SectionAction}" Height="29" MinHeight="29" Content="重新检测" VerticalAlignment="Center" AutomationProperties.Name="重新检测客户端、中文识别和启动绑定"/>
+         </Grid>
+         <UniformGrid Columns="3" Margin="0,8,0,0">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+           <TextBlock Text="中文识别" Style="{StaticResource SettingsValue}" FontSize="12.5" Margin="0,0,8,0"/>
+           <TextBlock Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center" Text="{Binding Text, ElementName=OcrValue}"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+           <TextBlock Text="启动绑定" Style="{StaticResource SettingsValue}" FontSize="12.5" Margin="0,0,8,0"/>
+           <TextBlock x:Name="AutoLaunchBinding" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center" TextWrapping="NoWrap"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+           <TextBlock Text="运行权限" Style="{StaticResource SettingsValue}" FontSize="12.5" Margin="0,0,8,0"/>
+           <TextBlock x:Name="RuntimePrivilegeValue" Text="标准权限" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center" TextWrapping="NoWrap"/>
+          </StackPanel>
+         </UniformGrid>
+        </StackPanel>
        </Border>
-       <Border Style="{StaticResource HextechCard}" Padding="20,14">
+       <Border Style="{StaticResource HextechCard}" Padding="18,11" Margin="0,0,0,8">
         <Grid>
          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <StackPanel Margin="0,0,18,0" VerticalAlignment="Center">
-          <TextBlock Text="本地旧版缓存" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,6"/>
-          <TextBlock x:Name="CacheCleanerSummary" Text="正在检查可释放空间…" Style="{StaticResource SettingsValue}" FontSize="13.5"/>
-          <TextBlock x:Name="CacheCleanerFeedback" Text="保留当前与最近 1 个回滚版本，启动 30 秒后自动清理更早缓存，不影响设置与记录。" Style="{StaticResource SettingsCopy}" FontSize="12" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
+          <TextBlock Text="本地旧版缓存" Style="{StaticResource CardSectionHeader}" Margin="0,0,0,4"/>
+          <TextBlock x:Name="CacheCleanerSummary" Text="正在检查可释放空间…" Style="{StaticResource SettingsValue}" FontSize="13" LineHeight="18"/>
+          <TextBlock x:Name="CacheCleanerFeedback" Text="保留当前与最近 1 个回滚版本，启动 30 秒后自动清理更早缓存，不影响设置与记录。" Style="{StaticResource SettingsCopy}" FontSize="11.5" LineHeight="16" Margin="0,3,0,0" AutomationProperties.LiveSetting="Polite"/>
          </StackPanel>
-         <Button x:Name="CleanOldCacheButton" Grid.Column="1" Style="{StaticResource SectionAction}" Content="清理旧版缓存" MinWidth="104" VerticalAlignment="Center" AutomationProperties.Name="清理旧版缓存"/>
+         <Button x:Name="CleanOldCacheButton" Grid.Column="1" Style="{StaticResource SectionAction}" Height="29" MinHeight="29" Content="清理旧版缓存" MinWidth="104" VerticalAlignment="Center" AutomationProperties.Name="清理旧版缓存"/>
         </Grid>
+       </Border>
+       <Border Style="{StaticResource HextechCard}" Padding="18,11">
+        <StackPanel>
+         <Grid Margin="0,0,0,8">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="助手自动更新" Style="{StaticResource CardSectionHeader}" Margin="0" VerticalAlignment="Center"/>
+          <Border x:Name="UpdaterTokenBadgeShell" Grid.Column="1" Background="#0E1117" BorderBrush="#262A34" BorderThickness="1" CornerRadius="9" Padding="8,2" VerticalAlignment="Center">
+           <TextBlock x:Name="UpdaterTokenBadge" Text="未配置口令" FontSize="11" LineHeight="14" Foreground="#9E988C"/>
+          </Border>
+         </Grid>
+         <Grid Margin="0,0,0,7">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="更新仓库" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center"/>
+          <TextBox x:Name="UpdaterRepoBox" Grid.Column="1" Style="{StaticResource ObsidianInput}" Text="JDangy/hextech-assistant-releases" Margin="0,0,10,0" AutomationProperties.Name="更新仓库"/>
+          <Button x:Name="UpdaterSaveConfigButton" Grid.Column="2" Style="{StaticResource SectionAction}" Height="28" MinHeight="28" MinWidth="82" Content="保存配置" AutomationProperties.Name="保存自动更新配置"/>
+         </Grid>
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="私有口令" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center"/>
+          <Grid Grid.Column="1" Margin="0,0,10,0">
+           <PasswordBox x:Name="UpdaterTokenBox" Style="{StaticResource ObsidianPassword}" AutomationProperties.Name="私有访问口令"/>
+           <TextBlock x:Name="UpdaterTokenHint" Text="输入私有访问口令（仅本机加密保存）" FontSize="11.5" Foreground="#6F6A60" Margin="10,0,8,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+          </Grid>
+          <Button x:Name="UpdaterClearTokenButton" Grid.Column="2" Style="{StaticResource SectionAction}" Height="28" MinHeight="28" MinWidth="82" Content="清除口令" AutomationProperties.Name="清除已保存口令"/>
+         </Grid>
+         <Border Style="{StaticResource CardRowRule}" Margin="0,9"/>
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel Margin="0,0,14,0" VerticalAlignment="Center">
+           <TextBlock x:Name="UpdaterStatusText" Text="配置私有口令后可一键检查、下载并校验新版。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" Foreground="#D4CEBF" AutomationProperties.LiveSetting="Polite"/>
+           <Grid x:Name="UpdaterProgressRow" Visibility="Collapsed" Margin="0,6,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <ProgressBar x:Name="UpdaterProgressBar" Style="{StaticResource ObsidianProgress}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="UpdaterProgressPercent" Grid.Column="1" Text="0%" FontSize="11" LineHeight="14" Foreground="#C8AA6E" Margin="8,0,0,0" VerticalAlignment="Center"/>
+           </Grid>
+          </StackPanel>
+          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+           <Button x:Name="UpdaterCheckButton" Style="{StaticResource SectionAction}" Height="29" MinHeight="29" MinWidth="78" Content="检查更新" AutomationProperties.Name="检查助手更新"/>
+           <Button x:Name="UpdaterDownloadButton" Style="{StaticResource Action}" Height="29" MinHeight="29" Padding="12,3" FontSize="12.5" Margin="8,0,0,0" Content="下载并更新" Visibility="Collapsed" AutomationProperties.Name="下载并更新"/>
+           <Button x:Name="UpdaterRestartButton" Style="{StaticResource Action}" Height="29" MinHeight="29" Padding="12,3" FontSize="12.5" Margin="8,0,0,0" Content="重启并更新" Visibility="Collapsed" AutomationProperties.Name="重启并更新"/>
+          </StackPanel>
+         </Grid>
+        </StackPanel>
        </Border>
       </StackPanel>
 
