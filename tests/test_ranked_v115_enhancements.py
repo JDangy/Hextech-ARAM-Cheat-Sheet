@@ -427,13 +427,54 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertFalse(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=[]))
         self.assertTrue(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=entries))
 
-        # Render & anchor check: right inset 12px, y ~= 18%, strictly above bottom-right minimap
-        rendered = rsw.render_corner_stopwatch_strip(entries, 1920, 1080)
-        self.assertIsNotNone(rendered)
-        img, (ax, ay) = rendered
-        self.assertEqual(ax, 1920 - img.width - 12)
-        self.assertEqual(ay, round(1080 * 0.18))
-        self.assertLess(ay + img.height, round(1080 * 0.68))
+        # Group into orbital avatar nodes: same hero merged, max 2 spells per orb, 3rd overflows cleanly
+        sw_multi = rsw.RankedSpellStopwatch()
+        sw_multi.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)   # Caitlyn Flash
+        sw_multi.set_timer_for_preview(3, 'R', 42.0, 90.0, game_time=900.0, mono=100.0)    # Caitlyn R
+        sw_multi.set_timer_for_preview(3, 'F', 165.0, 240.0, game_time=900.0, mono=100.0)  # Caitlyn 3rd -> overflow orb
+        sw_multi.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)   # Jayce Ignite
+        multi_entries = rsw.collect_corner_stopwatch_entries(sw_multi.apply_to_rows(rows, game_time=900.0, mono=100.0))
+        nodes = rsw.group_corner_stopwatch_nodes(multi_entries, max_spells_per_node=2)
+        self.assertEqual(len(nodes), 3)
+        # Node 0: Caitlyn [D 14s, R 42s]; Node 1: Jayce [F 48s]; Node 2: Caitlyn overflow [F 165s]
+        self.assertEqual([len(n['spells']) for n in nodes], [2, 1, 1])
+        self.assertEqual([n['rowIndex'] for n in nodes], [3, 2, 3])
+        self.assertEqual([s['slot'] for s in nodes[0]['spells']], ['D', 'R'])
+        self.assertEqual([n['minRemaining'] for n in nodes], sorted(n['minRemaining'] for n in nodes))
+        self.assertTrue(nodes[0]['urgent'])
+        self.assertFalse(nodes[1]['urgent'])
+
+        # Render pure single-skill strip -> frameless transparent corners, compact width <= 58px
+        single_rendered = rsw.render_corner_stopwatch_strip(entries, 1920, 1080)
+        self.assertIsNotNone(single_rendered)
+        s_img, (sx, sy) = single_rendered
+        self.assertLessEqual(s_img.width, 54)
+        self.assertLessEqual(s_img.width, 58)
+        self.assertEqual(sx, 1920 - s_img.width - 8)
+        self.assertEqual(sy, round(1080 * 0.18))
+        self.assertGreaterEqual(sy, round(1080 * 0.08))
+        self.assertLess(sy + s_img.height, round(1080 * 0.68))
+        for cx, cy in ((0, 0), (s_img.width - 1, 0), (0, s_img.height - 1), (s_img.width - 1, s_img.height - 1)):
+            self.assertEqual(s_img.getpixel((cx, cy))[3], 0, f'Corner ({cx},{cy}) must be fully transparent')
+
+        # Render preview mix (1 dual-skill + 2 single-skill) -> width <= 96px, height <= 210px, warm-gold <20s pixels present
+        preview_entries = rp.build_preview_corner_stopwatch_entries()
+        p_rendered = rsw.render_corner_stopwatch_strip(preview_entries, 1920, 1080)
+        self.assertIsNotNone(p_rendered)
+        p_img, (px_a, py_a) = p_rendered
+        self.assertLessEqual(p_img.width, 92)
+        self.assertLessEqual(p_img.width, 96)
+        self.assertLessEqual(p_img.height, 210)
+        self.assertEqual(px_a, 1920 - p_img.width - 8)
+        self.assertLess(py_a + p_img.height, round(1080 * 0.68))
+        for cx, cy in ((0, 0), (p_img.width - 1, 0), (0, p_img.height - 1), (p_img.width - 1, p_img.height - 1)):
+            self.assertEqual(p_img.getpixel((cx, cy))[3], 0, f'Dual strip corner ({cx},{cy}) must be transparent')
+        # Verify warm-gold (#F5C451 / #FFD666) pixels exist for the <20s urgent orb
+        gold_pixels = sum(
+            1 for r, g, b, a in p_img.getdata()
+            if a >= 160 and r >= 220 and 165 <= g <= 235 and b <= 135
+        )
+        self.assertGreater(gold_pixels, 40, 'Urgent <20s orb must render warm-gold progress ring and highlight')
 
         # All timers expired -> empty entries -> auto-hide
         expired_enriched = sw.apply_to_rows(rows, game_time=1200.0, mono=400.0)

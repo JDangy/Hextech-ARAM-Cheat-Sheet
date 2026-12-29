@@ -48,9 +48,10 @@ DOUBLE_CLICK_THROTTLE_S = 0.4
 ADJUST_STEP_S = 10.0
 URGENT_REMAINING_S = 30.0
 CORNER_URGENT_REMAINING_S = 20.0
-CORNER_RIGHT_INSET_PX = 12
+CORNER_RIGHT_INSET_PX = 8
 CORNER_ANCHOR_Y_RATIO = 0.18
 CORNER_MAX_VISIBLE = 8
+CORNER_MAX_SPELLS_PER_NODE = 2
 SLOTS: tuple[str, str, str] = ('D', 'F', 'R')
 
 _SPELL_MATCH_RULES: tuple[tuple[int, tuple[str, ...]], ...] = (
@@ -744,6 +745,66 @@ def collect_corner_stopwatch_entries(enriched_rows: list[dict[str, Any]] | None)
     return entries
 
 
+def group_corner_stopwatch_nodes(
+    entries: list[dict[str, Any]] | None,
+    max_spells_per_node: int = CORNER_MAX_SPELLS_PER_NODE,
+) -> list[dict[str, Any]]:
+    """Group active (`remaining > 0`) entries by enemy hero into orbital avatar nodes.
+
+    - Within each hero, spells are sorted ascending by remaining seconds.
+    - At most `max_spells_per_node` (default 2) spells attach to one orb; a 3rd active spell
+      on the same hero overflows cleanly into a follow-up single-spell orb for that hero.
+    - Resulting nodes are sorted ascending by each node's fastest-recovering spell.
+    """
+    if not isinstance(entries, list) or not entries:
+        return []
+    cap = max(1, int(max_spells_per_node))
+    grouped: dict[tuple[int, int | None], list[dict[str, Any]]] = {}
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        rem = float(raw.get('remaining') or 0.0)
+        if rem <= 0.0:
+            continue
+        r_idx = int(raw.get('rowIndex', 0))
+        cid = _positive_int(raw.get('championId'))
+        slot_name = str(raw.get('slot') or '')
+        if slot_name not in SLOTS:
+            continue
+        dur = max(1.0, float(raw.get('duration') or rem))
+        disp_sec = max(1, int(raw.get('displaySec') or math.ceil(rem)))
+        item = {
+            **raw,
+            'rowIndex': r_idx,
+            'championId': cid,
+            'slot': slot_name,
+            'remaining': rem,
+            'displaySec': disp_sec,
+            'timeLabel': str(raw.get('timeLabel') or format_corner_remaining(rem)),
+            'duration': dur,
+            'progress': max(0.0, min(1.0, float(raw.get('progress') if raw.get('progress') is not None else rem / dur))),
+            'urgent': bool(rem < CORNER_URGENT_REMAINING_S),
+        }
+        grouped.setdefault((r_idx, cid), []).append(item)
+
+    nodes: list[dict[str, Any]] = []
+    for (r_idx, cid), hero_spells in grouped.items():
+        hero_spells.sort(key=lambda e: (e['remaining'], SLOTS.index(e['slot'])))
+        for i in range(0, len(hero_spells), cap):
+            chunk = hero_spells[i:i + cap]
+            nodes.append({
+                'rowIndex': r_idx,
+                'championId': cid,
+                'spells': chunk,
+                'minRemaining': chunk[0]['remaining'],
+                'urgent': any(e['urgent'] for e in chunk),
+                'primaryProgress': chunk[0]['progress'],
+            })
+
+    nodes.sort(key=lambda n: (n['minRemaining'], n['rowIndex'], SLOTS.index(n['spells'][0]['slot'])))
+    return nodes
+
+
 def should_show_corner_stopwatch(
     *,
     enabled: bool,
@@ -759,7 +820,7 @@ def compute_corner_stopwatch_anchor(
     viewport_height: int,
     strip_size: tuple[int, int],
 ) -> tuple[int, int]:
-    """Anchor the click-through corner strip on the right safe edge (`y ~= 18%`, right inset `12px`).
+    """Anchor the click-through orbital corner stopwatch on the right safe edge (`y ~= 18%`, right inset `8px`).
 
     Strictly avoids top-right game HUD and bottom-right minimap.
     """
@@ -774,23 +835,190 @@ def compute_corner_stopwatch_anchor(
     return int(x), int(y)
 
 
-def _render_corner_r_icon(size: int, *, urgent: bool) -> Image.Image:
+def _render_orbital_orb(
+    champion_id: int | None,
+    progress: float,
+    *,
+    urgent: bool,
+    portrait_d: int,
+    dark_ring_w: int,
+    ring_w: int,
+    glow_pad: int,
+) -> Image.Image:
+    """Render a 2x-supersampled circular enemy portrait with dark separator and 360-deg cooldown ring."""
     from PIL import ImageDraw
     import ranked_ui_style as hx
 
-    s = max(12, int(size))
-    tile = Image.new('RGBA', (s, s), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(tile)
-    bg = (48, 34, 14, 245) if urgent else (16, 26, 40, 245)
-    bd = (248, 206, 98, 250) if urgent else (190, 158, 92, 232)
-    fg = (255, 224, 132, 255) if urgent else (238, 212, 148, 255)
-    draw.rounded_rectangle((0, 0, s - 1, s - 1), radius=max(2, s // 6), fill=bg, outline=bd, width=1)
+    ss = 2
+    outer_r = portrait_d / 2.0 + dark_ring_w + ring_w
+    tile_d = int(math.ceil((outer_r + glow_pad) * 2.0))
+    if (tile_d - portrait_d) % 2 != 0:
+        tile_d += 1
+    big_d = tile_d * ss
+    c = big_d / 2.0
+
+    canvas = Image.new('RGBA', (big_d, big_d), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    r_out = outer_r * ss
+    r_in = (portrait_d / 2.0 + dark_ring_w) * ss
+    r_port = (portrait_d / 2.0) * ss
+    ring_thick = max(2, round(ring_w * ss))
+
+    # Subtle warm-gold outer halo for urgent (<20s) orbs
+    if urgent and glow_pad > 0:
+        for step, alpha in ((glow_pad * ss, 26), (glow_pad * ss * 0.62, 54), (glow_pad * ss * 0.28, 86)):
+            gr = r_out + step
+            draw.ellipse((c - gr, c - gr, c + gr, c + gr), fill=(245, 196, 81, alpha))
+
+    # Anti-blend dark backdrop circle behind ring groove + portrait
+    r_bg = r_out + max(1.0, 0.7 * ss)
+    draw.ellipse((c - r_bg, c - r_bg, c + r_bg, c + r_bg), fill=(8, 12, 18, 224))
+
+    # 360-deg muted groove track
+    ring_bbox = (c - r_out, c - r_out, c + r_out, c + r_out)
+    draw.arc(ring_bbox, start=0, end=360, fill=(22, 32, 46, 212), width=ring_thick)
+
+    # Clockwise 360-deg progress arc starting from 12 o'clock (-90 deg)
+    prog = max(0.0, min(1.0, float(progress)))
+    arc_col = (245, 196, 81, 255) if urgent else (91, 184, 200, 248)
+    if prog > 0.005:
+        sweep = 360.0 * prog
+        if sweep >= 359.0:
+            draw.arc(ring_bbox, start=0, end=360, fill=arc_col, width=ring_thick)
+        else:
+            draw.arc(ring_bbox, start=-90.0, end=-90.0 + sweep, fill=arc_col, width=ring_thick)
+            # Round end-caps for smooth Hextech finish
+            mid_r = (r_in + r_out) / 2.0
+            cap_r = max(1.0, (ring_thick - 0.8) / 2.0)
+            for deg in (-90.0, -90.0 + sweep):
+                rad = math.radians(deg)
+                cx_cap = c + mid_r * math.cos(rad)
+                cy_cap = c + mid_r * math.sin(rad)
+                draw.ellipse((cx_cap - cap_r, cy_cap - cap_r, cx_cap + cap_r, cy_cap + cap_r), fill=arc_col)
+
+    # Crisp dark anti-blend inner ring separating portrait from progress ring
+    draw.ellipse((c - r_in, c - r_in, c + r_in, c + r_in), fill=(7, 11, 17, 248))
+
+    # Subtle outer hairline on ring rim
+    rim_col = (255, 222, 134, 118) if urgent else (154, 196, 212, 68)
+    draw.ellipse((c - r_out, c - r_out, c + r_out, c + r_out), outline=rim_col, width=max(1, ss // 2))
+
+    # Downsample ring + halo 2x -> 1x with LANCZOS for silky AA
+    orb = canvas.resize((tile_d, tile_d), Image.Resampling.LANCZOS)
+
+    # Composite crisp circular enemy champion portrait centered inside the dark ring
+    p_off = (tile_d - portrait_d) // 2
+    portrait = hx.circle_portrait(champion_id, portrait_d)
+    if portrait is not None:
+        orb.alpha_composite(portrait, (p_off, p_off))
+    else:
+        pdraw = ImageDraw.Draw(orb)
+        pdraw.ellipse((p_off, p_off, p_off + portrait_d - 1, p_off + portrait_d - 1), fill=(20, 28, 38, 255))
+        hx.draw_mixed_text(
+            pdraw, tile_d / 2.0, tile_d / 2.0, '?', max(11, round(portrait_d * 0.45)),
+            (180, 174, 158, 255), bold=True, numeric_ascii=True, align='center',
+        )
+    return orb
+
+
+def _render_orbital_spell_badge(
+    slot_name: str,
+    spell_id: int | None,
+    size: int,
+    *,
+    urgent: bool,
+) -> Image.Image:
+    """Render a 2x-supersampled circular spell/R badge with 1.5px dark outline (gold accent when <20s)."""
+    from PIL import ImageChops, ImageDraw
+    import ranked_ui_style as hx
+
+    s = max(11, int(size))
+    ss = 2
+    big = s * ss
+    badge_big = Image.new('RGBA', (big, big), (0, 0, 0, 0))
+    bdraw = ImageDraw.Draw(badge_big)
+
+    # 1.5px dark outer outline + crisp accent ring
+    bdraw.ellipse((0, 0, big - 1, big - 1), fill=(7, 11, 17, 248))
+    ring_inset = max(2, round(1.4 * ss))
+    accent_col = (245, 196, 81, 255) if urgent else (164, 184, 198, 215)
+    bdraw.ellipse((ring_inset, ring_inset, big - 1 - ring_inset, big - 1 - ring_inset), fill=accent_col)
+
+    inner_inset = ring_inset + max(1, round(1.0 * ss))
+    inner_d = max(4, big - 2 * inner_inset)
+    if slot_name == 'R':
+        bg = (46, 33, 12, 255) if urgent else (16, 26, 40, 255)
+        bdraw.ellipse((inner_inset, inner_inset, big - 1 - inner_inset, big - 1 - inner_inset), fill=bg)
+        badge = badge_big.resize((s, s), Image.Resampling.LANCZOS)
+        fg = (255, 218, 112, 255) if urgent else (240, 222, 166, 255)
+        hx.draw_mixed_text(
+            ImageDraw.Draw(badge), s / 2.0, s / 2.0, 'R', max(8, round(s * 0.62)),
+            fg, bold=True, numeric_ascii=True, align='center',
+            stroke_width=1, stroke_fill=(4, 7, 12, 240),
+        )
+        return badge
+
+    s_icon = load_spell_icon(spell_id, inner_d)
+    if s_icon is not None:
+        mask = Image.new('L', (inner_d, inner_d), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, inner_d - 1, inner_d - 1), fill=255)
+        clipped = s_icon.convert('RGBA')
+        clipped.putalpha(ImageChops.multiply(clipped.getchannel('A'), mask))
+        badge_big.alpha_composite(clipped, (inner_inset, inner_inset))
+        return badge_big.resize((s, s), Image.Resampling.LANCZOS)
+
+    bdraw.ellipse((inner_inset, inner_inset, big - 1 - inner_inset, big - 1 - inner_inset), fill=(12, 20, 32, 255))
+    badge = badge_big.resize((s, s), Image.Resampling.LANCZOS)
     hx.draw_mixed_text(
-        draw, s / 2.0, s / 2.0, 'R', max(9, round(s * 0.66)), fg,
-        bold=True, numeric_ascii=True, align='center',
-        stroke_width=1, stroke_fill=(3, 6, 12, 240),
+        ImageDraw.Draw(badge), s / 2.0, s / 2.0, slot_name or '?', max(8, round(s * 0.58)),
+        (240, 224, 176, 255), bold=True, numeric_ascii=True, align='center',
     )
-    return tile
+    return badge
+
+
+def _draw_compact_time_pill(
+    canvas: Image.Image,
+    rect: tuple[int, int, int, int],
+    label: str,
+    font_size: int,
+    *,
+    urgent: bool,
+    align: str = 'center',
+    text_x: float | None = None,
+) -> None:
+    """Draw a sleek translucent dark countdown pill with crisp outlined typography."""
+    from PIL import ImageDraw
+    import ranked_ui_style as hx
+
+    x0, y0, x1, y1 = rect
+    h = max(8, y1 - y0 + 1)
+    radius = max(3, h // 2)
+    draw = ImageDraw.Draw(canvas)
+    fill_col = (34, 24, 10, 228) if urgent else (10, 14, 20, 220)
+    border_col = (245, 196, 81, 195) if urgent else (152, 174, 192, 92)
+    draw.rounded_rectangle((x0, y0, x1, y1), radius=radius, fill=fill_col, outline=border_col, width=1)
+    tx = text_x if text_x is not None else ((x0 + x1) / 2.0)
+    ty = (y0 + y1) / 2.0
+    fg = (255, 214, 102, 255) if urgent else (243, 246, 250, 255)
+    hx.draw_mixed_text(
+        draw, tx, ty, label, font_size, fg,
+        bold=True, numeric_ascii=True, align=align,
+        stroke_width=1, stroke_fill=(4, 7, 12, 236),
+    )
+
+
+def _measure_time_label_width(label: str, font_size: int) -> int:
+    from PIL import ImageDraw
+    import ranked_ui_style as hx
+
+    dummy = ImageDraw.Draw(Image.new('RGBA', (8, 8), (0, 0, 0, 0)))
+    try:
+        font = hx.load_font(font_size, bold=True, numeric_ascii=True)
+        bbox = dummy.textbbox((0, 0), label, font=font, stroke_width=1)
+        return max(10, int(math.ceil(bbox[2] - bbox[0])))
+    except Exception:
+        return max(12, round(len(label) * font_size * 0.62))
 
 
 def render_corner_stopwatch_strip(
@@ -798,129 +1026,113 @@ def render_corner_stopwatch_strip(
     viewport_width: int,
     viewport_height: int,
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render the click-through right-edge residual countdown strip for active enemy spells & ults."""
+    """Render frameless orbital enemy champion portraits with 360-deg cooldown rings & spell badges."""
     if not isinstance(entries, list) or not entries:
         return None
     if viewport_width < 640 or viewport_height < 480:
         return None
 
-    from PIL import ImageDraw
-    import ranked_ui_style as hx
+    nodes = group_corner_stopwatch_nodes(entries, max_spells_per_node=CORNER_MAX_SPELLS_PER_NODE)[:CORNER_MAX_VISIBLE]
+    if not nodes:
+        return None
 
-    visible = entries[:CORNER_MAX_VISIBLE]
     scale = max(0.7, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
 
     def px(v: float) -> int:
         return round(v * scale)
 
-    strip_w = max(116, px(142))
-    head_h = max(20, px(24))
-    row_h = max(26, px(31))
-    pad_b = max(4, px(5))
-    strip_h = head_h + len(visible) * row_h + pad_b
+    portrait_d = max(26, px(36))
+    dark_ring_w = max(2, px(2))
+    ring_w = max(2, px(3))
+    glow_pad = max(2, px(2))
+    orb_outer_r = portrait_d / 2.0 + dark_ring_w + ring_w  # 23px at 1080p
+    orb_d = int(round(orb_outer_r * 2.0))                  # 46px at 1080p
 
-    img = hx.render_arch_panel(
-        strip_w,
-        strip_h,
-        fill_top=(8, 15, 25),
-        fill_bot=(4, 9, 16),
-        fill_alpha=232,
-        border_top=hx.ARCH_BORDER_TOP,
-        border_mid=hx.ARCH_BORDER_MID,
-        border_bot=hx.ARCH_BORDER_BOT,
-        border_alpha=228,
-        border_width=1,
-        inner_groove=False,
-        top_highlight=True,
-        bottom_highlight=False,
-    ).copy()
-    draw = ImageDraw.Draw(img)
+    single_badge_sz = max(12, px(15))
+    dual_badge_sz = max(11, px(14))
+    pill_h = max(12, px(14))
+    time_font_sz = max(9, px(11.0))
+    dual_font_sz = max(9, px(10.6))
+    node_gap = max(6, px(8))
+    pad_y = max(2, px(2))
 
-    # Compact restrained header
-    pad_x = max(7, px(9))
-    dr = max(2.0, 2.4 * scale)
-    hx.draw_hex_diamond(draw, pad_x + dr, head_h / 2.0, dr, (223, 192, 122, 255))
-    hx.draw_mixed_text(
-        draw, pad_x + dr * 2.0 + px(6), head_h / 2.0, '敌方冷却', max(9, px(11.0)),
-        (216, 190, 128, 240), bold=True, stroke_width=1, stroke_fill=hx.TEXT_SHADOW,
-    )
-    hx.draw_mixed_text(
-        draw, strip_w - pad_x, head_h / 2.0, f'{len(entries)}项', max(8, px(9.8)),
-        (146, 142, 132, 210), bold=False, numeric_ascii=True, align='right',
-    )
-    hx.draw_arch_hline(img, 3, strip_w - 4, head_h - 1, color=hx.ARCH_HAIRLINE, alpha=88, feather=px(8))
+    has_dual = any(len(n['spells']) >= 2 for n in nodes)
+    # 1080p: 52px when all single-skill (<=54px), 90px when any dual-skill (<=92px)
+    strip_w = max(74, px(90)) if has_dual else max(44, px(52))
+    orb_right_margin = max(3, px(4))
+    orb_cx = strip_w - orb_right_margin - orb_outer_r
 
-    portrait_sz = max(18, px(21))
-    icon_sz = max(16, px(19))
-    time_sz = max(11, px(13.6))
-    bar_h = max(2, px(2.0))
+    single_node_h = max(orb_d, px(50))  # 50px at 1080p (<=50px)
+    dual_node_h = orb_d                 # 46px at 1080p
 
-    for idx, entry in enumerate(visible):
-        ry = head_h + idx * row_h
-        cy = ry + (row_h - bar_h) / 2.0
-        urgent = bool(entry.get('urgent'))
+    node_heights = [dual_node_h if len(n['spells']) >= 2 else single_node_h for n in nodes]
+    strip_h = pad_y * 2 + sum(node_heights) + max(0, len(nodes) - 1) * node_gap
 
-        if idx > 0:
-            hx.draw_arch_hline(img, 5, strip_w - 6, ry, color=(122, 110, 86), alpha=44, feather=px(6))
+    img = Image.new('RGBA', (strip_w, strip_h), (0, 0, 0, 0))
 
-        if urgent:
-            wash = Image.new('RGBA', (max(4, strip_w - 4), max(4, row_h - 1)), (236, 182, 68, 42))
-            img.alpha_composite(wash, (2, ry + 1))
-            draw = ImageDraw.Draw(img)
-            draw.rectangle((2, ry + 2, 2 + max(2, px(2.5)), ry + row_h - 3), fill=(250, 204, 92, 250))
-        else:
-            draw = ImageDraw.Draw(img)
+    cur_y = pad_y
+    for node, nh in zip(nodes, node_heights):
+        spells = node['spells']
+        primary = spells[0]
+        orb_cy = cur_y + orb_outer_r
 
-        # Enemy champion mini portrait
-        px_x = pad_x + (px(3) if urgent else 0)
-        py_y = round(cy - portrait_sz / 2.0)
-        cid = entry.get('championId')
-        hx.composite_metallic_circle(
-            img, px_x, py_y, portrait_sz, hx.circle_portrait(cid, portrait_sz),
-            preset='self' if urgent else 'enemy', ring_width=max(1, round(1.3 * scale)),
-            fallback_text='?' if not cid else '', fallback_color=(160, 155, 140, 255),
+        orb = _render_orbital_orb(
+            node['championId'],
+            node['primaryProgress'],
+            urgent=node['urgent'],
+            portrait_d=portrait_d,
+            dark_ring_w=dark_ring_w,
+            ring_w=ring_w,
+            glow_pad=glow_pad,
         )
+        ox = round(orb_cx - orb.width / 2.0)
+        oy = round(orb_cy - orb.height / 2.0)
+        img.alpha_composite(orb, (ox, oy))
 
-        # Spell / R icon
-        ix = px_x + portrait_sz + px(6)
-        iy = round(cy - icon_sz / 2.0)
-        slot_name = str(entry.get('slot') or '')
-        if slot_name == 'R':
-            r_tile = _render_corner_r_icon(icon_sz, urgent=urgent)
-            img.alpha_composite(r_tile, (ix, iy))
+        if len(spells) == 1:
+            sp = spells[0]
+            urgent = bool(sp['urgent'])
+            # Single-skill orbital badge hugging lower-right rim (~4:00) cleanly above 6 o'clock pill
+            badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), single_badge_sz, urgent=urgent)
+            bx = min(strip_w - single_badge_sz - 1, round(orb_cx + px(16.5) - single_badge_sz / 2.0))
+            by = round(orb_cy + px(3.0) - single_badge_sz / 2.0)
+            img.alpha_composite(badge, (bx, by))
+
+            # Compact translucent dark countdown pill centered at 6 o'clock over orb bottom rim
+            lbl = str(sp['timeLabel'])
+            tw = _measure_time_label_width(lbl, time_font_sz)
+            pw = min(strip_w - 2, max(px(26), tw + px(8)))
+            px0 = max(1, min(strip_w - pw - 1, round(orb_cx - pw / 2.0)))
+            py1 = min(cur_y + nh - 1, strip_h - 1)
+            py0 = py1 - pill_h + 1
+            _draw_compact_time_pill(img, (px0, py0, px0 + pw - 1, py1), lbl, time_font_sz, urgent=urgent, align='center')
         else:
-            s_icon = load_spell_icon(entry.get('spellId'), icon_sz - 2)
-            draw = ImageDraw.Draw(img)
-            bd_col = (248, 206, 98, 248) if urgent else (146, 118, 66, 220)
-            draw.rectangle((ix, iy, ix + icon_sz - 1, iy + icon_sz - 1), fill=(6, 12, 20, 242), outline=bd_col, width=1)
-            if s_icon is not None:
-                img.alpha_composite(s_icon, (ix + 1, iy + 1))
-            else:
-                hx.draw_mixed_text(
-                    ImageDraw.Draw(img), ix + icon_sz / 2.0, iy + icon_sz / 2.0, slot_name or '?',
-                    max(9, px(10.5)), (240, 224, 176, 255), bold=True, numeric_ascii=True, align='center',
+            # Dual-skill orbital tags: fastest at upper-left (~10 o'clock), second at lower-left (~8 o'clock)
+            # Vertical separation between upper/lower pills is ~6px at 1080p (strictly zero overlap)
+            offsets_y = (-px(10.0), px(10.0))
+            for sp, dy in zip(spells[:2], offsets_y):
+                urgent = bool(sp['urgent'])
+                tag_cy = orb_cy + dy
+                badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), dual_badge_sz, urgent=urgent)
+                icon_cx = orb_cx - px(19.5)
+                ix = round(icon_cx - dual_badge_sz / 2.0)
+                iy = round(tag_cy - dual_badge_sz / 2.0)
+
+                # Compact pill tucked cleanly behind left side of the circular spell badge
+                lbl = str(sp['timeLabel'])
+                tw = _measure_time_label_width(lbl, dual_font_sz)
+                text_right = ix - px(2.5)
+                px0 = max(1, round(text_right - tw - px(5.0)))
+                px1 = min(strip_w - 2, round(icon_cx))
+                py0 = round(tag_cy - pill_h / 2.0)
+                py1 = py0 + pill_h - 1
+                _draw_compact_time_pill(
+                    img, (px0, py0, px1, py1), lbl, dual_font_sz,
+                    urgent=urgent, align='right', text_x=text_right,
                 )
+                img.alpha_composite(badge, (ix, iy))
 
-        # Right-aligned remaining time
-        draw = ImageDraw.Draw(img)
-        t_lbl = str(entry.get('timeLabel') or format_corner_remaining(entry.get('remaining') or 1))
-        t_col = (255, 214, 110, 255) if urgent else (240, 232, 214, 255)
-        hx.draw_mixed_text(
-            draw, strip_w - pad_x, cy, t_lbl, time_sz, t_col,
-            bold=True, numeric_ascii=True, align='right',
-            stroke_width=1, stroke_fill=(3, 6, 12, 246),
-        )
-
-        # 2px bottom progress track inside row
-        bx0 = px_x
-        bx1 = strip_w - pad_x
-        by0 = ry + row_h - bar_h - 1
-        by1 = by0 + bar_h - 1
-        draw.rectangle((bx0, by0, bx1, by1), fill=(18, 26, 38, 215))
-        prog = max(0.0, min(1.0, float(entry.get('progress') or 0.0)))
-        fill_w = max(2, round((bx1 - bx0) * prog))
-        bar_col = (252, 200, 82, 248) if urgent else (188, 158, 92, 224)
-        draw.rectangle((bx0, by0, bx0 + fill_w, by1), fill=bar_col)
+        cur_y += nh + node_gap
 
     anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h))
     return img, anchor
@@ -929,6 +1141,7 @@ def render_corner_stopwatch_strip(
 __all__ = [
     'ADJUST_STEP_S',
     'CORNER_ANCHOR_Y_RATIO',
+    'CORNER_MAX_SPELLS_PER_NODE',
     'CORNER_MAX_VISIBLE',
     'CORNER_RIGHT_INSET_PX',
     'CORNER_URGENT_REMAINING_S',
@@ -947,6 +1160,7 @@ __all__ = [
     'compute_player_item_haste',
     'effective_cooldown',
     'format_corner_remaining',
+    'group_corner_stopwatch_nodes',
     'load_spell_icon',
     'parse_summoner_spell_id',
     'render_corner_stopwatch_strip',
