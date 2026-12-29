@@ -437,7 +437,7 @@ def build_preview_corner_stopwatch_entries() -> list[dict[str, Any]]:
     # Dual-skill hero: Caitlyn Flash (14s, <20s warm-gold urgent) + R (42s)
     sw.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)
     sw.set_timer_for_preview(3, 'R', 42.0, 90.0, game_time=900.0, mono=100.0)
-    # Single-skill heroes: Jayce Ignite (48s) + Viego R (1:26)
+    # Single-skill heroes: Jayce Ignite (48s) + Viego R (86s)
     sw.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)
     sw.set_timer_for_preview(1, 'R', 86.0, 100.0, game_time=900.0, mono=100.0)
     enriched = sw.apply_to_rows(rows, game_time=900.0, mono=100.0)

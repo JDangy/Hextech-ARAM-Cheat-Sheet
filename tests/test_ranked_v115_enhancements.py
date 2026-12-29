@@ -427,32 +427,51 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertFalse(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=[]))
         self.assertTrue(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=entries))
 
+        # Pure seconds formatting across all durations (never m:ss / never contains ':')
+        for secs, expected in ((14.0, '14s'), (59.2, '60s'), (86.0, '86s'), (248.0, '248s'), (300.0, '300s')):
+            lbl = rsw.format_corner_remaining(secs)
+            self.assertEqual(lbl, expected)
+            self.assertNotIn(':', lbl)
+        for e in entries:
+            self.assertNotIn(':', e['timeLabel'])
+            self.assertTrue(e['timeLabel'].endswith('s'))
+
         # Group into orbital avatar nodes: D+F+R for the same enemy hero ALWAYS merge into 1 orb (no split),
         # with summoners (D/F) strictly LEFT and ultimate (R) strictly RIGHT.
         sw_multi = rsw.RankedSpellStopwatch()
         sw_multi.set_timer_for_preview(3, 'D', 14.0, 300.0, game_time=900.0, mono=100.0)   # Caitlyn Flash
         sw_multi.set_timer_for_preview(3, 'R', 42.0, 90.0, game_time=900.0, mono=100.0)    # Caitlyn R
-        sw_multi.set_timer_for_preview(3, 'F', 165.0, 240.0, game_time=900.0, mono=100.0)  # Caitlyn Heal/Barrier
-        sw_multi.set_timer_for_preview(2, 'F', 48.0, 180.0, game_time=900.0, mono=100.0)   # Jayce Ignite
+        sw_multi.set_timer_for_preview(3, 'F', 248.0, 300.0, game_time=900.0, mono=100.0)  # Caitlyn 3-digit 248s
+        sw_multi.set_timer_for_preview(2, 'F', 300.0, 300.0, game_time=900.0, mono=100.0)  # Jayce 3-digit 300s
         multi_entries = rsw.collect_corner_stopwatch_entries(sw_multi.apply_to_rows(rows, game_time=900.0, mono=100.0))
+        self.assertTrue(all(':' not in e['timeLabel'] for e in multi_entries))
         nodes = rsw.group_corner_stopwatch_nodes(multi_entries)
         self.assertEqual(len(nodes), 2, 'All 3 spells (D+F+R) on Caitlyn must merge onto 1 single orb')
         self.assertEqual([n['rowIndex'] for n in nodes], [3, 2])
         self.assertEqual([s['slot'] for s in nodes[0]['summoners']], ['D', 'F'])
+        self.assertEqual(nodes[0]['summoners'][1]['timeLabel'], '248s')
         self.assertEqual(nodes[0]['ultimate']['slot'], 'R')
         self.assertEqual([s['slot'] for s in nodes[1]['summoners']], ['F'])
+        self.assertEqual(nodes[1]['summoners'][0]['timeLabel'], '300s')
         self.assertIsNone(nodes[1]['ultimate'])
         self.assertEqual([n['minRemaining'] for n in nodes], sorted(n['minRemaining'] for n in nodes))
         self.assertTrue(nodes[0]['urgent'])
         self.assertFalse(nodes[1]['urgent'])
 
-        # Left-only (summoners only) & right-only (R only) stay <= 92px wide; single node height <= 48px
+        # 3-digit 248s / 300s multi-spell render succeeds cleanly within compact bounds
+        multi_img, (mx, my) = rsw.render_corner_stopwatch_strip(multi_entries, 1920, 1080)
+        self.assertLessEqual(multi_img.width, 136)
+        self.assertEqual(mx, 1920 - multi_img.width - 8)
+        self.assertGreaterEqual(my, round(1080 * 0.08))
+        self.assertLess(my + multi_img.height, round(1080 * 0.68))
+
+        # Left-only (summoners only) & right-only (R only) stay <= 96px wide; single node height <= 48px
         left_only = [e for e in multi_entries if e['slot'] in ('D', 'F')]
         right_only = [e for e in multi_entries if e['slot'] == 'R']
         l_img, (lx, ly) = rsw.render_corner_stopwatch_strip(left_only, 1920, 1080)
         r_img, (rx, ry) = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
-        self.assertLessEqual(l_img.width, 92)
-        self.assertLessEqual(r_img.width, 92)
+        self.assertLessEqual(l_img.width, 96)
+        self.assertLessEqual(r_img.width, 96)
         self.assertLessEqual(r_img.height, 52)  # 1 node <= 48px + 4px pad
         self.assertEqual(lx, 1920 - l_img.width - 8)
         self.assertEqual(rx, 1920 - r_img.width - 8)
@@ -465,27 +484,58 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         # Verify strict LEFT=summoners, RIGHT=R pixel placement on single-hero renders
         one_left_img, _ = rsw.render_corner_stopwatch_strip([left_only[-1]], 1920, 1080)
         one_right_img, _ = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
-        # Left-only orb sits near right edge -> leftmost column band has opaque pill pixels, far right beyond orb is empty
         left_band_opaque = sum(
-            1 for y in range(one_left_img.height) for x in range(0, 24)
+            1 for y in range(one_left_img.height) for x in range(0, 26)
             if one_left_img.getpixel((x, y))[3] >= 120
         )
         self.assertGreater(left_band_opaque, 40, 'Left-only summoner pill must occupy left wing')
         right_band_opaque = sum(
-            1 for y in range(one_right_img.height) for x in range(one_right_img.width - 24, one_right_img.width)
+            1 for y in range(one_right_img.height) for x in range(one_right_img.width - 26, one_right_img.width)
             if one_right_img.getpixel((x, y))[3] >= 120
         )
         self.assertGreater(right_band_opaque, 40, 'Right-only R pill must occupy right wing')
 
-        # Render preview mix (both-sides Caitlyn + left-only Jayce + right-only Viego) -> width <= 132px, warm-gold <20s present
+        # Own team side determines docking edge: own Blue (enemy_side='right') -> left edge; own Red (enemy_side='left') -> right edge
+        self.assertEqual(rsw.resolve_corner_stopwatch_side('right'), 'left')
+        self.assertEqual(rsw.resolve_corner_stopwatch_side('left'), 'right')
+
+        # Render preview mix (both-sides Caitlyn + left-only Jayce + right-only Viego 86s) -> width <= 136px
         preview_entries = rp.build_preview_corner_stopwatch_entries()
-        p_rendered = rsw.render_corner_stopwatch_strip(preview_entries, 1920, 1080)
+        self.assertTrue(all(':' not in e['timeLabel'] for e in preview_entries))
+        self.assertIn('86s', [e['timeLabel'] for e in preview_entries])
+        p_rendered = rsw.render_corner_stopwatch_strip(
+            preview_entries, 1920, 1080, side=rsw.resolve_corner_stopwatch_side('left'),
+        )
+        p_rendered_left = rsw.render_corner_stopwatch_strip(
+            preview_entries, 1920, 1080, side=rsw.resolve_corner_stopwatch_side('right'),
+        )
         self.assertIsNotNone(p_rendered)
+        self.assertIsNotNone(p_rendered_left)
         p_img, (px_a, py_a) = p_rendered
-        self.assertLessEqual(p_img.width, 132)
+        p_img_l, (px_l, py_l) = p_rendered_left
+        # Internal layout is strictly invariant (LEFT=D/F, RIGHT=R, zero mirroring) across both screen edges
+        self.assertEqual(p_img.size, p_img_l.size)
+        self.assertEqual(p_img.tobytes(), p_img_l.tobytes())
+        self.assertLessEqual(p_img.width, 136)
         self.assertLessEqual(p_img.height, 175)
         self.assertEqual(px_a, 1920 - p_img.width - 8)
+        self.assertEqual(px_l, 8)
+        self.assertEqual(py_a, py_l)
         self.assertLess(py_a + p_img.height, round(1080 * 0.68))
+
+        # Verify left/right edge safe-zone docking across 720p / 1080p / 1440p (avoids top-left target, chat, HUD, minimap)
+        for vw, vh in ((1280, 720), (1920, 1080), (2560, 1440)):
+            sc = max(0.7, min(vh / 1080.0, vw / 1920.0, 2.0))
+            inset = max(4, round(rsw.CORNER_RIGHT_INSET_PX * sc))
+            im_l, (ax_l, ay_l) = rsw.render_corner_stopwatch_strip(preview_entries, vw, vh, side='left')
+            im_r, (ax_r, ay_r) = rsw.render_corner_stopwatch_strip(preview_entries, vw, vh, side='right')
+            self.assertEqual(ax_l, inset)
+            self.assertEqual(ax_r, vw - im_r.width - inset)
+            self.assertEqual(ay_l, ay_r)
+            self.assertGreaterEqual(ay_l, round(vh * 0.08))
+            self.assertLess(ay_l + im_l.height, round(vh * 0.68))
+            self.assertEqual(im_l.tobytes(), im_r.tobytes())
+
         for cx, cy in ((0, 0), (p_img.width - 1, 0), (0, p_img.height - 1), (p_img.width - 1, p_img.height - 1)):
             self.assertEqual(p_img.getpixel((cx, cy))[3], 0, f'Dual-wing strip corner ({cx},{cy}) must be transparent')
         # Verify warm-gold (#F5C451 / #FFD666) pixels exist for the <20s urgent orb
@@ -502,9 +552,12 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertFalse(rsw.should_show_corner_stopwatch(enabled=True, tab_held=False, entries=expired_entries))
         self.assertIsNone(rsw.render_corner_stopwatch_strip(expired_entries, 1920, 1080))
 
-        # Verify overlay.py creates corner strip as pure click-through decorative Panel (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+        # Verify overlay.py creates corner strip as pure click-through decorative Panel and tracks corner_side in key
         overlay_src = (ROOT / 'src' / 'overlay.py').read_text(encoding='utf-8')
         self.assertIn('self.ranked_corner_timers_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)', overlay_src)
+        self.assertIn('corner_side = resolve_corner_stopwatch_side(enemy_side)', overlay_src)
+        self.assertIn('key = (owner.target_hwnd, tuple(rect), corner_side, entry_sig)', overlay_src)
+        self.assertIn('render_corner_stopwatch_strip(entries, rect[2] - rect[0], rect[3] - rect[1], side=corner_side)', overlay_src)
         win_src = (ROOT / 'src' / 'win_overlay.py').read_text(encoding='utf-8')
         self.assertIn('WS_EX_NOACTIVATE', win_src)
         self.assertIn('WS_EX_TRANSPARENT', win_src)

@@ -48,7 +48,8 @@ DOUBLE_CLICK_THROTTLE_S = 0.4
 ADJUST_STEP_S = 10.0
 URGENT_REMAINING_S = 30.0
 CORNER_URGENT_REMAINING_S = 20.0
-CORNER_RIGHT_INSET_PX = 8
+CORNER_EDGE_INSET_PX = 8
+CORNER_RIGHT_INSET_PX = CORNER_EDGE_INSET_PX
 CORNER_ANCHOR_Y_RATIO = 0.18
 CORNER_MAX_VISIBLE = 8
 CORNER_MAX_SPELLS_PER_NODE = 3
@@ -698,12 +699,9 @@ class RankedSpellStopwatch:
 
 
 def format_corner_remaining(seconds: int | float) -> str:
-    """Format compact remaining countdown text for the right-edge corner strip (`18s` / `1:26`)."""
+    """Format compact remaining countdown text strictly in pure seconds (`14s` / `86s` / `248s`)."""
     sec = max(1, int(math.ceil(float(seconds))))
-    if sec < 60:
-        return f'{sec}s'
-    mins, rem = divmod(sec, 60)
-    return f'{mins}:{rem:02d}'
+    return f'{sec}s'
 
 
 def collect_corner_stopwatch_entries(enriched_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -821,19 +819,36 @@ def should_show_corner_stopwatch(
     return bool(enabled and not tab_held and entries and len(entries) > 0)
 
 
+def resolve_corner_stopwatch_side(enemy_side: str | None) -> str:
+    """Resolve screen edge for the frameless orbital stopwatch by OWN team side.
+
+    - Own team is Blue (`enemy_side == 'right'`) -> dock on screen `'left'` edge.
+    - Own team is Red (`enemy_side == 'left'`) -> dock on screen `'right'` edge.
+    """
+    return 'left' if str(enemy_side or 'right').strip().lower() == 'right' else 'right'
+
+
 def compute_corner_stopwatch_anchor(
     viewport_width: int,
     viewport_height: int,
     strip_size: tuple[int, int],
+    *,
+    side: str = 'right',
 ) -> tuple[int, int]:
-    """Anchor the click-through orbital corner stopwatch on the right safe edge (`y ~= 18%`, right inset `8px`).
+    """Anchor the click-through orbital stopwatch on the screen safe edge (`y ~= 18%`, inset `8px` @ 1080p).
 
-    Strictly avoids top-right game HUD and bottom-right minimap.
+    - `side == 'left'` (own team Blue): docks along left safe edge, clearing top-left target bar & bottom-left chat.
+    - `side == 'right'` (own team Red): docks along right safe edge, clearing top-right HUD & bottom-right minimap.
     """
     vw = max(1, int(viewport_width))
     vh = max(1, int(viewport_height))
     sw, sh = int(strip_size[0]), int(strip_size[1])
-    x = max(4, vw - sw - CORNER_RIGHT_INSET_PX)
+    scale = max(0.7, min(vh / 1080.0, vw / 1920.0, 2.0))
+    inset = max(4, round(CORNER_RIGHT_INSET_PX * scale))
+    if str(side or 'right').strip().lower() == 'left':
+        x = max(4, min(vw - sw - 4, inset))
+    else:
+        x = max(4, vw - sw - inset)
     preferred_y = round(vh * CORNER_ANCHOR_Y_RATIO)
     min_y = max(12, round(vh * 0.08))
     max_y = max(min_y, round(vh * 0.68) - sh)
@@ -1031,12 +1046,13 @@ def render_corner_stopwatch_strip(
     entries: list[dict[str, Any]] | None,
     viewport_width: int,
     viewport_height: int,
+    *,
+    side: str = 'right',
 ) -> tuple[Image.Image, tuple[int, int]] | None:
     """Render frameless orbital enemy champion portraits with 360-deg rings: LEFT=D/F, RIGHT=R.
 
-    All enemy orbs align strictly along one vertical center axis, with dynamic compact left/right
-    wings so left-only or right-only layouts stay <=92px wide and dual-sided layouts stay <=132px
-    wide at 1080p, with each node <=48px tall and 100% transparent canvas corners.
+    Internal orb layout is invariant (always LEFT=Summoner Spells, RIGHT=Ultimate, pure seconds)
+    regardless of docking `side` (`'left'` for Blue enemy, `'right'` for Red enemy).
     """
     if not isinstance(entries, list) or not entries:
         return None
@@ -1062,18 +1078,19 @@ def render_corner_stopwatch_strip(
     badge_sz = max(11, px(14))
     pill_h = max(12, px(14))
     tag_font_sz = max(9, px(10.6))
+    tag_font_sz_3d = max(8, px(9.8))
     node_gap = max(6, px(8))
     pad_y = max(2, px(2))
 
     has_left = any(len(n['summoners']) > 0 for n in nodes)
     has_right = any(n['ultimate'] is not None for n in nodes)
 
-    wing_w = max(32, px(40))
+    wing_w = max(35, px(43))
     bare_margin = max(2, px(3))
     left_space = wing_w if has_left else bare_margin
     right_space = wing_w if has_right else bare_margin
 
-    # 1080p widths: left-only=89px (<=92), right-only=89px (<=92), both=126px (<=132)
+    # 1080p widths: single wing = 92px (<=96), both wings = 132px (<=136); fits 3-digit '300s' cleanly
     strip_w = left_space + orb_d + right_space
     orb_cx = left_space + orb_outer_r
 
@@ -1118,14 +1135,15 @@ def render_corner_stopwatch_strip(
             iy = round(tag_cy - badge_sz / 2.0)
 
             lbl = str(sp['timeLabel'])
-            tw = _measure_time_label_width(lbl, tag_font_sz)
+            fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
+            tw = _measure_time_label_width(lbl, fsz)
             text_right = ix - px(2.5)
             px0 = max(1, round(text_right - tw - px(5.0)))
             px1 = min(strip_w - 2, round(icon_cx))
             py0 = round(tag_cy - pill_h / 2.0)
             py1 = py0 + pill_h - 1
             _draw_compact_time_pill(
-                img, (px0, py0, px1, py1), lbl, tag_font_sz,
+                img, (px0, py0, px1, py1), lbl, fsz,
                 urgent=urgent, align='right', text_x=text_right,
             )
             img.alpha_composite(badge, (ix, iy))
@@ -1141,25 +1159,27 @@ def render_corner_stopwatch_strip(
             iy = round(tag_cy - badge_sz / 2.0)
 
             lbl = str(ult['timeLabel'])
-            tw = _measure_time_label_width(lbl, tag_font_sz)
+            fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
+            tw = _measure_time_label_width(lbl, fsz)
             text_left = ix + badge_sz + px(2.5)
             px0 = max(1, round(icon_cx))
             px1 = min(strip_w - 2, round(text_left + tw + px(5.0)))
             py0 = round(tag_cy - pill_h / 2.0)
             py1 = py0 + pill_h - 1
             _draw_compact_time_pill(
-                img, (px0, py0, px1, py1), lbl, tag_font_sz,
+                img, (px0, py0, px1, py1), lbl, fsz,
                 urgent=urgent, align='left', text_x=text_left,
             )
             img.alpha_composite(badge, (ix, iy))
 
-    anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h))
+    anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h), side=side)
     return img, anchor
 
 
 __all__ = [
     'ADJUST_STEP_S',
     'CORNER_ANCHOR_Y_RATIO',
+    'CORNER_EDGE_INSET_PX',
     'CORNER_MAX_SPELLS_PER_NODE',
     'CORNER_MAX_VISIBLE',
     'CORNER_RIGHT_INSET_PX',
@@ -1183,6 +1203,7 @@ __all__ = [
     'load_spell_icon',
     'parse_summoner_spell_id',
     'render_corner_stopwatch_strip',
+    'resolve_corner_stopwatch_side',
     'resolve_enemy_side',
     'should_show_corner_stopwatch',
     'spell_asset_search_dirs',

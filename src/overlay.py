@@ -2315,7 +2315,7 @@ class Shower:
         enemy_cids = tuple(p.get('championId') if isinstance(p, dict) else None for p in enemy_team[:5])
         match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key, enemy_cids)
         sw.sync_match(match_key, active=True)
-        self._ranked_stopwatch_roster = (list(enemy_team), enemy_live_team)
+        self._ranked_stopwatch_roster = (list(enemy_team), enemy_live_team, dock_side)
 
         gt = self._effective_game_time(state)
         mono_now = time.monotonic()
@@ -2553,6 +2553,7 @@ class Shower:
             build_enemy_stopwatch_rows,
             collect_corner_stopwatch_entries,
             render_corner_stopwatch_strip,
+            resolve_corner_stopwatch_side,
             should_show_corner_stopwatch,
         )
 
@@ -2579,7 +2580,9 @@ class Shower:
         if not roster:
             self.hide_ranked_corner_timers()
             return
-        enemy_team, enemy_live_team = roster
+        enemy_team, enemy_live_team = roster[0], roster[1]
+        enemy_side = roster[2] if len(roster) >= 3 else ('left' if str(enemy_live_team or '').upper() == 'ORDER' else 'right')
+        corner_side = resolve_corner_stopwatch_side(enemy_side)
         svc = self._ranked_stats_service()
         live_pl = svc.current_live_playerlist()
         enemy_rows = build_enemy_stopwatch_rows(
@@ -2598,11 +2601,11 @@ class Shower:
             (e['rowIndex'], e['slot'], e['championId'], e['spellId'], e['displaySec'], e['remaining'] < CORNER_URGENT_REMAINING_S)
             for e in entries
         )
-        key = (owner.target_hwnd, tuple(rect), entry_sig)
+        key = (owner.target_hwnd, tuple(rect), corner_side, entry_sig)
         panel = getattr(self, 'ranked_corner_timers_panel', None)
         if key == getattr(self, 'ranked_corner_timers_key', None) and panel is not None and panel.visible:
             return
-        rendered = render_corner_stopwatch_strip(entries, rect[2] - rect[0], rect[3] - rect[1])
+        rendered = render_corner_stopwatch_strip(entries, rect[2] - rect[0], rect[3] - rect[1], side=corner_side)
         if rendered is None:
             self.hide_ranked_corner_timers()
             return
