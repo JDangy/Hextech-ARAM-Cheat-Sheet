@@ -1049,10 +1049,11 @@ def render_corner_stopwatch_strip(
     *,
     side: str = 'right',
 ) -> tuple[Image.Image, tuple[int, int]] | None:
-    """Render frameless orbital enemy champion portraits with 360-deg rings: LEFT=D/F, RIGHT=R.
+    """Render mirrored frameless orbital enemy champion portraits with 360-deg rings.
 
-    Internal orb layout is invariant (always LEFT=Summoner Spells, RIGHT=Ultimate, pure seconds)
-    regardless of docking `side` (`'left'` for Blue enemy, `'right'` for Red enemy).
+    Strict inner/outer symmetry (pure seconds, D+F+R merged onto 1 orb):
+      - `side == 'right'` (own Red team, right edge): inner LEFT = Summoner Spells (D/F), outer RIGHT = Ultimate (R).
+      - `side == 'left'` (own Blue team, left edge): outer LEFT = Ultimate (R), inner RIGHT = Summoner Spells (D/F).
     """
     if not isinstance(entries, list) or not entries:
         return None
@@ -1063,6 +1064,7 @@ def render_corner_stopwatch_strip(
     if not nodes:
         return None
 
+    is_left_dock = str(side or 'right').strip().lower() == 'left'
     scale = max(0.7, min(viewport_height / 1080.0, viewport_width / 1920.0, 2.0))
 
     def px(v: float) -> int:
@@ -1082,13 +1084,15 @@ def render_corner_stopwatch_strip(
     node_gap = max(6, px(8))
     pad_y = max(2, px(2))
 
-    has_left = any(len(n['summoners']) > 0 for n in nodes)
-    has_right = any(n['ultimate'] is not None for n in nodes)
+    has_summ = any(len(n['summoners']) > 0 for n in nodes)
+    has_ult = any(n['ultimate'] is not None for n in nodes)
+    has_left_wing = has_ult if is_left_dock else has_summ
+    has_right_wing = has_summ if is_left_dock else has_ult
 
     wing_w = max(35, px(43))
     bare_margin = max(2, px(3))
-    left_space = wing_w if has_left else bare_margin
-    right_space = wing_w if has_right else bare_margin
+    left_space = wing_w if has_left_wing else bare_margin
+    right_space = wing_w if has_right_wing else bare_margin
 
     # 1080p widths: single wing = 92px (<=96), both wings = 132px (<=136); fits 3-digit '300s' cleanly
     strip_w = left_space + orb_d + right_space
@@ -1099,6 +1103,52 @@ def render_corner_stopwatch_strip(
     strip_h = pad_y * 2 + len(nodes) * node_h + max(0, len(nodes) - 1) * node_gap
 
     img = Image.new('RGBA', (strip_w, strip_h), (0, 0, 0, 0))
+
+    def _draw_left_tag(sp: dict[str, Any], orb_cy: float, dy: float) -> None:
+        urgent = bool(sp['urgent'])
+        tag_cy = orb_cy + dy
+        slot_name = str(sp['slot'])
+        badge = _render_orbital_spell_badge(slot_name, sp.get('spellId') if slot_name != 'R' else None, badge_sz, urgent=urgent)
+        icon_cx = orb_cx - px(20.0)
+        ix = round(icon_cx - badge_sz / 2.0)
+        iy = round(tag_cy - badge_sz / 2.0)
+
+        lbl = str(sp['timeLabel'])
+        fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
+        tw = _measure_time_label_width(lbl, fsz)
+        text_right = ix - px(2.5)
+        px0 = max(1, round(text_right - tw - px(5.0)))
+        px1 = min(strip_w - 2, round(icon_cx))
+        py0 = round(tag_cy - pill_h / 2.0)
+        py1 = py0 + pill_h - 1
+        _draw_compact_time_pill(
+            img, (px0, py0, px1, py1), lbl, fsz,
+            urgent=urgent, align='right', text_x=text_right,
+        )
+        img.alpha_composite(badge, (ix, iy))
+
+    def _draw_right_tag(sp: dict[str, Any], orb_cy: float, dy: float) -> None:
+        urgent = bool(sp['urgent'])
+        tag_cy = orb_cy + dy
+        slot_name = str(sp['slot'])
+        badge = _render_orbital_spell_badge(slot_name, sp.get('spellId') if slot_name != 'R' else None, badge_sz, urgent=urgent)
+        icon_cx = orb_cx + px(20.0)
+        ix = round(icon_cx - badge_sz / 2.0)
+        iy = round(tag_cy - badge_sz / 2.0)
+
+        lbl = str(sp['timeLabel'])
+        fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
+        tw = _measure_time_label_width(lbl, fsz)
+        text_left = ix + badge_sz + px(2.5)
+        px0 = max(1, round(icon_cx))
+        px1 = min(strip_w - 2, round(text_left + tw + px(5.0)))
+        py0 = round(tag_cy - pill_h / 2.0)
+        py1 = py0 + pill_h - 1
+        _draw_compact_time_pill(
+            img, (px0, py0, px1, py1), lbl, fsz,
+            urgent=urgent, align='left', text_x=text_left,
+        )
+        img.alpha_composite(badge, (ix, iy))
 
     for idx, node in enumerate(nodes):
         cur_y = pad_y + idx * (node_h + node_gap)
@@ -1117,60 +1167,27 @@ def render_corner_stopwatch_strip(
         oy = round(orb_cy - orb.height / 2.0)
         img.alpha_composite(orb, (ox, oy))
 
-        # LEFT wing: Summoner Spells (D / F) exclusively
         summoners = node['summoners']
         if len(summoners) == 1:
-            left_offsets = (0.0,)                # 9 o'clock vertically centered
+            summ_offsets = (0.0,)                # 9 o'clock (right dock) / 3 o'clock (left dock)
         elif len(summoners) >= 2:
-            left_offsets = (-px(9.5), px(9.5))   # ~10 o'clock & ~8 o'clock (~5px gap, zero overlap)
+            summ_offsets = (-px(9.5), px(9.5))   # 10 & 8 o'clock (right dock) / 2 & 4 o'clock (left dock)
         else:
-            left_offsets = ()
+            summ_offsets = ()
 
-        for sp, dy in zip(summoners[:2], left_offsets):
-            urgent = bool(sp['urgent'])
-            tag_cy = orb_cy + dy
-            badge = _render_orbital_spell_badge(sp['slot'], sp.get('spellId'), badge_sz, urgent=urgent)
-            icon_cx = orb_cx - px(20.0)
-            ix = round(icon_cx - badge_sz / 2.0)
-            iy = round(tag_cy - badge_sz / 2.0)
-
-            lbl = str(sp['timeLabel'])
-            fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
-            tw = _measure_time_label_width(lbl, fsz)
-            text_right = ix - px(2.5)
-            px0 = max(1, round(text_right - tw - px(5.0)))
-            px1 = min(strip_w - 2, round(icon_cx))
-            py0 = round(tag_cy - pill_h / 2.0)
-            py1 = py0 + pill_h - 1
-            _draw_compact_time_pill(
-                img, (px0, py0, px1, py1), lbl, fsz,
-                urgent=urgent, align='right', text_x=text_right,
-            )
-            img.alpha_composite(badge, (ix, iy))
-
-        # RIGHT wing: Ultimate (R) exclusively at 3 o'clock (icon hugs orb right rim, time faces outward)
         ult = node['ultimate']
-        if isinstance(ult, dict):
-            urgent = bool(ult['urgent'])
-            tag_cy = orb_cy
-            badge = _render_orbital_spell_badge('R', None, badge_sz, urgent=urgent)
-            icon_cx = orb_cx + px(20.0)
-            ix = round(icon_cx - badge_sz / 2.0)
-            iy = round(tag_cy - badge_sz / 2.0)
-
-            lbl = str(ult['timeLabel'])
-            fsz = tag_font_sz_3d if len(lbl) >= 4 else tag_font_sz
-            tw = _measure_time_label_width(lbl, fsz)
-            text_left = ix + badge_sz + px(2.5)
-            px0 = max(1, round(icon_cx))
-            px1 = min(strip_w - 2, round(text_left + tw + px(5.0)))
-            py0 = round(tag_cy - pill_h / 2.0)
-            py1 = py0 + pill_h - 1
-            _draw_compact_time_pill(
-                img, (px0, py0, px1, py1), lbl, fsz,
-                urgent=urgent, align='left', text_x=text_left,
-            )
-            img.alpha_composite(badge, (ix, iy))
+        if is_left_dock:
+            # Own Blue (left edge): outer LEFT = R, inner RIGHT = Summoner Spells (D/F)
+            if isinstance(ult, dict):
+                _draw_left_tag(ult, orb_cy, 0.0)
+            for sp, dy in zip(summoners[:2], summ_offsets):
+                _draw_right_tag(sp, orb_cy, dy)
+        else:
+            # Own Red (right edge): inner LEFT = Summoner Spells (D/F), outer RIGHT = R
+            for sp, dy in zip(summoners[:2], summ_offsets):
+                _draw_left_tag(sp, orb_cy, dy)
+            if isinstance(ult, dict):
+                _draw_right_tag(ult, orb_cy, 0.0)
 
     anchor = compute_corner_stopwatch_anchor(viewport_width, viewport_height, (strip_w, strip_h), side=side)
     return img, anchor

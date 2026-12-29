@@ -458,42 +458,45 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertTrue(nodes[0]['urgent'])
         self.assertFalse(nodes[1]['urgent'])
 
-        # 3-digit 248s / 300s multi-spell render succeeds cleanly within compact bounds
-        multi_img, (mx, my) = rsw.render_corner_stopwatch_strip(multi_entries, 1920, 1080)
-        self.assertLessEqual(multi_img.width, 136)
-        self.assertEqual(mx, 1920 - multi_img.width - 8)
-        self.assertGreaterEqual(my, round(1080 * 0.08))
-        self.assertLess(my + multi_img.height, round(1080 * 0.68))
+        # 3-digit 248s / 300s D+F+R multi-spell render succeeds cleanly on BOTH left and right docks
+        for dock in ('right', 'left'):
+            multi_img, (mx, my) = rsw.render_corner_stopwatch_strip(multi_entries, 1920, 1080, side=dock)
+            self.assertLessEqual(multi_img.width, 136)
+            expected_mx = 8 if dock == 'left' else (1920 - multi_img.width - 8)
+            self.assertEqual(mx, expected_mx)
+            self.assertGreaterEqual(my, round(1080 * 0.08))
+            self.assertLess(my + multi_img.height, round(1080 * 0.68))
 
-        # Left-only (summoners only) & right-only (R only) stay <= 96px wide; single node height <= 48px
+        # Single-wing width <= 96px on BOTH edges; single node height <= 48px
         left_only = [e for e in multi_entries if e['slot'] in ('D', 'F')]
         right_only = [e for e in multi_entries if e['slot'] == 'R']
-        l_img, (lx, ly) = rsw.render_corner_stopwatch_strip(left_only, 1920, 1080)
-        r_img, (rx, ry) = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
-        self.assertLessEqual(l_img.width, 96)
-        self.assertLessEqual(r_img.width, 96)
-        self.assertLessEqual(r_img.height, 52)  # 1 node <= 48px + 4px pad
-        self.assertEqual(lx, 1920 - l_img.width - 8)
-        self.assertEqual(rx, 1920 - r_img.width - 8)
-        self.assertGreaterEqual(ly, round(1080 * 0.08))
-        self.assertLess(ly + l_img.height, round(1080 * 0.68))
-        for im in (l_img, r_img):
-            for cx, cy in ((0, 0), (im.width - 1, 0), (0, im.height - 1), (im.width - 1, im.height - 1)):
-                self.assertEqual(im.getpixel((cx, cy))[3], 0, f'Corner ({cx},{cy}) must be transparent')
+        for dock in ('right', 'left'):
+            s_im, (sx, sy) = rsw.render_corner_stopwatch_strip(left_only, 1920, 1080, side=dock)
+            u_im, (ux, uy) = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080, side=dock)
+            self.assertLessEqual(s_im.width, 96)
+            self.assertLessEqual(u_im.width, 96)
+            self.assertLessEqual(u_im.height, 52)  # 1 node <= 48px + 4px pad
+            self.assertEqual(sx, 8 if dock == 'left' else (1920 - s_im.width - 8))
+            self.assertEqual(ux, 8 if dock == 'left' else (1920 - u_im.width - 8))
+            for im in (s_im, u_im):
+                for cx, cy in ((0, 0), (im.width - 1, 0), (0, im.height - 1), (im.width - 1, im.height - 1)):
+                    self.assertEqual(im.getpixel((cx, cy))[3], 0, f'Corner ({cx},{cy}) must be transparent')
 
-        # Verify strict LEFT=summoners, RIGHT=R pixel placement on single-hero renders
-        one_left_img, _ = rsw.render_corner_stopwatch_strip([left_only[-1]], 1920, 1080)
-        one_right_img, _ = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080)
-        left_band_opaque = sum(
-            1 for y in range(one_left_img.height) for x in range(0, 26)
-            if one_left_img.getpixel((x, y))[3] >= 120
-        )
-        self.assertGreater(left_band_opaque, 40, 'Left-only summoner pill must occupy left wing')
-        right_band_opaque = sum(
-            1 for y in range(one_right_img.height) for x in range(one_right_img.width - 26, one_right_img.width)
-            if one_right_img.getpixel((x, y))[3] >= 120
-        )
-        self.assertGreater(right_band_opaque, 40, 'Right-only R pill must occupy right wing')
+        # Verify mirrored inner/outer pixel placement:
+        # side='right' (Red own): summoners on LEFT (inner), R on RIGHT (outer)
+        # side='left'  (Blue own): R on LEFT (outer), summoners on RIGHT (inner)
+        def _band_opaque(im, x0, x1):
+            return sum(1 for y in range(im.height) for x in range(x0, x1) if im.getpixel((x, y))[3] >= 120)
+
+        summ_r_dock, _ = rsw.render_corner_stopwatch_strip([left_only[-1]], 1920, 1080, side='right')
+        ult_r_dock, _ = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080, side='right')
+        self.assertGreater(_band_opaque(summ_r_dock, 0, 26), 40, 'side=right: summoner pill must occupy LEFT (inner)')
+        self.assertGreater(_band_opaque(ult_r_dock, ult_r_dock.width - 26, ult_r_dock.width), 40, 'side=right: R pill must occupy RIGHT (outer)')
+
+        summ_l_dock, _ = rsw.render_corner_stopwatch_strip([left_only[-1]], 1920, 1080, side='left')
+        ult_l_dock, _ = rsw.render_corner_stopwatch_strip(right_only, 1920, 1080, side='left')
+        self.assertGreater(_band_opaque(summ_l_dock, summ_l_dock.width - 26, summ_l_dock.width), 40, 'side=left: summoner pill must occupy RIGHT (inner)')
+        self.assertGreater(_band_opaque(ult_l_dock, 0, 26), 40, 'side=left: R pill must occupy LEFT (outer)')
 
         # Own team side determines docking edge: own Blue (enemy_side='right') -> left edge; own Red (enemy_side='left') -> right edge
         self.assertEqual(rsw.resolve_corner_stopwatch_side('right'), 'left')
@@ -513,9 +516,9 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
         self.assertIsNotNone(p_rendered_left)
         p_img, (px_a, py_a) = p_rendered
         p_img_l, (px_l, py_l) = p_rendered_left
-        # Internal layout is strictly invariant (LEFT=D/F, RIGHT=R, zero mirroring) across both screen edges
+        # Same compact dimensions, strictly mirrored content (pixels differ because wings mirror)
         self.assertEqual(p_img.size, p_img_l.size)
-        self.assertEqual(p_img.tobytes(), p_img_l.tobytes())
+        self.assertNotEqual(p_img.tobytes(), p_img_l.tobytes())
         self.assertLessEqual(p_img.width, 136)
         self.assertLessEqual(p_img.height, 175)
         self.assertEqual(px_a, 1920 - p_img.width - 8)
@@ -534,7 +537,8 @@ class Module4CornerStopwatchStripTests(unittest.TestCase):
             self.assertEqual(ay_l, ay_r)
             self.assertGreaterEqual(ay_l, round(vh * 0.08))
             self.assertLess(ay_l + im_l.height, round(vh * 0.68))
-            self.assertEqual(im_l.tobytes(), im_r.tobytes())
+            self.assertEqual(im_l.size, im_r.size)
+            self.assertNotEqual(im_l.tobytes(), im_r.tobytes())
 
         for cx, cy in ((0, 0), (p_img.width - 1, 0), (0, p_img.height - 1), (p_img.width - 1, p_img.height - 1)):
             self.assertEqual(p_img.getpixel((cx, cy))[3], 0, f'Dual-wing strip corner ({cx},{cy}) must be transparent')
