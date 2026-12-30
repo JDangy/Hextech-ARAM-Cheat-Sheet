@@ -99,9 +99,25 @@ def main():
         return _run()
 
 
+_JSONL_ROTATE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def rotate_jsonl_on_startup(path, max_bytes=_JSONL_ROTATE_MAX_BYTES):
+    """Rotate oversized append-only JSONL logs to `.previous.jsonl` before workers start."""
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > max_bytes:
+            base, _ = os.path.splitext(path)
+            os.replace(path, base + '.previous.jsonl')
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _run():
     for name in ('slot-log.jsonl', 'advice.jsonl', 'states.jsonl'):   # 两个下游进程都是「追加/从末尾读」, 文件不存在会直接退出
         p = os.path.join(OUT, name)
+        rotate_jsonl_on_startup(p)
         if not os.path.exists(p):
             open(p, 'a', encoding='utf-8').close()
     if os.path.exists(STOP):

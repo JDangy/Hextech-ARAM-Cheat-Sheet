@@ -1296,9 +1296,15 @@ class Panel:
         self.follow_target(now)
         if now - self.last_top >= KEEP_TOP_S:
             self.last_top = now
-            # Static loading rows are siblings. Do not continually swap their
-            # Z order or show them again when both are already above the game.
-            settled = (getattr(self, 'view_kind', None) == 'loading-reading'
+            # Static loading rows and settled ranked/decorative overlays are siblings.
+            # Do not continually call SetWindowPos when already visible, TOPMOST, and above the game.
+            vk = getattr(self, 'view_kind', None) or ''
+            is_settled_kind = (
+                vk == 'loading-reading'
+                or vk.startswith('ranked-')
+                or vk in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks')
+            )
+            settled = (is_settled_kind
                        and self.visible and u32.IsWindowVisible(self.hwnd)
                        and _topmost(self.hwnd) and self._above_game())
             if not settled and not self._present_foreground():

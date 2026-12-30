@@ -827,6 +827,14 @@ class V0106UipiLobbyPrewarmAndYunaraTests(unittest.TestCase):
 
         self.assertTrue(sh.prewarm_ranked_match(owner, state, fresh=True))
         fake_svc.request_match.assert_called_once()
+        fake_svc.request_live_item_gold.assert_called_once_with(min_interval=10.0)
+
+        # With stopwatch opt-in enabled, prewarm keeps 3.0s cadence for live item haste
+        fake_svc.reset_mock()
+        sh.settings = po.GamePreferences(
+            ranked_stats_enabled=True, ranked_custom_practice_enabled=True, ranked_spell_stopwatch_enabled=True,
+        )
+        self.assertTrue(sh.prewarm_ranked_match(owner, state, fresh=True))
         fake_svc.request_live_item_gold.assert_called_once_with(min_interval=3.0)
 
         # Disabled toggle -> does NOT prewarm in Practice Tool

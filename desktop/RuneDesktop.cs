@@ -759,6 +759,7 @@ internal sealed class AssistantWindow : Form {
     string rankedSnapshotPatch;
     readonly bool isAdmin = Program.IsRunningAsAdministrator();
     bool elevatingRestart;
+    const int ActivePulseMs = 600, TrayPulseMs = 2000;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
     readonly ToolTip tips;
@@ -926,7 +927,7 @@ internal sealed class AssistantWindow : Form {
         };
         tray.ContextMenuStrip=trayBridge;
         tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
-        pulse = new System.Windows.Forms.Timer { Interval = 600 };
+        pulse = new System.Windows.Forms.Timer { Interval = ActivePulseMs };
         pulse.Tick += delegate {
             if (!closing && Program.UpgradeExitRequest != null && Program.UpgradeExitRequest.WaitOne(0)) {
                 Program.Log("desktop exit: newer version requested takeover");
@@ -954,6 +955,7 @@ internal sealed class AssistantWindow : Form {
         ((System.Windows.FrameworkElement)skin.View.FindName("PerformanceView")).IsVisibleChanged += delegate { UpdatePerfSubscription(); };
         skin.PerfContinue.Click += delegate { UpdatePerfSubscription(); };
         VisibleChanged += delegate {
+            SyncPulseInterval();
             UpdatePerfSubscription();
             if (Visible && !closing && !preview) skin.PrepareLibrary();
         };
@@ -976,10 +978,16 @@ internal sealed class AssistantWindow : Form {
         rankedCustomPracticeEnabled = initSettings.rankedCustomPractice;
         rankedSnapshotPatch = QuickRankedSnapshotPatch();
     }
+    void SyncPulseInterval() {
+        if (pulse == null || closing || IsDisposed) return;
+        int want = Visible ? ActivePulseMs : TrayPulseMs;
+        if (pulse.Interval != want) pulse.Interval = want;
+    }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
         clientSeen = true;
         ShowInTaskbar = false;
+        SyncPulseInterval();
         if (!IsHandleCreated) CreateHandle();
         BeginInvoke((MethodInvoker)(async delegate {
             if (closing || IsDisposed) return;
@@ -1563,19 +1571,32 @@ internal sealed class AssistantWindow : Form {
     double nextPresenceCheck;
     bool clientPresent, gamePresent;
     int gamePid;
+    int presenceScanInFlight;
     static readonly int desktopSessionId = CurrentSessionId();
     static int CurrentSessionId() {
         using (var process = Process.GetCurrentProcess()) return process.SessionId;
     }
-    static int SessionProcessId(string name) {
-        Process[] processes = Process.GetProcessesByName(name);
+    internal static void ScanLeagueProcesses(int sessionId, out bool clientFound, out int gamePidFound) {
+        clientFound = false;
+        gamePidFound = 0;
+        Process[] processes = Process.GetProcesses();
         try {
             foreach (var process in processes) {
-                try { if (process.SessionId == desktopSessionId) return process.Id; }
-                catch (InvalidOperationException) { }
+                try {
+                    string name = process.ProcessName;
+                    if (!clientFound && (String.Equals(name, "LeagueClientUx", StringComparison.OrdinalIgnoreCase)
+                                         || String.Equals(name, "LeagueClient", StringComparison.OrdinalIgnoreCase))) {
+                        if (process.SessionId == sessionId) clientFound = true;
+                    } else if (gamePidFound == 0 && String.Equals(name, "League of Legends", StringComparison.OrdinalIgnoreCase)) {
+                        if (process.SessionId == sessionId) gamePidFound = process.Id;
+                    }
+                    if (clientFound && gamePidFound != 0) break;
+                } catch (InvalidOperationException) { }
+                  catch (Win32Exception) { }
             }
-        } finally { foreach (var process in processes) process.Dispose(); }
-        return 0;
+        } finally {
+            foreach (var process in processes) process.Dispose();
+        }
     }
     internal static bool ConfirmClientExit(ref bool seen, ref int misses, bool client, bool game) {
         if (client || game) { seen = true; misses = 0; return false; }
@@ -1584,26 +1605,42 @@ internal sealed class AssistantWindow : Form {
         misses = 0;
         return true;
     }
+    void ApplyProcessPresence(bool client, int pid) {
+        if (closing || IsDisposed) return;
+        if (pid != gamePid) matchConfirmed = false;
+        if (client != clientPresent || pid != gamePid)
+            nextConfigLookup = nextWindowModeCheck = DateTime.MinValue;
+        clientPresent = client;
+        gamePid = pid;
+        gamePresent = pid != 0;
+        if (!preview && !closing && !exitRequested &&
+            ConfirmClientExit(ref clientSeen, ref absentSamples, clientPresent, gamePresent)) {
+            if (!LeagueAutoStart.IsExitWithLeagueEnabled()) return;
+            Program.Log("desktop exit: League client and game closed");
+            clientExitRequested = exitRequested = true;
+            Close();
+        }
+    }
     void RefreshProcessPresence(double now) {
         if (now < nextPresenceCheck) return;
         nextPresenceCheck = now + 2;
-        try {
-            bool client = SessionProcessId("LeagueClientUx")!=0 || SessionProcessId("LeagueClient")!=0;
-            int pid = SessionProcessId("League of Legends");
-            if (pid!=gamePid) matchConfirmed=false;
-            if (client!=clientPresent || pid!=gamePid)
-                nextConfigLookup = nextWindowModeCheck = DateTime.MinValue;
-            clientPresent=client;
-            gamePid=pid;
-            gamePresent=pid!=0;
-            if (!preview && !closing && !exitRequested &&
-                ConfirmClientExit(ref clientSeen, ref absentSamples, clientPresent, gamePresent)) {
-                if (!LeagueAutoStart.IsExitWithLeagueEnabled()) return;
-                Program.Log("desktop exit: League client and game closed");
-                clientExitRequested = exitRequested = true;
-                Close();
+        if (Interlocked.CompareExchange(ref presenceScanInFlight, 1, 0) != 0) return;
+        Task.Run(delegate {
+            bool client = false;
+            int pid = 0;
+            try {
+                ScanLeagueProcesses(desktopSessionId, out client, out pid);
+                if (!closing && !IsDisposed && IsHandleCreated) {
+                    try {
+                        BeginInvoke((Action)delegate { ApplyProcessPresence(client, pid); });
+                    } catch (ObjectDisposedException) { }
+                      catch (InvalidOperationException) { }
+                }
+            } catch (Win32Exception) { }
+              finally {
+                Interlocked.Exchange(ref presenceScanInFlight, 0);
             }
-        } catch (System.ComponentModel.Win32Exception) { }
+        });
     }
     // Read the saved preference, never guess from the lobby window's dimensions.
     internal static int? ReadWindowMode(string path) {
@@ -1857,19 +1894,35 @@ internal sealed class AssistantWindow : Form {
         string zh;return heroLabels.TryGetValue(raw,out zh)?zh:raw;
     }
     sealed class HeroName { public string zh {get;set;} public int id {get;set;} }
+    long lastStatesFileLength = -1;
+    DateTime lastStatesFileWriteUtc = DateTime.MinValue;
+    GameState lastParsedGameState;
+    string lastRenderedHeadline, lastRenderedTrayCaption, lastRenderedHero, lastRenderedRankedDetail;
+    bool? lastRenderedElevationHint;
     void UpdateGameState(double now) {
         RefreshProcessPresence(now);
         if (!running || screen!="ready") return;
-        GameState state=null;
+        GameState state = lastParsedGameState;
+        string statesPath = Path.Combine(Program.Output, "states.jsonl");
         try {
-            using (var stream = new FileStream(Path.Combine(Program.Output,"states.jsonl"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-                stream.Seek(Math.Max(0,stream.Length-16384),SeekOrigin.Begin);
-                using (var reader = new StreamReader(stream,Encoding.UTF8)) {
-                    string all=reader.ReadToEnd().TrimEnd();int last=all.LastIndexOf('\n');
-                    using(var memory=new MemoryStream(Encoding.UTF8.GetBytes(last<0?all:all.Substring(last+1)))) {
-                        state=(GameState)new DataContractJsonSerializer(typeof(GameState)).ReadObject(memory);
+            var info = new FileInfo(statesPath);
+            if (!info.Exists) {
+                lastStatesFileLength = -1;
+                lastStatesFileWriteUtc = DateTime.MinValue;
+                state = lastParsedGameState = null;
+            } else if (info.Length != lastStatesFileLength || info.LastWriteTimeUtc != lastStatesFileWriteUtc) {
+                using (var stream = new FileStream(statesPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                    stream.Seek(Math.Max(0, stream.Length - 16384), SeekOrigin.Begin);
+                    using (var reader = new StreamReader(stream, Encoding.UTF8)) {
+                        string all = reader.ReadToEnd().TrimEnd(); int last = all.LastIndexOf('\n');
+                        using (var memory = new MemoryStream(Encoding.UTF8.GetBytes(last < 0 ? all : all.Substring(last + 1)))) {
+                            state = (GameState)new DataContractJsonSerializer(typeof(GameState)).ReadObject(memory);
+                        }
                     }
                 }
+                lastStatesFileLength = info.Length;
+                lastStatesFileWriteUtc = info.LastWriteTimeUtc;
+                lastParsedGameState = state;
             }
         } catch(IOException) { } catch(UnauthorizedAccessException) { } catch(SerializationException) { }
         // The event file is append-only across restarts. Exclude the previous run.
@@ -1920,10 +1973,17 @@ internal sealed class AssistantWindow : Form {
         string headline = ConnectionLabel(
             effState, effFresh, clientPresent, effGame, qid, lcuPhase, draftAnonymous, rankedLedgerEnabled,
             rankedCustomPracticeEnabled, effGameMode, effIsCustom, effMapId);
-        title.Text = headline;
+        if (headline != lastRenderedHeadline) {
+            lastRenderedHeadline = headline;
+            title.Text = headline;
+        }
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
-        skin.SetHero(showHero ? HeroLabel(state.hero) : null);
+        string heroText = showHero ? HeroLabel(state.hero) : null;
+        if (heroText != lastRenderedHero) {
+            lastRenderedHero = heroText;
+            skin.SetHero(heroText);
+        }
         if (String.IsNullOrWhiteSpace(rankedSnapshotPatch)) rankedSnapshotPatch = QuickRankedSnapshotPatch();
         string activePreview = effGame || (fresh && raw == "champ_select") ? null : ReadActivePreviewScene(Program.Profile, now);
         if (activePreview != null) {
@@ -1932,13 +1992,24 @@ internal sealed class AssistantWindow : Form {
             previewWasActive = false;
             skin.SetRankedPreviewStatus("预览已关闭。", false, false);
         }
-        skin.SetRankedRuntimeDetail(RankedRuntimeDetailText(
-            activePreview, qid, effState, effFresh, effGame, lcuPhase, rankedSnapshotPatch, rankedSnapshotStale));
+        string rankedDetail = RankedRuntimeDetailText(
+            activePreview, qid, effState, effFresh, effGame, lcuPhase, rankedSnapshotPatch, rankedSnapshotStale);
+        if (rankedDetail != lastRenderedRankedDetail) {
+            lastRenderedRankedDetail = rankedDetail;
+            skin.SetRankedRuntimeDetail(rankedDetail);
+        }
         bool showElevationHint = !isAdmin && clientPresent && fresh
             && String.Equals(state.lcuBlockedReason, "elevated_lockfile_empty", StringComparison.Ordinal);
-        skin.SetWeGameElevationHint(showElevationHint);
-        tray.Text = TrayCaption(title.Text);
-        trayMenu.SetState(title.Text,paused,!busy,true);
+        if (!lastRenderedElevationHint.HasValue || lastRenderedElevationHint.Value != showElevationHint) {
+            lastRenderedElevationHint = showElevationHint;
+            skin.SetWeGameElevationHint(showElevationHint);
+        }
+        string nextTrayCaption = TrayCaption(headline);
+        if (nextTrayCaption != lastRenderedTrayCaption) {
+            lastRenderedTrayCaption = nextTrayCaption;
+            tray.Text = nextTrayCaption;
+        }
+        trayMenu.SetState(headline,paused,!busy,true);
     }
     static int WaitForDataUpdate(Process process) {
         // OwnedJob returns a process found by PID. Keep its handle open before it exits
@@ -2122,12 +2193,15 @@ internal sealed class AssistantWindow : Form {
     }
     void HideToTray() {
         if (closing || preview) return;
-        Hide(); ShowInTaskbar = false; tray.Text = TrayCaption(title.Text);
+        Hide(); ShowInTaskbar = false;
+        SyncPulseInterval();
+        string cap = TrayCaption(title.Text);
+        if (cap != lastRenderedTrayCaption) { lastRenderedTrayCaption = cap; tray.Text = cap; }
     }
     internal void RestoreWindow() {
         if (closing) return;
-        
         ShowInTaskbar = true; Show(); WindowState = FormWindowState.Normal;
+        SyncPulseInterval();
         RefreshFrame();
         Native.ShowWindow(Handle, 9); Native.SetForegroundWindow(Handle); Activate();
     }

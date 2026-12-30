@@ -51,7 +51,7 @@ from overlay_policy import DisplayPolicy, JsonTail, panel_scale
 from overlay_hotkey import GameHotkey, RankedMatchupHotkeys, read_key
 from client_playbooks import champion_routes, personal_revision, DraftChoice
 from playbook_overlay import (GamePreferences, PlaybookHUD, ScoreboardProbe, guide_scene,
-                              read_game_settings, scoreboard_visible, wait_tab_edge)
+                              read_game_settings, scoreboard_visible, wait_ranked_key_edge, wait_tab_edge)
 from choice_square_light import DEFAULT_STYLE as CLIP_STYLE
 from choice_glow_hud import (ChoiceLights, PRESENT_FRAME_SECONDS, PRESENT_IDLE_SECONDS,
                              recommendations as glow_recommendations, same_confirmed_layout_hand)
@@ -299,14 +299,94 @@ def _should_skip_strategy_build(mode, state, settings=None):
     return mode in ('loading', 'champ_select') and _is_ranked_mode_active(state, settings)
 
 
-def _ranked_tab_probe_allowed(target, state, *, fresh, focused, mode_allowed, suppressed, settings):
-    """Allow the lightweight 120x36 ScoreboardProbe in Ranked / test mode to bypass WeGame UIPI."""
-    return bool(
+_IS_ADMIN_CACHE = None
+_GAME_UIPI_CACHE = {}
+
+
+def _is_process_elevated():
+    global _IS_ADMIN_CACHE
+    if _IS_ADMIN_CACHE is not None:
+        return _IS_ADMIN_CACHE
+    if os.name != 'nt':
+        _IS_ADMIN_CACHE = False
+        return False
+    try:
+        _IS_ADMIN_CACHE = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        _IS_ADMIN_CACHE = False
+    return _IS_ADMIN_CACHE
+
+
+def _game_pid_uipi_blocked(hwnd):
+    """True when the target game PID runs at higher integrity than this process (WeGame UIPI)."""
+    if os.name != 'nt' or not hwnd:
+        return False
+    pid = _window_pid(hwnd)
+    if not pid:
+        return False
+    cached = _GAME_UIPI_CACHE.get(pid)
+    if cached is not None:
+        return cached
+    if len(_GAME_UIPI_CACHE) > 32:
+        _GAME_UIPI_CACHE.clear()
+    try:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+        kernel.OpenProcess.restype = ctypes.wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x0400, False, pid)  # PROCESS_QUERY_INFORMATION
+        if handle:
+            kernel.CloseHandle(handle)
+            blocked = False
+        else:
+            blocked = ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> elevated target
+    except Exception:
+        blocked = False
+    _GAME_UIPI_CACHE[pid] = blocked
+    return blocked
+
+
+def _is_ranked_uipi_fallback_needed(target, state, *, is_admin=None, native_tab_seen=False, compat_probe=False):
+    """Enable Ranked ScoreboardProbe ONLY under WeGame UIPI elevation block or explicit compat opt-in."""
+    if compat_probe or os.environ.get('LOL_RANKED_TAB_PROBE') == '1':
+        return True
+    if native_tab_seen:
+        return False
+    admin = _is_process_elevated() if is_admin is None else bool(is_admin)
+    if admin:
+        return False
+    if isinstance(state, dict) and state.get('lcuBlockedReason') == 'elevated_lockfile_empty':
+        return True
+    if target and target[2] == 'game' and _game_pid_uipi_blocked(target[0]):
+        return True
+    return False
+
+
+def _ranked_tab_probe_allowed(
+    target,
+    state,
+    *,
+    fresh,
+    focused,
+    mode_allowed,
+    suppressed,
+    settings,
+    require_uipi=False,
+    uipi_fallback=False,
+    compat_probe=False,
+):
+    """Allow the lightweight 120x36 ScoreboardProbe in Ranked / test mode (gated by UIPI fallback in live loop)."""
+    eligible = bool(
         target and target[2] == 'game' and focused and mode_allowed and fresh and not suppressed
         and getattr(settings, 'ranked_stats_enabled', True)
         and _is_ranked_mode_active(state, settings)
         and state.get('state') in ('in_game', 'death')
     )
+    if not eligible:
+        return False
+    if require_uipi:
+        return bool(compat_probe or uipi_fallback)
+    return True
 
 
 class Shower:
@@ -398,6 +478,7 @@ class Shower:
         self.ranked_loading_key = None
         self.ranked_tab_panel = None
         self.ranked_tab_key = None
+        self._ranked_tab_render_cache = None
         self.ranked_tab_timers_panel = None
         self.ranked_tab_timers_key = None
         self.ranked_tab_timers_hover = None
@@ -408,6 +489,7 @@ class Shower:
         self.ranked_spell_stopwatch = None
         self.ranked_matchup_panel = None
         self.ranked_matchup_key = None
+        self._ranked_matchup_render_cache = None
         self.capture_dormant = False
         self.visit = None
         self.dismissed_views = {}
@@ -866,6 +948,8 @@ class Shower:
         if scout_win is not None and scout_win.desired:
             scout_win.hide()
         self.ranked_loading_roster_cache = None
+        self._ranked_tab_render_cache = None
+        self._ranked_matchup_render_cache = None
 
     def _ranked_ledger_service(self):
         svc = getattr(self, 'ranked_ledger', None)
@@ -2430,7 +2514,8 @@ class Shower:
         sig = (hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
         snap = svc.request_match(sig, self_champion_id=state.get('heroId'))
         if st in ('in_game', 'death'):
-            svc.request_live_item_gold(min_interval=3.0)
+            sw_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
+            svc.request_live_item_gold(min_interval=3.0 if sw_on else 10.0)
         if isinstance(snap, dict) and snap.get('phase') == 'match':
             from ranked_insights import apply_authoritative_lanes_to_teams
             live_pl = svc.current_live_playerlist()
@@ -2516,16 +2601,26 @@ class Shower:
         was_visible = bool(panel is not None and panel.visible)
         if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
             eff_qid = state.get('queueId') if state.get('queueId') is not None else snapshot.get('queueId')
-            rendered = render_tab_ranked_board(
-                team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
-                queue_id=eff_qid,
-                item_gold=item_gold,
-                with_stopwatch=stopwatch_on,
-            )
-            if rendered is None:
-                self.hide_ranked_tab()
-                return
-            image, anchor = rendered
+            cached = getattr(self, '_ranked_tab_render_cache', None)
+            if isinstance(cached, tuple) and len(cached) == 4 and cached[0] == key and cached[1] == sig:
+                image, anchor = cached[2], cached[3]
+            else:
+                rendered = render_tab_ranked_board(
+                    team_one, team_two, rect[2] - rect[0], rect[3] - rect[1],
+                    queue_id=eff_qid,
+                    item_gold=item_gold,
+                    with_stopwatch=stopwatch_on,
+                )
+                if rendered is None:
+                    self.hide_ranked_tab()
+                    return
+                image, anchor = rendered
+                try:
+                    from layer_pixels import premultiplied_bgra
+                    image._premultiplied_bgra = premultiplied_bgra(image)
+                except Exception:
+                    pass
+                self._ranked_tab_render_cache = (key, sig, image, anchor)
             if panel is None:
                 panel = self.ranked_tab_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
             panel.mon = owner.mon
@@ -2724,27 +2819,37 @@ class Shower:
         panel = getattr(self, 'ranked_matchup_panel', None)
         if key == getattr(self, 'ranked_matchup_key', None) and panel is not None and panel.visible:
             return
-        card_data = build_ranked_matchup_card(
-            hero_id,
-            resolved_lanes=resolved,
-            practice_test=is_test_mode,
-            practice_mode_label=mode_label,
-        )
-        if live_gold is None and isinstance(card_data, dict):
-            live_gold = extract_matchup_item_gold(card_data, item_gold, my_team=my_team)
-        rendered = render_matchup_card(
-            card_data,
-            rect[2] - rect[0],
-            rect[3] - rect[1],
-            jungler_scout=scout_snap,
-            live_game_time=gt,
-            live_item_gold=live_gold,
-            my_team=my_team,
-        )
-        if rendered is None:
-            self.hide_ranked_matchup()
-            return
-        image, anchor = rendered
+        cached = getattr(self, '_ranked_matchup_render_cache', None)
+        if isinstance(cached, tuple) and len(cached) == 4 and cached[0] == key and cached[1] == match_sig:
+            image, anchor = cached[2], cached[3]
+        else:
+            card_data = build_ranked_matchup_card(
+                hero_id,
+                resolved_lanes=resolved,
+                practice_test=is_test_mode,
+                practice_mode_label=mode_label,
+            )
+            if live_gold is None and isinstance(card_data, dict):
+                live_gold = extract_matchup_item_gold(card_data, item_gold, my_team=my_team)
+            rendered = render_matchup_card(
+                card_data,
+                rect[2] - rect[0],
+                rect[3] - rect[1],
+                jungler_scout=scout_snap,
+                live_game_time=gt,
+                live_item_gold=live_gold,
+                my_team=my_team,
+            )
+            if rendered is None:
+                self.hide_ranked_matchup()
+                return
+            image, anchor = rendered
+            try:
+                from layer_pixels import premultiplied_bgra
+                image._premultiplied_bgra = premultiplied_bgra(image)
+            except Exception:
+                pass
+            self._ranked_matchup_render_cache = (key, match_sig, image, anchor)
         if panel is None:
             panel = self.ranked_matchup_panel = Panel(owner.mon, log_path=SELFCHECK_LOG, decorative=True)
         panel.mon = owner.mon
@@ -3292,23 +3397,34 @@ def last_event(advice=ADVICE):
     return ev
 
 
-def tail_event(advice=ADVICE):
-    """文件里最后一条事件 (用来判断「现在是不是正开着一个选卡界面」)。"""
-    last = None
-    line = ''
+def tail_event(advice=ADVICE, *, tail_bytes=32768):
+    """文件里最后一条事件 (末尾 32KB seek，避免历史文件膨胀拖慢启动)。"""
     try:
-        with open(advice, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    last = json.loads(line)
-                except ValueError:
-                    continue
+        size = os.path.getsize(advice)
+        if size <= 0:
+            return None
+        offset = max(0, size - max(1024, int(tail_bytes)))
+        with open(advice, 'rb') as f:
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
     except OSError:
         return None
-    return last
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        # Discard potentially truncated leading fragment when seeking mid-file.
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
 
 
 def start_offset():
@@ -3387,6 +3503,8 @@ def main():
     hotkey = GameHotkey(read_key(hotkey_config))
     ranked_matchup_hk = RankedMatchupHotkeys()
     next_hotkey_check = 0
+    settings_stat_cache = None
+    native_tab_seen_hwnd = None
     previous_page=GameHotkey('Ctrl+Alt+J',hotkey_id=0x4859)
     next_page=GameHotkey('Ctrl+Alt+L',hotkey_id=0x485A)
     page_index=0
@@ -3463,20 +3581,27 @@ def main():
             now = time.time()
             if now >= next_hotkey_check:
                 next_hotkey_check = now + 1
-                configured = read_key(hotkey_config)
-                settings = sh.settings = read_game_settings(hotkey_config)
-                guide.apply_settings(settings)
-                if sh.loading_event:
-                    if _is_ranked_mode_active(sh.loading_event, settings):
-                        if not settings.ranked_stats_enabled:
+                try:
+                    st_cfg = hotkey_config.stat()
+                    cfg_sig = (st_cfg.st_mtime_ns, st_cfg.st_size)
+                except OSError:
+                    cfg_sig = None
+                if cfg_sig != settings_stat_cache:
+                    settings_stat_cache = cfg_sig
+                    configured = read_key(hotkey_config)
+                    settings = sh.settings = read_game_settings(hotkey_config)
+                    guide.apply_settings(settings)
+                    if sh.loading_event:
+                        if _is_ranked_mode_active(sh.loading_event, settings):
+                            if not settings.ranked_stats_enabled:
+                                sh.clear_loading()
+                        elif not settings.loading_stats_enabled:
                             sh.clear_loading()
-                    elif not settings.loading_stats_enabled:
-                        sh.clear_loading()
-                if configured != hotkey.label:
-                    hotkey.close()
-                    hotkey = GameHotkey(configured)
-                    hotkey_logged = False
-                    policy.revision += 1
+                    if configured != hotkey.label:
+                        hotkey.close()
+                        hotkey = GameHotkey(configured)
+                        hotkey_logged = False
+                        policy.revision += 1
             for event in advice_tail.read():
                 previous_pick = policy.pick
                 policy.advice(event, now)
@@ -3557,6 +3682,8 @@ def main():
                 next_mode_check = now+10
             key_state = ctypes.windll.user32.GetAsyncKeyState if focused else None
             held_tab = bool(focused and key_state(0x09) & 0x8000)
+            if held_tab and target and target[2] == 'game':
+                native_tab_seen_hwnd = target[0]
             held_tilde = bool(
                 focused and not held_tab
                 and (key_state(0xC0) & 0x8000)
@@ -3588,16 +3715,33 @@ def main():
                           and policy.state.get('state') in ('in_game', 'death')
                           and policy.state.get('gameMode') == 'KIWI'
                           and now-policy.state_at <= policy.STATE_TTL)
+            ranked_tab_eligible = _ranked_tab_probe_allowed(
+                target, policy.state,
+                fresh=state_fresh_now, focused=focused, mode_allowed=mode_allowed,
+                suppressed=policy.suppressed, settings=settings,
+            )
+            ranked_uipi_needed = (
+                _is_ranked_uipi_fallback_needed(
+                    target, policy.state,
+                    native_tab_seen=bool(target and native_tab_seen_hwnd == target[0]),
+                )
+                if ranked_tab_eligible else False
+            )
             ranked_tab_probe_ok = _ranked_tab_probe_allowed(
                 target, policy.state,
                 fresh=state_fresh_now, focused=focused, mode_allowed=mode_allowed,
                 suppressed=policy.suppressed, settings=settings,
+                require_uipi=True, uipi_fallback=ranked_uipi_needed,
             )
             tab_probe_ok = (
                 ranked_tab_probe_ok if capture_dormant
                 else (live_route and focused and settings.tab_strip_enabled and not policy.suppressed)
             )
-            tab_down = scoreboard.poll(target, tab_probe_ok, held_tab, sh.choice_capture, tick_started)
+            tab_down = scoreboard.poll(
+                target, tab_probe_ok, held_tab, sh.choice_capture, tick_started,
+                closed_interval=.250 if capture_dormant else .115,
+                open_interval=.10,
+            )
             tab_detected = time.monotonic() if tab_down and not last_tab else None
             if not capture_dormant:
                 sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
@@ -3814,7 +3958,7 @@ def main():
             if mode is None:
                 if sh.mode: sh.hide()
                 last_signature = None
-                ranked_live_focus = focused and (ranked_tab_probe_ok or ranked_matchup_active)
+                ranked_live_focus = focused and (ranked_tab_eligible or ranked_matchup_active)
                 delay = (.02 if preview_active else
                          (.04 if (current_pick or (ranked_live_focus and (tab_down or show_ranked_matchup)))
                           else (.06 if ranked_live_focus else .12)))
@@ -3822,6 +3966,8 @@ def main():
                     if not current_pick and not tab_down and HEAVY_WORK.allow():
                         guide.prime_tab(p)
                     wait_tab_edge(delay, key_state, held_tab)
+                elif ranked_live_focus and not preview_active and key_state is not None:
+                    wait_ranked_key_edge(delay, key_state, held_tab, held_tilde)
                 else:
                     time.sleep(delay)
                 continue

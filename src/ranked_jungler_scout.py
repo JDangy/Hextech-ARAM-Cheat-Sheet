@@ -1174,6 +1174,7 @@ class JunglerScoutService:
                 wave_ends.append((len(wave_ends) + 1, n_cand))
 
             cur_idx = 0
+            last_req_start: float | None = None
             for wave_pos, (wave_num, end_i) in enumerate(wave_ends):
                 is_last_wave = (wave_pos == len(wave_ends) - 1)
                 while cur_idx < end_i:
@@ -1190,13 +1191,16 @@ class JunglerScoutService:
                             parsed_list.append(cached_val)
                         continue
 
-                    if network_calls > 0 and self.details_interval > 0:
-                        if cancel_ev.wait(self.details_interval):
-                            return
-                        if not self._is_enabled():
-                            return
+                    if last_req_start is not None and self.details_interval > 0:
+                        rem_wait = (last_req_start + self.details_interval) - time.monotonic()
+                        if rem_wait > 0:
+                            if cancel_ev.wait(rem_wait):
+                                return
+                            if not self._is_enabled():
+                                return
 
                     network_calls += 1
+                    last_req_start = time.monotonic()
                     st, raw_det = sgp_cli.fetch_game_details(mid)
                     if cancel_ev.is_set() or not self._is_enabled():
                         return

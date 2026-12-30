@@ -104,27 +104,60 @@ _IDLE_GAME_TIMEOUT = .15
 LOADING, WAITING = 'loading', 'waiting'
 
 
+_KERNEL32 = None
+_PROCESS_ENTRY_CLS = None
+
+
+def _get_kernel32():
+    """Lazily load and cache kernel32 WinDLL + process/file ctypes signatures."""
+    global _KERNEL32, _PROCESS_ENTRY_CLS
+    if _KERNEL32 is not None:
+        return _KERNEL32, _PROCESS_ENTRY_CLS
+    import ctypes
+    from ctypes import wintypes
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD),
+                    ('pid', wintypes.DWORD), ('heap', ctypes.c_size_t),
+                    ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
+                    ('flags', wintypes.DWORD), ('exe', wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    _KERNEL32, _PROCESS_ENTRY_CLS = kernel, _ProcessEntry32W
+    return kernel, _ProcessEntry32W
+
+
 def _lcu_process_ids():
     """Return client UX PIDs, or None if the process snapshot is unavailable."""
     if os.name != 'nt':
         return None
     try:
         import ctypes
-        from ctypes import wintypes
-
-        class Entry(ctypes.Structure):
-            _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD),
-                        ('pid', wintypes.DWORD), ('heap', ctypes.c_size_t),
-                        ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
-                        ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
-                        ('flags', wintypes.DWORD), ('exe', wintypes.WCHAR * 260)]
-
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
-        kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel, Entry = _get_kernel32()
         handle = kernel.CreateToolhelp32Snapshot(2, 0)
         if handle == ctypes.c_void_p(-1).value:
             return None
@@ -158,14 +191,7 @@ def _process_image_path(pid):
     try:
         import ctypes
         from ctypes import wintypes
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel, _ = _get_kernel32()
         handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
             return None
@@ -194,12 +220,7 @@ def _pid_alive(pid):
     try:
         import ctypes
         from ctypes import wintypes
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel, _ = _get_kernel32()
         handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
             # ERROR_ACCESS_DENIED (5) implies the process exists even if inaccessible.
@@ -231,18 +252,7 @@ def _read_lockfile_shared(path):
         try:
             import ctypes
             from ctypes import wintypes
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel.CreateFileW.argtypes = [
-                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-            ]
-            kernel.CreateFileW.restype = wintypes.HANDLE
-            kernel.ReadFile.argtypes = [
-                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
-                ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
-            ]
-            kernel.ReadFile.restype = wintypes.BOOL
-            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel, _ = _get_kernel32()
             invalid = ctypes.c_void_p(-1).value
             handle = kernel.CreateFileW(
                 str(p),
@@ -1957,11 +1967,28 @@ def _apply_session_metadata(payload, meta):
     return out
 
 
+JSONL_ROTATE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def rotate_jsonl_if_oversized(path, max_bytes=JSONL_ROTATE_MAX_BYTES):
+    """Rotate an append-only JSONL file to `.previous.jsonl` at startup when exceeding `max_bytes`."""
+    try:
+        p = Path(path)
+        if p.is_file() and p.stat().st_size > max_bytes:
+            backup = p.with_suffix('.previous.jsonl')
+            os.replace(p, backup)
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     metrics=Metrics('state')
     out_path = out_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                         'out', 'states.jsonl')
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    rotate_jsonl_if_oversized(out_path)
     sm = StateMachine()
     cst = ChampSelectTracker()
     ticks = 0

@@ -13,9 +13,11 @@ Anti-ban redlines enforced by construction:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import errno
 import http.client
 import inspect
+import io
 import json
 import math
 import random
@@ -79,6 +81,8 @@ DEFAULT_BACKOFF_BASE = 2.0
 DEFAULT_BACKOFF_MAX = 60.0
 DEFAULT_MATCH_RETRY_DELAYS: tuple[float, ...] = (8.0, 20.0)
 DEFAULT_BP_RETRY_DELAYS: tuple[float, ...] = (8.0, 20.0)
+DEFAULT_PUUID_CACHE_MAX = 256
+DEFAULT_SID_CACHE_MAX = 512
 
 _ROLE_SHORT_ZH: dict[str, str] = {
     'top': '上',
@@ -116,16 +120,195 @@ _SSL_CTX.check_hostname = False
 _SSL_CTX.verify_mode = ssl.CERT_NONE
 
 
+_LOCAL_KEEPALIVE_RETRY_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+)
+
+
+class _LocalBufferedResponse:
+    """In-memory buffered local HTTPS response compatible with `urllib.request` callers."""
+
+    def __init__(self, status: int, body: bytes, headers: Any, url: str):
+        self.status = int(status)
+        self.headers = headers
+        self.url = url
+        self._buf = io.BytesIO(body)
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def close(self) -> None:
+        self._buf.close()
+
+    def __enter__(self) -> _LocalBufferedResponse:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        self.close()
+        return False
+
+
+class _LocalHttpsKeepAliveOpener:
+    """Thread-safe loopback-only HTTPS Keep-Alive pool (zero proxy, zero redirects)."""
+
+    def __init__(
+        self,
+        ssl_context: ssl.SSLContext,
+        *,
+        max_per_host: int = 4,
+        idle_timeout: float = 45.0,
+        connection_factory: Callable[..., http.client.HTTPConnection] | None = None,
+    ):
+        self._ssl_context = ssl_context
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_timeout = max(1.0, float(idle_timeout))
+        self._connection_factory = connection_factory
+        self._pool_lock = threading.Lock()
+        self._pools: dict[tuple[str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self.connections_created: int = 0
+        self.connections_reused: int = 0
+        self.reconnect_retries: int = 0
+
+    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (host, port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if (now - last_used) <= self._idle_timeout and getattr(conn, 'sock', None) is not None:
+                    chosen = conn
+                    self.connections_reused += 1
+                    break
+                stale.append(conn)
+            if chosen is None:
+                self.connections_created += 1
+        for old in stale:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            if chosen.sock is not None:
+                try:
+                    chosen.sock.settimeout(timeout)
+                except OSError:
+                    pass
+            return chosen, True
+        if self._connection_factory is not None:
+            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False
+
+    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (host, port)
+        now = time.monotonic()
+        evicted: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) >= self._max_per_host:
+                evicted = bucket.pop(0)[0]
+            bucket.append((conn, now))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._pool_lock:
+            all_conns = [c for bucket in self._pools.values() for c, _ in bucket]
+            self._pools.clear()
+        for conn in all_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def open(self, req: Any, timeout: float = 1.5) -> _LocalBufferedResponse:
+        if isinstance(req, str):
+            url = req
+            method = 'GET'
+            headers: dict[str, str] = {}
+        else:
+            url = req.full_url
+            method = req.get_method()
+            headers = dict(req.header_items())
+
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme != 'https' and self._connection_factory is None:
+            raise ValueError(f'Refusing non-https local url: {scheme}')
+        host = (parts.hostname or '').lower()
+        if host not in _LOCAL_HOSTS:
+            raise ValueError(f'Refusing non-local host: {host}')
+        port = parts.port or 443
+        target = parts.path or '/'
+        if parts.query:
+            target = f'{target}?{parts.query}'
+
+        req_headers = dict(headers)
+        if not any(k.lower() == 'connection' for k in req_headers):
+            req_headers['Connection'] = 'keep-alive'
+
+        for attempt in range(2):
+            conn, reused = self._checkout(host, port, timeout)
+            try:
+                conn.request(method, target, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                reason = resp.reason or ''
+                resp_headers = resp.headers
+                will_close = bool(resp.will_close)
+                body = resp.read()
+            except _LOCAL_KEEPALIVE_RETRY_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    with self._pool_lock:
+                        self.reconnect_retries += 1
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+            conn_hdr = str(resp_headers.get('Connection') or '').lower()
+            if not will_close and 'close' not in conn_hdr and getattr(conn, 'sock', None) is not None:
+                self._checkin(host, port, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            if status >= 400:
+                raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(body))
+            return _LocalBufferedResponse(status=status, body=body, headers=resp_headers, url=url)
+
+        raise http.client.RemoteDisconnected('Local keep-alive connection closed')
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-_LOCAL_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    urllib.request.HTTPSHandler(context=_SSL_CTX),
-    _NoRedirect(),
-)
+_LOCAL_OPENER = _LocalHttpsKeepAliveOpener(_SSL_CTX, max_per_host=4)
 
 
 def is_valid_puuid(value: Any) -> bool:
@@ -1911,7 +2094,8 @@ class LocalRankedClient:
         wall_clock_ms: Callable[[], int] | None = None,
     ):
         self._port_token_fn = port_token_fn
-        self._opener = opener or _LOCAL_OPENER
+        self._owns_opener = opener is None
+        self._opener = opener if opener is not None else _LocalHttpsKeepAliveOpener(_SSL_CTX, max_per_host=max(2, min(4, int(max_workers) + 1)))
         # Enforce concurrency cap strictly within [1, 4] (default 3; 1 for background ledger isolation).
         self.max_workers = max(1, min(4, int(max_workers)))
         self.success_ttl = float(success_ttl)
@@ -1940,18 +2124,66 @@ class LocalRankedClient:
         self.rediscover_interval: float = 5.0
         self._semaphore = threading.Semaphore(self.max_workers)
         # puuid -> (expires_at, status, ranked_dict, match_records_list, same_team_games_tuple, history_status, data_source)
-        self._puuid_cache: dict[
-            str,
-            tuple[Any, ...],
-        ] = {}
+        self._puuid_cache: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
+        self._puuid_cache_max: int = DEFAULT_PUUID_CACHE_MAX
         # Transient rank-only store for players whose match-history failed transiently (never poisons _puuid_cache).
         # puuid -> (ranked_dict, summoner_id)
         self._partial_ranked: dict[str, tuple[dict[str, dict[str, Any]], int | None]] = {}
         # summonerId -> (expires_at, puuid_or_none)
-        self._sid_cache: dict[int, tuple[float, str | None]] = {}
+        self._sid_cache: OrderedDict[int, tuple[float, str | None]] = OrderedDict()
+        self._sid_cache_max: int = DEFAULT_SID_CACHE_MAX
+        self._batch_pool: ThreadPoolExecutor | None = None
+        self._closed: bool = False
         self._backoff_until: float = 0.0
         self._consecutive_429: int = 0
         self._consecutive_timeouts: int = 0
+
+    def _get_batch_pool(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._batch_pool is None:
+                self._batch_pool = ThreadPoolExecutor(
+                    max_workers=self.max_workers,
+                    thread_name_prefix='ranked-stats',
+                )
+            return self._batch_pool
+
+    def _put_puuid_cache(self, puuid: str, entry: tuple[Any, ...]) -> None:
+        now = self._clock()
+        with self._lock:
+            expired = [k for k, v in self._puuid_cache.items() if v[0] <= now]
+            for k in expired:
+                self._puuid_cache.pop(k, None)
+            self._puuid_cache[puuid] = entry
+            self._puuid_cache.move_to_end(puuid)
+            while len(self._puuid_cache) > self._puuid_cache_max:
+                self._puuid_cache.popitem(last=False)
+
+    def _put_sid_cache(self, summoner_id: int, entry: tuple[float, str | None]) -> None:
+        now = self._clock()
+        with self._lock:
+            expired = [k for k, v in self._sid_cache.items() if v[0] <= now]
+            for k in expired:
+                self._sid_cache.pop(k, None)
+            self._sid_cache[summoner_id] = entry
+            self._sid_cache.move_to_end(summoner_id)
+            while len(self._sid_cache) > self._sid_cache_max:
+                self._sid_cache.popitem(last=False)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            pool = self._batch_pool
+            self._batch_pool = None
+            sgp_cli = self._sgp_client
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if self._owns_opener and hasattr(self._opener, 'close'):
+            self._opener.close()
+        if sgp_cli is not None and hasattr(sgp_cli, 'close'):
+            try:
+                sgp_cli.close()
+            except Exception:
+                pass
 
     def _is_sgp_enabled(self) -> bool:
         flag = self._sgp_enabled
@@ -2213,8 +2445,7 @@ class LocalRankedClient:
         else:
             ttl = self._negative_cache_ttl(status)
         if ttl > 0:
-            with self._lock:
-                self._sid_cache[summoner_id] = (self._clock() + ttl, puuid)
+            self._put_sid_cache(summoner_id, (self._clock() + ttl, puuid))
         return puuid
 
     def _assemble_player_stats(
@@ -2474,8 +2705,7 @@ class LocalRankedClient:
                 reason = f'http_{r_status}'
                 ttl = self._negative_cache_ttl(r_status)
                 if ttl > 0:
-                    with self._lock:
-                        self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), None, 'none')
+                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), None, 'none'))
                 if _diag is not None:
                     _diag.update(cached=False, ranked_status=r_status, history_status=None, data_source='none', max_ms=max_ms)
                 return hidden_player_stats(
@@ -2557,8 +2787,7 @@ class LocalRankedClient:
             reason = f'http_{eff_code}' if eff_code in (403, 404, 429) else 'unavailable'
             ttl = self._negative_cache_ttl(eff_code)
             if ttl > 0:
-                with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status, 'none')
+                self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none'))
             transient_both = eff_code not in (403, 404)
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
@@ -2573,8 +2802,7 @@ class LocalRankedClient:
             reason = f'http_{m_status}'
             ttl = self._negative_cache_ttl(m_status)
             if ttl > 0:
-                with self._lock:
-                    self._puuid_cache[resolved_puuid] = (self._clock() + ttl, reason, {}, [], (), m_status, 'none')
+                self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none'))
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason, position=position,
@@ -2583,10 +2811,11 @@ class LocalRankedClient:
 
         # Case 1: Full success (r_status == 200 and m_status == 200) -> 600s positive cache.
         if r_status == 200 and m_status == 200:
+            self._put_puuid_cache(
+                resolved_puuid,
+                (self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games, 200, data_source),
+            )
             with self._lock:
-                self._puuid_cache[resolved_puuid] = (
-                    self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games, 200, data_source,
-                )
                 self._partial_ranked.pop(resolved_puuid, None)
             return self._assemble_player_stats(
                 puuid=resolved_puuid, status='ok', ranked=ranked, records=records,
@@ -2600,10 +2829,11 @@ class LocalRankedClient:
         if r_status == 200 and m_status in (403, 404):
             denied_ttl = min(self.success_ttl, self.history_denied_ttl)
             if denied_ttl > 0:
+                self._put_puuid_cache(
+                    resolved_puuid,
+                    (self._clock() + denied_ttl, 'ok', ranked, [], (), m_status, 'none'),
+                )
                 with self._lock:
-                    self._puuid_cache[resolved_puuid] = (
-                        self._clock() + denied_ttl, 'ok', ranked, [], (), m_status, 'none',
-                    )
                     self._partial_ranked.pop(resolved_puuid, None)
             return self._assemble_player_stats(
                 puuid=resolved_puuid, status='ok', ranked=ranked, records=[],
@@ -2646,48 +2876,48 @@ class LocalRankedClient:
             return []
         results: list[dict[str, Any] | None] = [None] * len(players)
         diags: list[dict[str, Any]] = [{} for _ in players]
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix='ranked-stats') as pool:
-            futures = {
-                pool.submit(
-                    self.query_player,
+        pool = self._get_batch_pool()
+        futures = {
+            pool.submit(
+                self.query_player,
+                puuid=p.get('puuid'),
+                summoner_id=p.get('summonerId'),
+                champion_id=p.get('championId'),
+                queue_id=queue_id,
+                slot=p.get('slot'),
+                side=p.get('side'),
+                is_self=bool(p.get('isSelf')),
+                is_bot=bool(p.get('isBot')),
+                position=p.get('position'),
+                _diag=diags[idx],
+            ): idx
+            for idx, p in enumerate(players)
+        }
+        for fut, idx in futures.items():
+            p = players[idx]
+            try:
+                item = fut.result()
+            except Exception:
+                item = hidden_player_stats(
                     puuid=p.get('puuid'),
-                    summoner_id=p.get('summonerId'),
                     champion_id=p.get('championId'),
-                    queue_id=queue_id,
                     slot=p.get('slot'),
                     side=p.get('side'),
                     is_self=bool(p.get('isSelf')),
-                    is_bot=bool(p.get('isBot')),
-                    position=p.get('position'),
-                    _diag=diags[idx],
-                ): idx
-                for idx, p in enumerate(players)
-            }
-            for fut, idx in futures.items():
-                p = players[idx]
-                try:
-                    item = fut.result()
-                except Exception:
-                    item = hidden_player_stats(
-                        puuid=p.get('puuid'),
-                        champion_id=p.get('championId'),
-                        slot=p.get('slot'),
-                        side=p.get('side'),
-                        is_self=bool(p.get('isSelf')),
-                        reason='error',
-                    )
-                if p.get('cellId') is not None and 'cellId' not in item:
-                    item['cellId'] = p['cellId']
-                if p.get('position') and 'position' not in item:
-                    item['position'] = p['position']
-                    if item.get('status') == 'ok':
-                        item['archetypeTag'] = classify_player_archetype(item)
-                if p.get('positionSource') and 'positionSource' not in item:
-                    item['positionSource'] = p['positionSource']
-                for spell_key in ('spell1Id', 'spell2Id', 'summonerSpells'):
-                    if p.get(spell_key) is not None and spell_key not in item:
-                        item[spell_key] = p[spell_key]
-                results[idx] = item
+                    reason='error',
+                )
+            if p.get('cellId') is not None and 'cellId' not in item:
+                item['cellId'] = p['cellId']
+            if p.get('position') and 'position' not in item:
+                item['position'] = p['position']
+                if item.get('status') == 'ok':
+                    item['archetypeTag'] = classify_player_archetype(item)
+            if p.get('positionSource') and 'positionSource' not in item:
+                item['positionSource'] = p['positionSource']
+            for spell_key in ('spell1Id', 'spell2Id', 'summonerSpells'):
+                if p.get(spell_key) is not None and spell_key not in item:
+                    item[spell_key] = p[spell_key]
+            results[idx] = item
         if _diags_out is not None:
             _diags_out.extend(diags)
         return [r for r in results if r is not None]
@@ -2758,13 +2988,13 @@ class LocalRankedClient:
                 refreshed['itemCount'] = row['itemCount']
             return refreshed
 
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix='ranked-retry') as pool:
-            futures = {pool.submit(_retry_one, idx): idx for idx in pending_indices}
-            for fut, idx in futures.items():
-                try:
-                    out[idx] = fut.result()
-                except Exception:
-                    pass
+        pool = self._get_batch_pool()
+        futures = {pool.submit(_retry_one, idx): idx for idx in pending_indices}
+        for fut, idx in futures.items():
+            try:
+                out[idx] = fut.result()
+            except Exception:
+                pass
         return out, diags
 
     def reorder_cached_champ_select(
@@ -3071,6 +3301,11 @@ class RankedStatsService:
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._live_executor.shutdown(wait=False, cancel_futures=True)
+        if hasattr(self.client, 'close'):
+            try:
+                self.client.close()
+            except Exception:
+                pass
 
     def current_live_playerlist(self) -> list[dict[str, Any]] | None:
         with self._lock:

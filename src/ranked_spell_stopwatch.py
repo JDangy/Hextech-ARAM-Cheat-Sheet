@@ -124,6 +124,7 @@ def load_spell_icon(spell_id: int | None, size: int) -> Image.Image | None:
 
 def clear_spell_icon_cache() -> None:
     _load_spell_icon_cached.cache_clear()
+    _render_orbital_spell_badge_cached.cache_clear()
 
 
 def _positive_int(val: Any) -> int | None:
@@ -951,14 +952,15 @@ def _render_orbital_orb(
     return orb
 
 
-def _render_orbital_spell_badge(
+@lru_cache(maxsize=64)
+def _render_orbital_spell_badge_cached(
     slot_name: str,
     spell_id: int | None,
     size: int,
-    *,
     urgent: bool,
+    search_key: tuple[str, ...],
 ) -> Image.Image:
-    """Render a 2x-supersampled circular spell/R badge with 1.5px dark outline (gold accent when <20s)."""
+    """Cached 2x-supersampled circular spell/R badge with 1.5px dark outline (gold accent when <20s)."""
     from PIL import ImageChops, ImageDraw
     import ranked_ui_style as hx
 
@@ -988,7 +990,7 @@ def _render_orbital_spell_badge(
         )
         return badge
 
-    s_icon = load_spell_icon(spell_id, inner_d)
+    s_icon = _load_spell_icon_cached(spell_id, max(8, int(inner_d)), search_key) if isinstance(spell_id, int) else None
     if s_icon is not None:
         mask = Image.new('L', (inner_d, inner_d), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, inner_d - 1, inner_d - 1), fill=255)
@@ -1004,6 +1006,19 @@ def _render_orbital_spell_badge(
         (240, 224, 176, 255), bold=True, numeric_ascii=True, align='center',
     )
     return badge
+
+
+def _render_orbital_spell_badge(
+    slot_name: str,
+    spell_id: int | None,
+    size: int,
+    *,
+    urgent: bool,
+) -> Image.Image:
+    """Render (with LRU cache) a 2x-supersampled circular spell/R badge."""
+    sid = spell_id if isinstance(spell_id, int) and spell_id in STANDARD_SUMMONER_SPELLS else None
+    dirs = tuple(str(d) for d in spell_asset_search_dirs())
+    return _render_orbital_spell_badge_cached(str(slot_name or ''), sid, max(11, int(size)), bool(urgent), dirs)
 
 
 def _draw_compact_time_pill(
@@ -1038,14 +1053,12 @@ def _draw_compact_time_pill(
 
 
 def _measure_time_label_width(label: str, font_size: int) -> int:
-    from PIL import ImageDraw
     import ranked_ui_style as hx
 
-    dummy = ImageDraw.Draw(Image.new('RGBA', (8, 8), (0, 0, 0, 0)))
     try:
-        font = hx.load_font(font_size, bold=True, numeric_ascii=True)
-        bbox = dummy.textbbox((0, 0), label, font=font, stroke_width=1)
-        return max(10, int(math.ceil(bbox[2] - bbox[0])))
+        font = hx.hex_font(font_size, bold=True, numeric=True, text=label)
+        # +2px accounts for stroke_width=1 on both horizontal edges without allocating a temporary canvas.
+        return max(10, int(math.ceil(font.getlength(label))) + 2)
     except Exception:
         return max(12, round(len(label) * font_size * 0.62))
 

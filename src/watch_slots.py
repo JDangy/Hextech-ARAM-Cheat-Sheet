@@ -29,6 +29,7 @@ _LOCAL_OPENER = urllib.request.build_opener(
 from runtime_paths import OUT as _OUT
 BASE = str(_OUT)
 OUT = BASE + '/slot-log.jsonl'
+STATES_PATH = BASE + '/states.jsonl'
 STOP = BASE + '/STOP'
 END = time.time() + 12 * 3600   # 原来写死 2 小时, 到点自己退出 (11-14 19:2x 就因此停了); 现在 12 小时, 随时可用 out/STOP 停止
 det = ButtonDetector()
@@ -88,6 +89,55 @@ def live():
         }
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def read_latest_state_record(path=STATES_PATH, *, tail_bytes=16384):
+    """Read the last valid JSON object from `states.jsonl` via bounded tail seek."""
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return None
+        offset = max(0, size - max(1024, int(tail_bytes)))
+        with open(path, 'rb') as f:
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
+    except OSError:
+        return None
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(rec, dict):
+            return rec
+    return None
+
+
+def should_skip_live_poll(state_rec, now, *, max_age=15.0):
+    """Skip 127.0.0.1:2999 polling while `states.jsonl` freshly confirms non-KIWI or out-of-match state."""
+    if not isinstance(state_rec, dict):
+        return False
+    wall = state_rec.get('wall')
+    if not isinstance(wall, (int, float)) or isinstance(wall, bool):
+        return False
+    if now - float(wall) > max_age or float(wall) - now > 5.0:
+        return False
+    mode = state_rec.get('gameMode')
+    if mode == 'KIWI':
+        return False
+    st_kind = state_rec.get('state')
+    if st_kind in ('offline', 'champ_select', 'loading', 'waiting'):
+        return True
+    if st_kind in ('in_game', 'death') and (mode not in (None, '', 'KIWI') or state_rec.get('queueId') in (420, 440)):
+        return True
+    return False
 
 
 def log(rec):
@@ -167,6 +217,25 @@ with mss.MSS() as sct:
                 time.sleep(.5)
                 continue
             live_every=.5 if st and st['lv'] in (2,6,10,14) else LIVE_EVERY
+            if st is None or should_hibernate_watch(st):
+                state_rec = read_latest_state_record(STATES_PATH)
+                if should_skip_live_poll(state_rec, now):
+                    # Ranked (420/440), non-KIWI, or idle lobby confirmed by states.jsonl:
+                    # 0 HTTP requests to 2999, 0 mss grabs, 0 OpenCV, 0 OCR.
+                    if st is not None:
+                        st = None
+                    scan_window.clear()
+                    reader.clear()
+                    names_schedule.clear()
+                    frames = []
+                    publish_names(now)
+                    if in_game:
+                        log({'t': round(now, 2), 'event': 'game_end'})
+                        match.clear()
+                        published = None
+                        in_game, gate, sm, next_capture, next_probe, last_ocr_t, last_mode = False, ScanGate(), PopupStateMachine(), 0.0, 0.0, None, 'idle'
+                    time.sleep(.5)
+                    continue
             if st is None or now - st_t >= live_every:
                 with METRICS.span('game_api'):
                     fresh=live();st_t=now

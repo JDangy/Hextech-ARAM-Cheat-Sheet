@@ -25,14 +25,63 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from ranked_counter import RANKED_QUEUES
-from ranked_counter_data import CANONICAL_LANES, LANE_FULL_LABELS_ZH, LANE_LABELS_ZH, normalize_lane
-from ranked_stats import REMAKE_MIN_DURATION_SEC, is_valid_puuid
 from runtime_paths import HERE, PROBE, ROOT
+
+# Self-contained constants & validators (kept strictly in sync with ranked_counter / ranked_stats)
+# so desktop_backend --ranked-ledger-dashboard never pulls in urllib/http/concurrent/ranked_stats.
+RANKED_QUEUES: frozenset[int] = frozenset((420, 440))
+REMAKE_MIN_DURATION_SEC = 240
+_ZERO_PUUID = '00000000-0000-0000-0000-000000000000'
+_VALID_PUUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+
+CANONICAL_LANES = ('top', 'jungle', 'middle', 'bottom', 'utility')
+LANE_LABELS_ZH = {
+    'top': '上',
+    'jungle': '野',
+    'middle': '中',
+    'bottom': '下',
+    'utility': '辅',
+}
+LANE_FULL_LABELS_ZH = {
+    'top': '上单',
+    'jungle': '打野',
+    'middle': '中单',
+    'bottom': '下路',
+    'utility': '辅助',
+}
+_LANE_ALIASES = {
+    'top': 'top',
+    'toplane': 'top',
+    'jungle': 'jungle',
+    'jug': 'jungle',
+    'jng': 'jungle',
+    'mid': 'middle',
+    'middle': 'middle',
+    'bot': 'bottom',
+    'bottom': 'bottom',
+    'adc': 'bottom',
+    'carry': 'bottom',
+    'sup': 'utility',
+    'supp': 'utility',
+    'support': 'utility',
+    'utility': 'utility',
+}
+
+
+def normalize_lane(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    return _LANE_ALIASES.get(raw.strip().lower())
+
+
+def is_valid_puuid(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return stripped != _ZERO_PUUID and bool(_VALID_PUUID_RE.fullmatch(stripped))
 
 # Strict phase allowlists enforcing zero in-game SQLite writes / LCU history scans.
 ALLOWED_WRITE_PHASES: frozenset[str] = frozenset(('None', 'Lobby', 'EndOfGame', 'PreEndOfGame'))
@@ -1021,7 +1070,7 @@ class RankedLedgerService:
         self._sleep = sleep_fn
 
         self._lock = threading.RLock()
-        self._executor: ThreadPoolExecutor | None = None
+        self._executor: Any = None
         self._current_phase: str | None = None
         self._local_puuid: str | None = None
         self._cached_puuid: str | None = None
@@ -1043,9 +1092,10 @@ class RankedLedgerService:
             self._client = LocalRankedClient()
         return self._client
 
-    def _get_executor(self) -> ThreadPoolExecutor:
+    def _get_executor(self) -> Any:
         with self._lock:
             if self._executor is None:
+                from concurrent.futures import ThreadPoolExecutor
                 self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ranked-ledger-bg')
             return self._executor
 

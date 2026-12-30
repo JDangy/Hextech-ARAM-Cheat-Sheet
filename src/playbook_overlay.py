@@ -166,17 +166,19 @@ class ScoreboardProbe:
     def __init__(self):
         self.target = None
         self.next_check = 0.
+        self._last_visible = False
 
-    def poll(self, target, enabled, held, get_capture, now):
+    def poll(self, target, enabled, held, get_capture, now, *, closed_interval=.115, open_interval=.10):
         if not enabled or held:
             self.target = None
+            self._last_visible = False
             return held
         if self.target == target and now < self.next_check:
-            return False
+            return self._last_visible
         self.target = target
         visible = scoreboard_visible(get_capture, target[1])
-        # Recheck an open board on each tick so closing it withdraws the banner.
-        self.next_check = now if visible else now + .115
+        self._last_visible = visible
+        self.next_check = now + (open_interval if visible else closed_interval)
         return visible
 
 
@@ -185,6 +187,16 @@ def wait_tab_edge(delay, key_state, down):
     deadline = time.monotonic() + delay
     while (left := deadline - time.monotonic()) > 0:
         if bool(key_state(0x09) & 0x8000) != down:
+            return
+        time.sleep(min(.010, left))
+
+
+def wait_ranked_key_edge(delay, key_state, tab_down, tilde_down):
+    """Wake the focused Ranked overlay loop immediately on Tab (0x09) or tilde (0xC0) transitions."""
+    deadline = time.monotonic() + delay
+    while (left := deadline - time.monotonic()) > 0:
+        if (bool(key_state(0x09) & 0x8000) != tab_down
+                or bool(key_state(0xC0) & 0x8000) != tilde_down):
             return
         time.sleep(min(.010, left))
 

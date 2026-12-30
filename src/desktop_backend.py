@@ -5,6 +5,7 @@ the user closes the window must not unexpectedly start background workers.
 """
 import argparse
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,9 +93,94 @@ def _find_bundled_dir(relative_mvp_path):
     return None
 
 
+def _active_probe_dir(probe_dir=None):
+    if probe_dir is not None:
+        return Path(probe_dir)
+    env_probe = os.environ.get('LOL_PROBE')
+    if env_probe and env_probe.strip():
+        return Path(env_probe.strip())
+    from runtime_paths import PROBE
+    return Path(PROBE)
+
+
+def _ranked_data_dir(probe_dir=None):
+    return _active_probe_dir(probe_dir) / 'ranked-data'
+
+
+def _ranked_assets_dir(probe_dir=None):
+    return _active_probe_dir(probe_dir) / 'ranked-assets'
+
+
+def _read_json_safe(path):
+    try:
+        if not path.is_file():
+            return None
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_sync_status_light(probe_dir=None):
+    """Pure-stdlib equivalent of `ranked_data_updater.read_sync_status` without importing PIL/urllib."""
+    data_dir = _ranked_data_dir(probe_dir)
+    doc = _read_json_safe(data_dir / 'sync-status.json')
+    if doc is not None:
+        return doc
+    mf = _read_json_safe(data_dir / 'manifest.json')
+    if mf is not None:
+        return {
+            'state': 'up_to_date',
+            'patch': str(mf.get('patch') or ''),
+            'updatedAt': str(mf.get('updatedAt') or ''),
+            'sources': list(mf.get('sources') or []),
+            'degradedSource': mf.get('degradedSource'),
+            'message': '已是最新排位数据',
+        }
+    return {
+        'state': 'idle',
+        'patch': '',
+        'message': '',
+    }
+
+
+def _installed_game_build_light():
+    """Pure-stdlib/ctypes version lookup avoiding `data_update` (urllib/ssl/data_snapshot) import."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+    from game_cfg import find_cfg
+
+    try:
+        config = find_cfg()
+        if not config:
+            return None
+        executable = str(Path(config).parent.parent / 'League of Legends.exe')
+        version = ctypes.WinDLL('version', use_last_error=True)
+        version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        version.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+        size = version.GetFileVersionInfoSizeW(executable, None)
+        if not size:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        fixed, length = ctypes.c_void_p(), wintypes.UINT()
+        if not version.GetFileVersionInfoW(executable, 0, size, buffer):
+            return None
+        if not version.VerQueryValueW(buffer, '\\', ctypes.byref(fixed), ctypes.byref(length)) or length.value < 16:
+            return None
+        signature, _, high, low = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD * 4)).contents
+        if signature == 0xFEEF04BD:
+            return '.'.join(map(str, (high >> 16, high & 65535, low >> 16, low & 65535)))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _find_ranked_snapshot_file(filename, probe_dir=None):
-    import ranked_data_updater as rdu
-    hot = rdu.ranked_data_dir(probe_dir) / filename
+    hot = _ranked_data_dir(probe_dir) / filename
     if hot.is_file():
         return hot, True
     bundled = _find_bundled_file(Path('data') / filename)
@@ -102,9 +188,8 @@ def _find_ranked_snapshot_file(filename, probe_dir=None):
 
 
 def _count_perk_icons(probe_dir=None):
-    import ranked_data_updater as rdu
     names = set()
-    hot_dir = rdu.ranked_assets_dir(probe_dir) / 'perks'
+    hot_dir = _ranked_assets_dir(probe_dir) / 'perks'
     if hot_dir.is_dir():
         for p in hot_dir.iterdir():
             if p.is_file() and p.suffix.lower() == '.png':
@@ -119,7 +204,6 @@ def _count_perk_icons(probe_dir=None):
 
 def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None, probe_dir=None):
     """Collect offline Ranked snapshot metrics, staleness status, sync status, and local 14m SQLite ledger status."""
-    import ranked_data_updater as rdu
     from ranked_ledger import RankedLedgerStore, default_ledger_db_path
 
     counter = {'exists': False, 'patch': '', 'generatedAt': '', 'champions': 0, 'consensus': 0}
@@ -201,7 +285,7 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None, p
             pass
 
     using_hot = bool(hot_c and hot_r and hot_i)
-    sync_info = rdu.read_sync_status(probe_dir)
+    sync_info = _read_sync_status_light(probe_dir)
 
     # Evaluate offline snapshot staleness against installed game build and 21-day freshness threshold.
     installed_build = None
@@ -209,8 +293,7 @@ def ranked_data_status(db_path=None, *, installed_build_fn=None, now_utc=None, p
         if installed_build_fn is not None:
             installed_build = installed_build_fn()
         else:
-            import data_update
-            installed_build = data_update.installed_game_build()
+            installed_build = _installed_game_build_light()
     except Exception:
         installed_build = None
 

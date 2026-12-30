@@ -20,6 +20,7 @@ import base64
 from collections import OrderedDict
 import http.client
 import inspect
+import io
 import json
 import math
 import random
@@ -84,31 +85,215 @@ PREMADE_REMAKE_MIN_DURATION_SEC = 300
 _NON_STANDARD_TEAM_QUEUES = frozenset((1090, 1100, 1130, 1160, 1700, 1710))
 
 
+_SGP_SSL_CTX = ssl.create_default_context()
+_LCU_SSL_CTX = ssl.create_default_context()
+_LCU_SSL_CTX.check_hostname = False
+_LCU_SSL_CTX.verify_mode = ssl.CERT_NONE
+
+_KEEPALIVE_RETRY_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+)
+
+
+class _BufferedHttpResponse:
+    """In-memory buffered HTTP response compatible with `urllib.request` context-manager callers."""
+
+    def __init__(self, status: int, body: bytes, headers: Any, url: str):
+        self.status = int(status)
+        self.headers = headers
+        self.url = url
+        self._buf = io.BytesIO(body)
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def close(self) -> None:
+        self._buf.close()
+
+    def __enter__(self) -> _BufferedHttpResponse:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        self.close()
+        return False
+
+
+class _HttpsKeepAliveOpener:
+    """Thread-safe direct HTTPS Keep-Alive connection pool (zero proxy, zero redirects, TLS verified).
+
+    Drop-in `.open(req, timeout=...)` replacement for `urllib.request.OpenerDirector`:
+      - Reuses up to `max_per_host` persistent `http.client.HTTPSConnection` sockets per `(host, port)`.
+      - Completely bypasses OS/env HTTP proxies (connects directly to `(host, port)`).
+      - Never follows HTTP 3xx redirects.
+      - Fully reads response body before returning healthy sockets to pool.
+      - Automatically retries once on a fresh socket when a pooled keep-alive socket was closed by server.
+    """
+
+    def __init__(
+        self,
+        ssl_context: ssl.SSLContext,
+        *,
+        max_per_host: int = 3,
+        idle_timeout: float = 45.0,
+        connection_factory: Callable[..., http.client.HTTPConnection] | None = None,
+    ):
+        self._ssl_context = ssl_context
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_timeout = max(1.0, float(idle_timeout))
+        self._connection_factory = connection_factory
+        self._pool_lock = threading.Lock()
+        self._pools: dict[tuple[str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self.connections_created: int = 0
+        self.connections_reused: int = 0
+        self.reconnect_retries: int = 0
+
+    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (host, port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if (now - last_used) <= self._idle_timeout and getattr(conn, 'sock', None) is not None:
+                    chosen = conn
+                    self.connections_reused += 1
+                    break
+                stale.append(conn)
+            if chosen is None:
+                self.connections_created += 1
+        for old in stale:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            if chosen.sock is not None:
+                try:
+                    chosen.sock.settimeout(timeout)
+                except OSError:
+                    pass
+            return chosen, True
+        if self._connection_factory is not None:
+            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False
+
+    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (host, port)
+        now = time.monotonic()
+        evicted: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) >= self._max_per_host:
+                evicted = bucket.pop(0)[0]
+            bucket.append((conn, now))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._pool_lock:
+            all_conns = [c for bucket in self._pools.values() for c, _ in bucket]
+            self._pools.clear()
+        for conn in all_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def open(self, req: Any, timeout: float = 6.0) -> _BufferedHttpResponse:
+        if isinstance(req, str):
+            url = req
+            method = 'GET'
+            headers: dict[str, str] = {}
+        else:
+            url = req.full_url
+            method = req.get_method()
+            headers = dict(req.header_items())
+
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme != 'https' and self._connection_factory is None:
+            raise ValueError(f'Refusing non-https url in keep-alive pool: {scheme}')
+        host = parts.hostname or ''
+        if not host:
+            raise ValueError('Missing host in request URL')
+        port = parts.port or (443 if scheme == 'https' else 80)
+        target = parts.path or '/'
+        if parts.query:
+            target = f'{target}?{parts.query}'
+
+        req_headers = dict(headers)
+        if not any(k.lower() == 'connection' for k in req_headers):
+            req_headers['Connection'] = 'keep-alive'
+
+        for attempt in range(2):
+            conn, reused = self._checkout(host, port, timeout)
+            try:
+                conn.request(method, target, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                reason = resp.reason or ''
+                resp_headers = resp.headers
+                will_close = bool(resp.will_close)
+                body = resp.read()
+            except _KEEPALIVE_RETRY_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    with self._pool_lock:
+                        self.reconnect_retries += 1
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+            conn_hdr = str(resp_headers.get('Connection') or '').lower()
+            if not will_close and 'close' not in conn_hdr and getattr(conn, 'sock', None) is not None:
+                self._checkin(host, port, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            if status >= 400:
+                raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(body))
+            return _BufferedHttpResponse(status=status, body=body, headers=resp_headers, url=url)
+
+        raise http.client.RemoteDisconnected('Keep-alive connection closed')
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-def _build_sgp_opener() -> urllib.request.OpenerDirector:
-    """Direct HTTPS opener bypassing system proxy with strict standard public CA TLS validation."""
-    ctx = ssl.create_default_context()
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx),
-        _NoRedirect(),
-    )
+def _build_sgp_opener() -> _HttpsKeepAliveOpener:
+    """Direct HTTPS Keep-Alive opener bypassing system proxy with strict standard public CA TLS validation."""
+    return _HttpsKeepAliveOpener(_SGP_SSL_CTX, max_per_host=3)
 
 
-def _build_local_lcu_opener() -> urllib.request.OpenerDirector:
-    """Loopback-only opener for local LCU self-signed certificate."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx),
-        _NoRedirect(),
-    )
+def _build_local_lcu_opener() -> _HttpsKeepAliveOpener:
+    """Loopback-only Keep-Alive opener for local LCU self-signed certificate."""
+    return _HttpsKeepAliveOpener(_LCU_SSL_CTX, max_per_host=3)
 
 
 _DEFAULT_SGP_OPENER = _build_sgp_opener()
@@ -520,8 +705,10 @@ class SgpClient:
         log_fn: Callable[[str], None] | None = None,
     ):
         self._port_token_fn = port_token_fn
-        self._lcu_opener = lcu_opener or _DEFAULT_LCU_OPENER
-        self._sgp_opener = sgp_opener or _DEFAULT_SGP_OPENER
+        self._owns_lcu_opener = lcu_opener is None
+        self._owns_sgp_opener = sgp_opener is None
+        self._lcu_opener = lcu_opener if lcu_opener is not None else _build_local_lcu_opener()
+        self._sgp_opener = sgp_opener if sgp_opener is not None else _build_sgp_opener()
         # Concurrency strictly capped at [1, 2].
         self.max_workers = max(1, min(2, int(max_workers)))
         self.min_interval = max(0.0, float(min_interval))
@@ -591,6 +778,12 @@ class SgpClient:
             self._backoff_until = 0.0
             self._consecutive_429 = 0
             self._summary_cache.clear()
+
+    def close(self) -> None:
+        if self._owns_sgp_opener and hasattr(self._sgp_opener, 'close'):
+            self._sgp_opener.close()
+        if self._owns_lcu_opener and hasattr(self._lcu_opener, 'close'):
+            self._lcu_opener.close()
 
     def in_backoff(self) -> bool:
         with self._lock:
@@ -684,16 +877,16 @@ class SgpClient:
         return tok_str
 
     def _pace_request(self) -> None:
-        """Enforce >= min_interval (120ms) spacing between consecutive SGP HTTP requests."""
+        """Enforce >= min_interval (120ms) spacing between consecutive SGP HTTP requests without holding locks while sleeping."""
         if self.min_interval <= 0:
             return
         with self._rate_lock:
             now = self._clock()
-            wait = (self._last_request_at + self.min_interval) - now
-            if wait > 0:
-                self._sleep(wait)
-                now = self._clock()
-            self._last_request_at = now
+            target = max(now, self._last_request_at + self.min_interval)
+            wait = target - now
+            self._last_request_at = target
+        if wait > 0:
+            self._sleep(wait)
 
     def get_cached_ranked_summary(
         self,
@@ -764,8 +957,8 @@ class SgpClient:
                 },
                 method='GET',
             )
+            self._pace_request()
             with self._semaphore:
-                self._pace_request()
                 try:
                     with self._sgp_opener.open(req, timeout=timeout) as resp:
                         status = int(getattr(resp, 'status', 200) or 200)
