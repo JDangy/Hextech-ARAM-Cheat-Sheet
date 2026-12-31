@@ -25,7 +25,9 @@ import json
 import math
 import random
 import re
+import select
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -85,31 +87,72 @@ PREMADE_REMAKE_MIN_DURATION_SEC = 300
 _NON_STANDARD_TEAM_QUEUES = frozenset((1090, 1100, 1130, 1160, 1700, 1710))
 
 
+_DEFAULT_USER_AGENT = f'Python-urllib/{sys.version_info.major}.{sys.version_info.minor}'
+
 _SGP_SSL_CTX = ssl.create_default_context()
 _LCU_SSL_CTX = ssl.create_default_context()
 _LCU_SSL_CTX.check_hostname = False
 _LCU_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 _KEEPALIVE_RETRY_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    http.client.CannotSendRequest,
-    http.client.ResponseNotReady,
-    ConnectionResetError,
-    BrokenPipeError,
-    ConnectionAbortedError,
-    ssl.SSLEOFError,
+    http.client.HTTPException,
+    ConnectionError,
+    ssl.SSLError,
+    OSError,
 )
+
+_KEEPALIVE_FALLBACK_ERRORS = (
+    http.client.HTTPException,
+    ConnectionError,
+    ssl.SSLError,
+)
+
+
+def _extract_urllib_headers(req: Any) -> tuple[str, str, dict[str, str]]:
+    """Extract `(url, method, title_cased_headers)` matching `urllib.request.AbstractHTTPHandler.do_open`."""
+    if isinstance(req, str):
+        return req, 'GET', {}
+    url = req.full_url
+    method = req.get_method()
+    merged: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    # Match urllib precedence: unredirected_hdrs override headers on case-insensitive collision.
+    for src in (getattr(req, 'unredirected_hdrs', None), getattr(req, 'headers', None)):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                lk = str(k).lower()
+                if lk not in seen_lower:
+                    seen_lower.add(lk)
+                    merged[str(k).title()] = v
+    if not merged and hasattr(req, 'header_items'):
+        for k, v in req.header_items():
+            lk = str(k).lower()
+            if lk not in seen_lower:
+                seen_lower.add(lk)
+                merged[str(k).title()] = v
+    return url, method, merged
 
 
 class _BufferedHttpResponse:
     """In-memory buffered HTTP response compatible with `urllib.request` context-manager callers."""
 
-    def __init__(self, status: int, body: bytes, headers: Any, url: str):
+    def __init__(self, status: int, body: bytes, headers: Any, url: str, reason: str = ''):
         self.status = int(status)
+        self.code = int(status)
+        self.reason = str(reason or '')
+        self.msg = self.reason
         self.headers = headers
         self.url = url
         self._buf = io.BytesIO(body)
+
+    def getcode(self) -> int:
+        return self.status
+
+    def geturl(self) -> str:
+        return self.url
+
+    def info(self) -> Any:
+        return self.headers
 
     def read(self, amt: int = -1) -> bytes:
         return self._buf.read(amt)
@@ -131,9 +174,12 @@ class _HttpsKeepAliveOpener:
     Drop-in `.open(req, timeout=...)` replacement for `urllib.request.OpenerDirector`:
       - Reuses up to `max_per_host` persistent `http.client.HTTPSConnection` sockets per `(host, port)`.
       - Completely bypasses OS/env HTTP proxies (connects directly to `(host, port)`).
-      - Never follows HTTP 3xx redirects.
-      - Fully reads response body before returning healthy sockets to pool.
-      - Automatically retries once on a fresh socket when a pooled keep-alive socket was closed by server.
+      - Never follows HTTP 3xx redirects (raises `urllib.error.HTTPError` for status >= 300).
+      - Wire-aligned with `urllib.request`: preserves default `User-Agent`, `.title()` header casing,
+        and `unredirected_hdrs` precedence.
+      - Fully reads response body before returning healthy sockets to pool, probes idle sockets before
+        checkout, retries once on stale pooled socket errors, and optionally falls back transparently to
+        stdlib `urllib.request` (`Connection: close`) on fresh keep-alive protocol/400 failures.
     """
 
     def __init__(
@@ -143,16 +189,45 @@ class _HttpsKeepAliveOpener:
         max_per_host: int = 3,
         idle_timeout: float = 45.0,
         connection_factory: Callable[..., http.client.HTTPConnection] | None = None,
+        fallback_opener: Any | None = None,
     ):
         self._ssl_context = ssl_context
         self._max_per_host = max(1, int(max_per_host))
         self._idle_timeout = max(1.0, float(idle_timeout))
         self._connection_factory = connection_factory
+        self._fallback_opener = fallback_opener
         self._pool_lock = threading.Lock()
         self._pools: dict[tuple[str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
         self.connections_created: int = 0
         self.connections_reused: int = 0
         self.reconnect_retries: int = 0
+        self.fallback_recoveries: int = 0
+
+    @staticmethod
+    def _is_conn_alive(conn: http.client.HTTPConnection) -> bool:
+        sock = getattr(conn, 'sock', None)
+        if sock is None:
+            return False
+        state = getattr(conn, '_HTTPConnection__state', None)
+        if state is not None and state != http.client._CS_IDLE:
+            return False
+        prev_resp = getattr(conn, '_HTTPConnection__response', None)
+        if prev_resp is not None and not prev_resp.isclosed():
+            return False
+        try:
+            if hasattr(sock, 'pending') and sock.pending() > 0:
+                return False
+            if hasattr(sock, 'fileno'):
+                fd = sock.fileno()
+                if isinstance(fd, int):
+                    if fd < 0:
+                        return False
+                    readable, _, errored = select.select([fd], [], [fd], 0.0)
+                    if readable or errored:
+                        return False
+        except (OSError, ValueError):
+            return False
+        return True
 
     def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
         key = (host, port)
@@ -163,7 +238,7 @@ class _HttpsKeepAliveOpener:
             bucket = self._pools.get(key)
             while bucket:
                 conn, last_used = bucket.pop()
-                if (now - last_used) <= self._idle_timeout and getattr(conn, 'sock', None) is not None:
+                if (now - last_used) <= self._idle_timeout and self._is_conn_alive(conn):
                     chosen = conn
                     self.connections_reused += 1
                     break
@@ -212,15 +287,8 @@ class _HttpsKeepAliveOpener:
             except Exception:
                 pass
 
-    def open(self, req: Any, timeout: float = 6.0) -> _BufferedHttpResponse:
-        if isinstance(req, str):
-            url = req
-            method = 'GET'
-            headers: dict[str, str] = {}
-        else:
-            url = req.full_url
-            method = req.get_method()
-            headers = dict(req.header_items())
+    def open(self, req: Any, timeout: float = 6.0) -> Any:
+        url, method, headers = _extract_urllib_headers(req)
 
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme.lower()
@@ -235,7 +303,10 @@ class _HttpsKeepAliveOpener:
             target = f'{target}?{parts.query}'
 
         req_headers = dict(headers)
-        if not any(k.lower() == 'connection' for k in req_headers):
+        lower_keys = {k.lower() for k in req_headers}
+        if 'user-agent' not in lower_keys:
+            req_headers['User-Agent'] = _DEFAULT_USER_AGENT
+        if 'connection' not in lower_keys:
             req_headers['Connection'] = 'keep-alive'
 
         for attempt in range(2):
@@ -248,7 +319,7 @@ class _HttpsKeepAliveOpener:
                 resp_headers = resp.headers
                 will_close = bool(resp.will_close)
                 body = resp.read()
-            except _KEEPALIVE_RETRY_ERRORS:
+            except _KEEPALIVE_RETRY_ERRORS as exc:
                 try:
                     conn.close()
                 except Exception:
@@ -257,6 +328,11 @@ class _HttpsKeepAliveOpener:
                     with self._pool_lock:
                         self.reconnect_retries += 1
                     continue
+                if self._fallback_opener is not None and isinstance(exc, _KEEPALIVE_FALLBACK_ERRORS):
+                    fb_resp = self._fallback_opener.open(req, timeout=timeout)
+                    with self._pool_lock:
+                        self.fallback_recoveries += 1
+                    return fb_resp
                 raise
             except Exception:
                 try:
@@ -266,7 +342,12 @@ class _HttpsKeepAliveOpener:
                 raise
 
             conn_hdr = str(resp_headers.get('Connection') or '').lower()
-            if not will_close and 'close' not in conn_hdr and getattr(conn, 'sock', None) is not None:
+            if (
+                not will_close
+                and 'close' not in conn_hdr
+                and getattr(conn, 'sock', None) is not None
+                and resp.isclosed()
+            ):
                 self._checkin(host, port, conn)
             else:
                 try:
@@ -274,9 +355,14 @@ class _HttpsKeepAliveOpener:
                 except Exception:
                     pass
 
-            if status >= 400:
+            if status == 400 and self._fallback_opener is not None and req_headers.get('Connection', '').lower() == 'keep-alive':
+                fb_resp = self._fallback_opener.open(req, timeout=timeout)
+                with self._pool_lock:
+                    self.fallback_recoveries += 1
+                return fb_resp
+            if status >= 300:
                 raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(body))
-            return _BufferedHttpResponse(status=status, body=body, headers=resp_headers, url=url)
+            return _BufferedHttpResponse(status=status, body=body, headers=resp_headers, url=url, reason=reason)
 
         raise http.client.RemoteDisconnected('Keep-alive connection closed')
 
@@ -286,14 +372,31 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _build_sgp_urllib_opener() -> urllib.request.OpenerDirector:
+    """Direct stdlib HTTPS opener (Connection: close, zero proxy, strict public CA TLS, no redirects)."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_SGP_SSL_CTX),
+        _NoRedirect(),
+    )
+
+
 def _build_sgp_opener() -> _HttpsKeepAliveOpener:
-    """Direct HTTPS Keep-Alive opener bypassing system proxy with strict standard public CA TLS validation."""
-    return _HttpsKeepAliveOpener(_SGP_SSL_CTX, max_per_host=3)
+    """Direct HTTPS Keep-Alive opener with urllib-aligned headers and transparent Connection: close fallback."""
+    return _HttpsKeepAliveOpener(
+        _SGP_SSL_CTX,
+        max_per_host=3,
+        fallback_opener=_build_sgp_urllib_opener(),
+    )
 
 
-def _build_local_lcu_opener() -> _HttpsKeepAliveOpener:
-    """Loopback-only Keep-Alive opener for local LCU self-signed certificate."""
-    return _HttpsKeepAliveOpener(_LCU_SSL_CTX, max_per_host=3)
+def _build_local_lcu_opener() -> urllib.request.OpenerDirector:
+    """Loopback-only stdlib opener for local LCU self-signed certificate (proven Riot LCU compatibility)."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_LCU_SSL_CTX),
+        _NoRedirect(),
+    )
 
 
 _DEFAULT_SGP_OPENER = _build_sgp_opener()
