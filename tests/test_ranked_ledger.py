@@ -1434,5 +1434,391 @@ class V119RoleSolverUpgradeAndSyncTests(unittest.TestCase):
                 spy.assert_called_once()
 
 
+class V120LedgerAuditFixTests(unittest.TestCase):
+    """v0.1.120 (ROLE_ALGO_VERSION=3) regression tests covering all 6 audited ledger defects."""
+
+    @staticmethod
+    def _mk_v4_part(pid, tid, cid, s1, s2, item0, lcs_tot, jcs_tot, lane='NONE', role='DUO_SUPPORT'):
+        return {
+            'participantId': pid,
+            'teamId': tid,
+            'championId': cid,
+            'spell1Id': s1,
+            'spell2Id': s2,
+            'stats': {
+                'win': tid == 100,
+                'goldEarned': 11000 if tid == 100 else 10000,
+                'totalMinionsKilled': lcs_tot,
+                'neutralMinionsKilled': jcs_tot,
+                'item0': item0,
+                'gameEndedInEarlySurrender': False,
+            },
+            'timeline': {'lane': lane, 'role': role},
+        }
+
+    def test_v3_priority1_cross_checks_support_item_coords_and_smite(self):
+        self.assertEqual(rl.ROLE_ALGO_VERSION, 3)
+
+        # 1) SGP Match-V5 teamPosition wrongly labels Kayle (10, Top) as UTILITY and Thresh (412, item 3869) as TOP!
+        #    Also tests totalAllyJungleMinionsKilled + totalEnemyJungleMinionsKilled fallback (no neutralMinionsKilled).
+        team_parts = [
+            (6, {'participantId': 6, 'teamId': 200, 'championId': 10, 'teamPosition': 'UTILITY',
+                 'summoner1Id': 4, 'summoner2Id': 12, 'item0': 3115, 'totalMinionsKilled': 160}),
+            (7, {'participantId': 7, 'teamId': 200, 'championId': 102, 'teamPosition': 'JUNGLE',
+                 'summoner1Id': 11, 'summoner2Id': 4, 'item0': 3078, 'totalMinionsKilled': 20,
+                 'totalAllyJungleMinionsKilled': 110, 'totalEnemyJungleMinionsKilled': 30}),
+            (8, {'participantId': 8, 'teamId': 200, 'championId': 103, 'teamPosition': 'MIDDLE',
+                 'summoner1Id': 4, 'summoner2Id': 14, 'item0': 3089, 'totalMinionsKilled': 210}),
+            (9, {'participantId': 9, 'teamId': 200, 'championId': 51, 'teamPosition': 'BOTTOM',
+                 'summoner1Id': 4, 'summoner2Id': 7, 'item0': 3031, 'totalMinionsKilled': 230}),
+            (10, {'participantId': 10, 'teamId': 200, 'championId': 412, 'teamPosition': 'TOP',
+                  'summoner1Id': 4, 'summoner2Id': 14, 'item0': 3869, 'totalMinionsKilled': 30}),
+        ]
+        coords = {
+            6: {'top': 0.85, 'middle': 0.05, 'bottom': 0.0, 'jungle': 0.10},
+            7: {'top': 0.10, 'middle': 0.10, 'bottom': 0.10, 'jungle': 0.70},
+            8: {'top': 0.0, 'middle': 0.85, 'bottom': 0.05, 'jungle': 0.10},
+            9: {'top': 0.0, 'middle': 0.05, 'bottom': 0.85, 'jungle': 0.10},
+            10: {'top': 0.0, 'middle': 0.10, 'bottom': 0.75, 'jungle': 0.15},
+        }
+        solved = rl.solve_team_roles(team_parts, coord_fracs=coords, game_duration=1800)
+        self.assertIsNotNone(solved)
+        self.assertEqual(solved[6], 'top')      # Kayle corrected from UTILITY -> top!
+        self.assertEqual(solved[7], 'jungle')   # Shyvana -> jungle
+        self.assertEqual(solved[10], 'utility') # Thresh (3869) corrected from TOP -> utility!
+
+        # 2) Even WITHOUT support item, coords contradiction (Kayle top=0.85, bottom=0.0) rejects bad teamPosition!
+        team_no_item = [
+            (pid, {k: v for k, v in p.items() if k != 'item0'})
+            for pid, p in team_parts
+        ]
+        cs14 = {6: (60.0, 0.0), 7: (10.0, 65.0), 8: (95.0, 0.0), 9: (102.0, 0.0), 10: (20.0, 0.0)}
+        solved_no_item = rl.solve_team_roles(team_no_item, cs14_by_pid=cs14, coord_fracs=coords, game_duration=1800)
+        self.assertIsNotNone(solved_no_item)
+        self.assertEqual(solved_no_item[6], 'top')
+        self.assertEqual(solved_no_item[10], 'utility')
+
+        # 3) Smite contradiction triggers even if mislabeled jungler farmed 6 jungle monsters (>=5)!
+        team_bad_jg = [
+            (6, {'participantId': 6, 'teamId': 200, 'championId': 10, 'teamPosition': 'JUNGLE',
+                 'summoner1Id': 4, 'summoner2Id': 12, 'totalMinionsKilled': 180, 'neutralMinionsKilled': 15}),
+            (7, {'participantId': 7, 'teamId': 200, 'championId': 102, 'teamPosition': 'TOP',
+                 'summoner1Id': 11, 'summoner2Id': 4, 'totalMinionsKilled': 18, 'neutralMinionsKilled': 150}),
+            (8, {'participantId': 8, 'teamId': 200, 'championId': 103, 'teamPosition': 'MIDDLE',
+                 'summoner1Id': 4, 'summoner2Id': 14, 'totalMinionsKilled': 200, 'neutralMinionsKilled': 0}),
+            (9, {'participantId': 9, 'teamId': 200, 'championId': 51, 'teamPosition': 'BOTTOM',
+                 'summoner1Id': 4, 'summoner2Id': 7, 'totalMinionsKilled': 220, 'neutralMinionsKilled': 0}),
+            (10, {'participantId': 10, 'teamId': 200, 'championId': 412, 'teamPosition': 'UTILITY',
+                  'summoner1Id': 4, 'summoner2Id': 14, 'item0': 3869, 'totalMinionsKilled': 25, 'neutralMinionsKilled': 0}),
+        ]
+        solved_jg = rl.solve_team_roles(team_bad_jg, coord_fracs=coords, game_duration=1800)
+        self.assertIsNotNone(solved_jg)
+        self.assertEqual(solved_jg[7], 'jungle')
+        self.assertEqual(solved_jg[6], 'top')
+
+        # 4) _resolve_participant_ids prioritizes timeline['json']['participants'] explicit participantId!
+        parts_list = [{'participantId': 1, 'puuid': PUUID_ME}, {'participantId': 6, 'puuid': PUUID_EN}]
+        sgp_tl = {
+            'metadata': {'participants': [PUUID_EN, PUUID_ME]},  # reversed order in metadata
+            'json': {'participants': [{'participantId': 4, 'puuid': PUUID_ME}, {'participantId': 9, 'puuid': PUUID_EN}]},
+        }
+        pid_map = rl._resolve_participant_ids({}, parts_list, timeline=sgp_tl)
+        self.assertEqual(pid_map[0], 4)
+        self.assertEqual(pid_map[1], 9)
+
+    def test_v3_low_cs_top_kayle_never_utility_guard_blocks_low_cs_and_ties_rejected(self):
+        # Defect S2a: 40m no-timeline game, Support sold support item (115 cs -> 40.25@14),
+        # Top Kayle got camped (90 cs -> 31.5@14, raw_lane=TOP/SOLO). Kayle must NOT become utility!
+        t_kayle = [
+            (6, self._mk_v4_part(6, 200, 10, 4, 12, 0, 90, 0, 'TOP', 'SOLO')),
+            (7, self._mk_v4_part(7, 200, 102, 11, 4, 0, 20, 180, 'JUNGLE', 'NONE')),
+            (8, self._mk_v4_part(8, 200, 103, 4, 14, 0, 260, 0, 'MIDDLE', 'SOLO')),
+            (9, self._mk_v4_part(9, 200, 51, 4, 7, 0, 280, 0, 'BOTTOM', 'DUO_CARRY')),
+            (10, self._mk_v4_part(10, 200, 99, 4, 14, 0, 115, 0, 'BOTTOM', 'DUO_SUPPORT')),
+        ]
+        solved = rl.solve_team_roles(t_kayle, game_duration=2400)
+        self.assertIsNotNone(solved)
+        self.assertEqual(solved[6], 'top')
+        self.assertEqual(solved[10], 'utility')
+
+        # Defect S2b: Anti-hallucination guard blocks utility assignment when cf['bottom'] < 0.20
+        # and no support item EVEN WHEN lane_cs < 55 (e.g. 25 CS)!
+        t_low_cs_non_bot = [
+            (6, self._mk_v4_part(6, 200, 10, 4, 12, 0, 50, 0, 'NONE', 'DUO_SUPPORT')),  # 25 cs@14, in top!
+            (7, self._mk_v4_part(7, 200, 102, 11, 4, 0, 20, 150, 'NONE', 'DUO_SUPPORT')),
+            (8, self._mk_v4_part(8, 200, 103, 4, 14, 0, 180, 0, 'NONE', 'DUO_SUPPORT')),
+            (9, self._mk_v4_part(9, 200, 51, 4, 7, 0, 190, 0, 'NONE', 'DUO_SUPPORT')),
+            (10, self._mk_v4_part(10, 200, 99, 4, 14, 0, 170, 0, 'NONE', 'DUO_SUPPORT')),
+        ]
+        # Suppose 6 spent time in top (bottom=0.0) while 10 spent time in top/mid (forcing 6 into utility via low CS)
+        coords_weird = {
+            6: {'top': 0.20, 'middle': 0.0, 'bottom': 0.0, 'jungle': 0.80},
+            7: {'top': 0.0, 'middle': 0.0, 'bottom': 0.0, 'jungle': 1.0},
+            8: {'top': 0.0, 'middle': 0.90, 'bottom': 0.0, 'jungle': 0.10},
+            9: {'top': 0.0, 'middle': 0.0, 'bottom': 0.95, 'jungle': 0.05},
+            10: {'top': 0.90, 'middle': 0.0, 'bottom': 0.0, 'jungle': 0.10},
+        }
+        self.assertIsNone(
+            rl.solve_team_roles(
+                t_low_cs_non_bot,
+                cs14_by_pid={6: (25.0, 0.0), 7: (8.0, 70.0), 8: (90.0, 0.0), 9: (95.0, 0.0), 10: (88.0, 0.0)},
+                coord_fracs=coords_weird,
+            )
+        )
+
+        # Defect S3: No timeline + all raw_lane='NONE' -> Top/Mid/ADC tie symmetrically -> MUST return None!
+        t_tie = [
+            (1, self._mk_v4_part(1, 100, 222, 4, 7, 0, 200, 0, 'NONE', 'DUO_SUPPORT')),
+            (2, self._mk_v4_part(2, 100, 103, 4, 14, 0, 190, 0, 'NONE', 'DUO_SUPPORT')),
+            (3, self._mk_v4_part(3, 100, 10, 4, 12, 0, 180, 0, 'NONE', 'DUO_SUPPORT')),
+            (4, self._mk_v4_part(4, 100, 64, 11, 4, 0, 20, 160, 'NONE', 'DUO_SUPPORT')),
+            (5, self._mk_v4_part(5, 100, 412, 4, 14, 3869, 30, 0, 'NONE', 'DUO_SUPPORT')),
+        ]
+        self.assertIsNone(rl.solve_team_roles(t_tie, game_duration=1800))
+
+    def test_v3_deletes_rejected_v1_v2_ghost_rows_while_preserving_out_of_window(self):
+        import contextlib
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'ghost_cleanup.db'
+            store = rl.RankedLedgerStore(db)
+            store.ensure_schema()
+            # Seed 3 legacy rows:
+            #   - 88001 (v1, in window): double-Smite abnormal game -> v3 returns None -> MUST BE DELETED!
+            #   - 88002 (v2, in window): bad Kayle utility row, now v3 returns None (symmetric tie) -> MUST BE DELETED!
+            #   - 80001 (v1, out of window): not returned by match history -> MUST BE PRESERVED!
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO ranked_matchups VALUES (
+                        ?, ?, 420, ?, 1800, '16.24', 222, 'utility', ?, 1,
+                        1500.0, 20.0, 400.0, 1, 0, 1, 1, 30.0, 'timeline_frames_14', ?, 100
+                    )
+                    """,
+                    [
+                        (88001, PUUID_ME, 1_768_000_000_000, 102, 1),
+                        (88002, PUUID_ME, 1_768_000_100_000, 10, 2),
+                        (80001, PUUID_ME, 1_750_000_000_000, 51, 1),
+                    ],
+                )
+                conn.commit()
+
+            game_ds, tl_ds = V119RoleSolverUpgradeAndSyncTests._make_5v5_v4_game_and_timeline(
+                88001, double_smite_enemy=True, creation=1_768_000_000_000,
+            )
+            game_ok, tl_ok = V119RoleSolverUpgradeAndSyncTests._make_5v5_v4_game_and_timeline(
+                88003, my_slot_pid=4, creation=1_768_000_200_000,
+            )
+            # Game 88002: symmetric tie with no timeline -> v3 returns None
+            tie_parts = [
+                self._mk_v4_part(1, 100, 222, 4, 7, 0, 200, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(2, 100, 103, 4, 14, 0, 190, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(3, 100, 10, 4, 12, 0, 180, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(4, 100, 64, 11, 4, 0, 20, 160, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(5, 100, 412, 4, 14, 3869, 30, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(6, 200, 10, 4, 12, 0, 180, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(7, 200, 102, 11, 4, 0, 20, 160, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(8, 200, 238, 4, 14, 0, 190, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(9, 200, 51, 4, 7, 0, 200, 0, 'NONE', 'DUO_SUPPORT'),
+                self._mk_v4_part(10, 200, 89, 4, 14, 3869, 30, 0, 'NONE', 'DUO_SUPPORT'),
+            ]
+            tie_parts[0]['puuid'] = PUUID_ME
+            game_tie = {
+                'gameId': 88002, 'queueId': 420, 'gameCreation': 1_768_000_100_000,
+                'gameDuration': 1800, 'gameVersion': '16.24.1', 'participants': tie_parts,
+            }
+
+            class _GhostClient:
+                def in_backoff(self): return False
+                def fetch_gameflow_session(self): return {'phase': 'Lobby'}
+                def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+                def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                    if beg_index > 0:
+                        return {'games': {'games': []}}
+                    return {'games': {'games': [
+                        {'gameId': 88003, 'queueId': 420, 'gameCreation': 1_768_000_200_000, 'gameDuration': 1860},
+                        {'gameId': 88002, 'queueId': 420, 'gameCreation': 1_768_000_100_000, 'gameDuration': 1800},
+                        {'gameId': 88001, 'queueId': 420, 'gameCreation': 1_768_000_000_000, 'gameDuration': 1860},
+                    ]}}
+                def fetch_game_detail_with_status(self, gid):
+                    return {88001: (200, game_ds), 88002: (200, game_tie), 88003: (200, game_ok)}.get(gid, (404, None))
+                def fetch_game_timeline_with_status(self, gid):
+                    return {88001: (200, tl_ds), 88002: (404, None), 88003: (200, tl_ok)}.get(gid, (404, None))
+
+            svc = rl.RankedLedgerService(store=store, client=_GhostClient(), sleep_fn=lambda s: None)
+            try:
+                res = svc.sync_recent_now(max_games=30)
+                self.assertEqual(res, {'synced': True, 'reason': 'ok', 'updated': 1, 'deleted': 2})
+                remaining = {r['game_id']: r for r in store.recent_records(PUUID_ME, window_games=50)}
+                self.assertEqual(set(remaining.keys()), {88003, 80001})
+                self.assertNotIn(88001, remaining)
+                self.assertNotIn(88002, remaining)
+                self.assertEqual(store.existing_game_algo_versions(PUUID_ME), {88003: 3, 80001: 1})
+            finally:
+                svc.close()
+
+    def test_v3_timeline_timeout_4_5s_sgp_fallback_non_abort_and_incremental_flush(self):
+        # 1) Verify LocalRankedClient.fetch_game_timeline_with_status uses >= 4.5s timeout
+        seen_timeouts: list[float] = []
+
+        class _TimeoutSpyOpener:
+            def open(self, req, timeout=1.5):
+                seen_timeouts.append(float(timeout))
+                return io.BytesIO(b'{"frames": []}')
+
+        cli = rs.LocalRankedClient(
+            port_token_fn=lambda force=False: ('12345', 'tok'),
+            opener=_TimeoutSpyOpener(),
+            jitter_range=(0.0, 0.0),
+        )
+        try:
+            st, data = cli.fetch_game_timeline_with_status(99901)
+            self.assertEqual(st, 200)
+            self.assertIsInstance(data, dict)
+            self.assertGreaterEqual(seen_timeouts[-1], 4.5)
+        finally:
+            cli.close()
+
+        # 2) 7 games in SGP SUMMARY:
+        #    - game 0: LCU timeline timeout (0) -> SGP DETAILS 200 rescues it!
+        #    - game 1: LCU timeline timeout (0) AND SGP DETAILS 0 -> skipped ONLY this game (partial_timeout),
+        #      does NOT abort games 2..6!
+        #    - games 2..6: LCU timeline 200 -> incremental flush every 5 games persists all 6 valid games!
+        games_and_tls = [
+            V119RoleSolverUpgradeAndSyncTests._make_5v5_v4_game_and_timeline(
+                91000 + i, my_slot_pid=4, creation=1_769_000_000_000 - i * 1000,
+            )
+            for i in range(7)
+        ]
+        # Convert games into SGP SUMMARY payload
+        sgp_entries = []
+        for idx, (g, _tl) in enumerate(games_and_tls):
+            sgp_entries.append({
+                'metadata': {'match_id': f'HN1_{91000 + idx}'},
+                'json': dict(g),
+            })
+
+        sgp_details_called: list[str] = []
+
+        class _RescueSgp:
+            def in_backoff(self): return False
+            def discover_platform(self): return 'HN1'
+            def fetch_ranked_summary(self, puuid, queue_id=420, count=25, start_index=0):
+                if queue_id == 420 and start_index == 0:
+                    return 200, {'games': sgp_entries}
+                return 200, {'games': []}
+            def fetch_game_details(self, match_id):
+                sgp_details_called.append(match_id)
+                if match_id == 'HN1_91000':
+                    return 200, {'json': games_and_tls[0][1]}
+                return 0, None
+
+        class _FlakyTimelineLcu:
+            def in_backoff(self): return False
+            def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+            def fetch_game_timeline_with_status(self, gid):
+                if gid in (91000, 91001):
+                    return 0, None  # transient timeout
+                return 200, games_and_tls[gid - 91000][1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rl.RankedLedgerStore(Path(tmp) / 'flush.db')
+            upsert_batch_sizes: list[int] = []
+            orig_upsert = store.upsert_records
+
+            def _counting_upsert(recs, **kw):
+                upsert_batch_sizes.append(len(recs))
+                return orig_upsert(recs, **kw)
+
+            store.upsert_records = _counting_upsert
+            svc = rl.RankedLedgerService(
+                store=store, client=_FlakyTimelineLcu(), sgp_client=_RescueSgp(), sleep_fn=lambda s: None,
+            )
+            try:
+                res = svc.sync_recent_now(max_games=20, phase='Lobby')
+                self.assertTrue(res['synced'])
+                self.assertEqual(res['reason'], 'partial_timeout')
+                self.assertEqual(res['updated'], 6)  # 91000 rescued + 91002..91006 = 6 (91001 skipped)
+                self.assertEqual(res['deleted'], 0)
+                self.assertIn('HN1_91000', sgp_details_called)
+                self.assertIn('HN1_91001', sgp_details_called)
+                # Incremental 5-game flushing persisted first batch of 5, then remaining 1!
+                self.assertEqual(upsert_batch_sizes, [5, 1])
+                stored_ids = store.existing_game_ids(PUUID_ME)
+                self.assertEqual(stored_ids, {91000, 91002, 91003, 91004, 91005, 91006})
+            finally:
+                svc.close()
+
+    def test_v3_dashboard_groups_by_enemy_and_lane_sync_result_and_lightweight_import_guard(self):
+        import desktop_backend
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'lane_split.db'
+            store = rl.RankedLedgerStore(db)
+            # Same enemy Kayle (10): 1 game in top (-700g) + 1 game in utility (+400g) -> MUST stay separate!
+            store.upsert_records([
+                {
+                    'game_id': 92001, 'puuid': PUUID_ME, 'queue_id': 420,
+                    'game_creation': 1_769_000_000_000, 'game_duration': 1800, 'patch': '16.24',
+                    'my_champion_id': 122, 'my_lane': 'top', 'enemy_champion_id': 10, 'win': 0,
+                    'gold_diff_14': -700.0, 'cs_diff_14': -18.0, 'xp_diff_14': -300.0,
+                    'kills_14': 0, 'deaths_14': 2, 'assists_14': 0, 'enemy_deaths_14': 0,
+                    'lane_score_14': -20.0, 'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+                    'role_algo_version': rl.ROLE_ALGO_VERSION,
+                },
+                {
+                    'game_id': 92002, 'puuid': PUUID_ME, 'queue_id': 420,
+                    'game_creation': 1_769_000_100_000, 'game_duration': 1800, 'patch': '16.24',
+                    'my_champion_id': 412, 'my_lane': 'utility', 'enemy_champion_id': 10, 'win': 1,
+                    'gold_diff_14': 400.0, 'cs_diff_14': 2.0, 'xp_diff_14': 150.0,
+                    'kills_14': 1, 'deaths_14': 0, 'assists_14': 2, 'enemy_deaths_14': 1,
+                    'lane_score_14': 12.0, 'metric_source': rl.METRIC_TIMELINE_FRAMES_14,
+                    'role_algo_version': rl.ROLE_ALGO_VERSION,
+                },
+            ])
+            dash = rl.summarize_ledger_dashboard(db)
+            self.assertEqual(len(dash['nemesisTop5']), 1)
+            self.assertEqual(dash['nemesisTop5'][0]['championId'], 10)
+            self.assertEqual(dash['nemesisTop5'][0]['lane'], 'top')
+            self.assertEqual(dash['nemesisTop5'][0]['laneLabel'], '上单')
+            self.assertEqual(len(dash['preyTop5']), 1)
+            self.assertEqual(dash['preyTop5'][0]['championId'], 10)
+            self.assertEqual(dash['preyTop5'][0]['lane'], 'utility')
+
+            # desktop_backend forwards deleted & sanitized errorCode without bare exception swallowing
+            with patch.object(rl.RankedLedgerService, 'sync_recent_now', side_effect=RuntimeError('secret-token-should-not-leak')):
+                d_err = desktop_backend.ranked_ledger_dashboard(db_path=db, sync=True)
+                self.assertEqual(d_err['syncResult']['synced'], False)
+                self.assertEqual(d_err['syncResult']['reason'], 'error')
+                self.assertEqual(d_err['syncResult']['errorCode'], 'RuntimeError')
+                self.assertEqual(d_err['syncResult']['deleted'], 0)
+                self.assertNotIn('secret', json.dumps(d_err))
+
+        # Verify RuneDesktop.cs & RunePreferences.cs deserialize syncResult & render feedback strings
+        cs_desk = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
+        cs_pref = (ROOT / 'desktop' / 'RunePreferences.cs').read_text(encoding='utf-8')
+        self.assertIn('sealed class RankedLedgerSyncResult', cs_desk)
+        self.assertIn('public RankedLedgerSyncResult syncResult;', cs_desk)
+        self.assertIn('syncRecent ? 60000 : 15000', cs_desk)
+        self.assertIn('FormatRankedLedgerSyncNote', cs_pref)
+        self.assertIn('客户端未提权或未连接，暂无法同步', cs_pref)
+        self.assertIn('同步部分超时，已保存已完成场次', cs_pref)
+
+        # Pure stdlib lightweight import guard on src/ranked_ledger.py
+        code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {str(ROOT / 'src')!r}); "
+            "import ranked_ledger; "
+            "heavy = [m for m in ('PIL', 'numpy', 'cv2', 'ranked_stats', 'ranked_sgp', 'urllib.request', 'http.client', 'concurrent.futures') if m in sys.modules]; "
+            "print(json.dumps({'ver': ranked_ledger.ROLE_ALGO_VERSION, 'heavy': heavy}))"
+        )
+        p = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True, timeout=20, check=True)
+        out = json.loads(p.stdout.strip())
+        self.assertEqual(out['ver'], 3)
+        self.assertEqual(out['heavy'], [])
+
+
 if __name__ == '__main__':
     unittest.main()

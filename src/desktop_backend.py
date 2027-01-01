@@ -419,8 +419,15 @@ def ranked_ledger_dashboard(db_path=None, limit_recent=20, *, sync=False, max_sy
         )
         try:
             sync_result = svc.sync_recent_now(max_games=max_sync_games)
-        except Exception:
-            sync_result = {'synced': False, 'reason': 'error', 'updated': 0}
+        except Exception as exc:
+            err_code = re.sub(r'[^A-Za-z0-9_]', '', type(exc).__name__)[:40] or 'Exception'
+            sync_result = {
+                'synced': False,
+                'reason': 'error',
+                'errorCode': err_code,
+                'updated': 0,
+                'deleted': 0,
+            }
         finally:
             svc.close()
             client.close()

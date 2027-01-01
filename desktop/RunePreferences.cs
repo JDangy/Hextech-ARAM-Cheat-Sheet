@@ -407,11 +407,64 @@ internal sealed partial class LeagueSkin {
             pctText.Text = curMb.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture) + " MB";
         }
     }
+    internal static string FormatRankedLedgerSyncNote(RankedLedgerSyncResult sync, out string ink) {
+        ink = "#9E988C";
+        if (sync == null) {
+            return "纯本地汇总单双排与灵活排位前 14 分钟对线表现";
+        }
+        if (sync.synced) {
+            bool partial = String.Equals(sync.reason, "partial_timeout", StringComparison.OrdinalIgnoreCase);
+            if (partial) {
+                ink = "#E2B96F";
+                if (sync.updated > 0 && sync.deleted > 0)
+                    return "同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
+                if (sync.updated > 0)
+                    return "同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场）";
+                if (sync.deleted > 0)
+                    return "同步部分超时，已保存已完成场次（清理 " + sync.deleted + " 场）";
+                return "同步部分超时，已保存已完成场次";
+            }
+            ink = "#4CD8C8";
+            if (sync.updated > 0 && sync.deleted > 0)
+                return "已同步最新排位（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
+            if (sync.updated > 0)
+                return "已同步最新排位（更新 " + sync.updated + " 场）";
+            if (sync.deleted > 0)
+                return "已同步最新排位（清理 " + sync.deleted + " 场）";
+            ink = "#9E988C";
+            return "已同步最新排位（无新增）";
+        }
+        if (String.Equals(sync.reason, "client_unavailable", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E2B96F";
+            return "客户端未提权或未连接，暂无法同步";
+        }
+        if (String.Equals(sync.reason, "in_match", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E2B96F";
+            return "对局进行中，已刷新本地记录";
+        }
+        if (String.Equals(sync.reason, "busy", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E2B96F";
+            return "后台正在同步对线记录，请稍后重试";
+        }
+        ink = "#E49D8A";
+        string code = !String.IsNullOrWhiteSpace(sync.errorCode) ? sync.errorCode : (sync.reason ?? "error");
+        return "同步未完成（" + code + "），已展示本地记录";
+    }
     internal void ShowRankedLedgerDashboard(RankedLedgerDashboard data, string error=null) {
         var emptyPanel = Element("RankedLedgerEmptyState");
         var contentPanel = Element("RankedLedgerContent");
         var culture = System.Globalization.CultureInfo.InvariantCulture;
+        var subtitle = Text("RankedLedgerSubtitle");
+        if (subtitle != null) {
+            string subInk;
+            subtitle.Text = FormatRankedLedgerSyncNote(data != null ? data.syncResult : null, out subInk);
+            subtitle.View.Foreground = Brush(subInk);
+        }
         if (!String.IsNullOrWhiteSpace(error)) {
+            if (subtitle != null) {
+                subtitle.Text = error;
+                subtitle.View.Foreground = Brush("#E49D8A");
+            }
             emptyPanel.Visibility = Visibility.Visible;
             contentPanel.Visibility = Visibility.Collapsed;
             Text("RankedLedgerEmptyTitle").Text = "暂时无法读取对线账本";

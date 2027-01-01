@@ -519,6 +519,13 @@ internal static class Program {
     [DataMember] public double avgCsDiff14;
     [DataMember] public double laneScore14;
 }
+[DataContract] internal sealed class RankedLedgerSyncResult {
+    [DataMember] public bool synced;
+    [DataMember] public string reason;
+    [DataMember] public string errorCode;
+    [DataMember] public int updated;
+    [DataMember] public int deleted;
+}
 [DataContract] internal sealed class RankedLedgerDashboard {
     [DataMember] public bool ready;
     [DataMember] public bool empty;
@@ -528,6 +535,7 @@ internal static class Program {
     [DataMember] public RankedLedgerEnemyRank[] nemesisTop5;
     [DataMember] public RankedLedgerEnemyRank[] preyTop5;
     [DataMember] public RankedLedgerLaneStat[] laneBreakdown;
+    [DataMember] public RankedLedgerSyncResult syncResult;
 }
 internal sealed class CacheCleanSummary {
     public int CandidateDirs;
@@ -2469,15 +2477,23 @@ internal sealed class AssistantWindow : Form {
         string report = Path.Combine(Program.Output, "ranked-ledger-" + Guid.NewGuid().ToString("N") + ".json");
         string args = (syncRecent ? "--ranked-ledger-dashboard --sync --report " : "--ranked-ledger-dashboard --report ")
             + Program.Quote(report);
-        int timeoutMs = syncRecent ? 45000 : 15000;
+        int timeoutMs = syncRecent ? 60000 : 15000;
         try {
             Directory.CreateDirectory(Program.Output);
             var dash = await Task.Run(delegate {
                 using (var process = job.Start(Program.PythonCommand("desktop_backend.py", args))) {
-                    if (!process.WaitForExit(timeoutMs)) { process.Kill(); throw new TimeoutException("对线账本读取超时"); }
+                    if (!process.WaitForExit(timeoutMs)) { process.Kill(); throw new TimeoutException("对线账本同步超时，请稍后重试"); }
                     return Program.ReadJson<RankedLedgerDashboard>(report);
                 }
             });
+            if (syncRecent && dash != null && dash.syncResult != null) {
+                var sr = dash.syncResult;
+                Program.Log("ranked ledger sync: synced=" + sr.synced
+                    + " reason=" + (sr.reason ?? "")
+                    + " updated=" + sr.updated
+                    + " deleted=" + sr.deleted
+                    + (String.IsNullOrWhiteSpace(sr.errorCode) ? "" : (" errorCode=" + sr.errorCode)));
+            }
             if (!closing && !IsDisposed) {
                 skin.ShowRankedLedgerDashboard(dash, dash != null && !dash.ready ? dash.error : null);
             }

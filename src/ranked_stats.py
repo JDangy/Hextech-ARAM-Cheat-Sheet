@@ -2512,7 +2512,10 @@ class LocalRankedClient:
     def fetch_game_detail_with_status(self, game_id: int) -> tuple[int, dict[str, Any] | None]:
         if type(game_id) is not int or game_id <= 0:
             return 400, None
-        status, data = self._local_get_json(f'/lol-match-history/v1/games/{game_id}')
+        status, data = self._local_get_json(
+            f'/lol-match-history/v1/games/{game_id}',
+            timeout=self.match_history_timeout,
+        )
         return status, (data if status == 200 and isinstance(data, dict) else None)
 
     def fetch_game_detail(self, game_id: int) -> dict[str, Any] | None:
@@ -2522,7 +2525,10 @@ class LocalRankedClient:
     def fetch_game_timeline_with_status(self, game_id: int) -> tuple[int, dict[str, Any] | None]:
         if type(game_id) is not int or game_id <= 0:
             return 400, None
-        status, data = self._local_get_json(f'/lol-match-history/v1/game-timelines/{game_id}')
+        status, data = self._local_get_json(
+            f'/lol-match-history/v1/game-timelines/{game_id}',
+            timeout=self.match_history_timeout,
+        )
         return status, (data if status == 200 and isinstance(data, dict) else None)
 
     def fetch_game_timeline(self, game_id: int) -> dict[str, Any] | None:
