@@ -90,8 +90,20 @@ internal static class Program {
             mutex = new Mutex(true, @"Local\LOLHextechAssistant.Desktop.v1", out first);
         } catch (UnauthorizedAccessException) {
             // An elevated administrator instance already holds Desktop.v1 with a stricter DACL.
+            // Never exit silently on manual launch: show clear guidance so the user is not misled
+            // into thinking the new version took over while the elevated old instance stays in tray.
             Log("desktop mutex access denied: an elevated instance is already running");
-            if (!automatic) TrySignalExistingWindow();
+            if (!automatic) {
+                string runningVer = DetectRunningDesktopVersion();
+                string currentVer = CurrentAppVersion();
+                string runningLabel = String.IsNullOrWhiteSpace(runningVer) ? "旧版" : ("v" + runningVer);
+                string currentLabel = String.IsNullOrWhiteSpace(currentVer) ? "新版" : ("v" + currentVer);
+                MessageBox.Show(
+                    "检测到海克斯助手（" + runningLabel + "）正在以管理员权限在右下角托盘运行，当前标准权限启动的 " + currentLabel + " 无法直接接管。\r\n\r\n" +
+                    "请先右键右下角托盘图标选择「退出」，再重新打开新版；\r\n" +
+                    "或右键新版程序选择「以管理员身份运行」。",
+                    "海克斯助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
             return 0;
         }
         using (mutex) {
@@ -854,10 +866,10 @@ internal sealed class AssistantWindow : Form {
             ShowChoiceSettings(ReadShortcutSettings());
         };
         skin.NavRankedLedger.Click += async delegate {
-            await RefreshRankedLedgerDashboard();
+            await RefreshRankedLedgerDashboard(false);
         };
         skin.RankedLedgerRefresh.Click += async delegate {
-            await RefreshRankedLedgerDashboard();
+            await RefreshRankedLedgerDashboard(true);
         };
         skin.NavRankedPreview.Click += async delegate {
             await RefreshRankedDataStatus();
@@ -1194,6 +1206,9 @@ internal sealed class AssistantWindow : Form {
             return;
         }
         try {
+            // UseShellExecute = false invokes CreateProcessW directly, preserving the current
+            // administrator token seamlessly when already elevated (without extra UAC prompts),
+            // while DesktopApp.manifest remains asInvoker for standard non-WeGame users.
             var info = new ProcessStartInfo(stagedPrivateUpdate.FilePath) {
                 WorkingDirectory = Path.GetDirectoryName(stagedPrivateUpdate.FilePath),
                 UseShellExecute = false
@@ -1201,7 +1216,8 @@ internal sealed class AssistantWindow : Form {
             using (var next = Process.Start(info)) {
                 if (next == null) throw new IOException("未能启动新版程序");
             }
-            Program.Log("assistant update handover: launched " + stagedPrivateUpdate.Version);
+            Program.Log("assistant update handover: launched " + stagedPrivateUpdate.Version
+                + " elevated=" + isAdmin);
             exitRequested = true;
             Close();
         } catch (Exception ex) {
@@ -2445,16 +2461,20 @@ internal sealed class AssistantWindow : Form {
         }
         await RefreshCacheCleanerSummaryAsync(feedback, highlight, isError);
     }
-    async Task RefreshRankedLedgerDashboard() {
+    async Task RefreshRankedLedgerDashboard(bool syncRecent = false) {
         if (preview || closing || rankedLedgerBusy) return;
         rankedLedgerBusy = true;
         skin.RankedLedgerRefresh.IsEnabled = false;
+        if (syncRecent) skin.RankedLedgerRefresh.Content = "同步中…";
         string report = Path.Combine(Program.Output, "ranked-ledger-" + Guid.NewGuid().ToString("N") + ".json");
+        string args = (syncRecent ? "--ranked-ledger-dashboard --sync --report " : "--ranked-ledger-dashboard --report ")
+            + Program.Quote(report);
+        int timeoutMs = syncRecent ? 45000 : 15000;
         try {
             Directory.CreateDirectory(Program.Output);
             var dash = await Task.Run(delegate {
-                using (var process = job.Start(Program.PythonCommand("desktop_backend.py", "--ranked-ledger-dashboard --report " + Program.Quote(report)))) {
-                    if (!process.WaitForExit(15000)) { process.Kill(); throw new TimeoutException("对线账本读取超时"); }
+                using (var process = job.Start(Program.PythonCommand("desktop_backend.py", args))) {
+                    if (!process.WaitForExit(timeoutMs)) { process.Kill(); throw new TimeoutException("对线账本读取超时"); }
                     return Program.ReadJson<RankedLedgerDashboard>(report);
                 }
             });
@@ -2468,6 +2488,7 @@ internal sealed class AssistantWindow : Form {
             try { File.Delete(report); } catch (Exception) { }
             rankedLedgerBusy = false;
             if (!closing && !IsDisposed) {
+                skin.RankedLedgerRefresh.Content = "刷新";
                 skin.RankedLedgerRefresh.IsEnabled = true;
             }
         }

@@ -1033,5 +1033,406 @@ class BanOverlayMutualExclusionAndPackagingTests(unittest.TestCase):
             lg_svc.close()
 
 
+class V119RoleSolverUpgradeAndSyncTests(unittest.TestCase):
+    """v0.1.119 regression tests: multi-signal 5v5 role solver, legacy v1 overwrite, SGP backfill,
+    hidden-profile non-displacement proof, desktop async refresh, and cross-elevation mutex dialog.
+    """
+
+    @staticmethod
+    def _make_5v5_v4_game_and_timeline(
+        game_id: int,
+        *,
+        my_slot_pid: int = 4,
+        my_champ: int = 222,       # Jinx (ADC)
+        enemy_adc_champ: int = 51, # Caitlyn (ADC)
+        enemy_sup_champ: int = 412,# Thresh (Support)
+        enemy_top_champ: int = 75, # Nasus (Top, mislabeled NONE/DUO_SUPPORT!)
+        enemy_jg_champ: int = 102, # Shyvana (Jungle, mislabeled NONE/DUO_SUPPORT!)
+        creation: int = 1_765_000_000_000,
+        hide_enemy_puuids: bool = False,
+        double_smite_enemy: bool = False,
+        afk_enemy_pid: int | None = None,
+    ) -> tuple[dict, dict]:
+        """Build a realistic LCU Match-V4 5v5 game where Riot mislabels Nasus/Shyvana/ADC as NONE/DUO_SUPPORT."""
+        # Team 100 (Blue): 1=Top, 2=Jungle(Smite), 3=Mid, 4=ADC(me), 5=Support(World Atlas 3866)
+        # Team 200 (Red):  6=Nasus Top(mislabeled!), 7=Shyvana JG(Smite, mislabeled!), 8=Mid, 9=Caitlyn ADC, 10=Thresh Sup(3869)
+        t1_specs = [
+            (1, 100, 122, 4, 12, 0, 88, 0, 'NONE', 'DUO_SUPPORT'),
+            (2, 100, 64, 11, 4, 0, 12, 72, 'NONE', 'DUO_SUPPORT'),
+            (3, 100, 103, 4, 14, 0, 96, 0, 'MIDDLE', 'SOLO'),
+            (4, 100, my_champ, 4, 7, 0, 108, 0, 'NONE', 'DUO_SUPPORT'),
+            (5, 100, 89, 4, 14, 3866, 18, 0, 'BOTTOM', 'DUO_SUPPORT'),
+        ]
+        t2_specs = [
+            (6, 200, enemy_top_champ, 11 if double_smite_enemy else 4, 12, 0, 74, 0, 'NONE', 'DUO_SUPPORT'),
+            (7, 200, enemy_jg_champ, 11, 4, 0, 10, 68, 'NONE', 'DUO_SUPPORT'),
+            (8, 200, 238, 4, 14, 0, 94, 0, 'MIDDLE', 'SOLO'),
+            (9, 200, enemy_adc_champ, 4, 7, 0, 92, 0, 'BOTTOM', 'DUO_CARRY'),
+            (10, 200, enemy_sup_champ, 4, 14, 3869, 16, 0, 'BOTTOM', 'DUO_SUPPORT'),
+        ]
+        participants = []
+        identities = []
+        for pid, tid, cid, s1, s2, item0, lcs, jcs, rlane, rrole in (t1_specs + t2_specs):
+            is_blue = tid == 100
+            p_puuid = PUUID_ME if pid == my_slot_pid else ('' if (hide_enemy_puuids and not is_blue) else f'{pid:08x}-1111-2222-3333-444455556666')
+            participants.append({
+                'participantId': pid,
+                'teamId': tid,
+                'championId': cid,
+                'spell1Id': s1,
+                'spell2Id': s2,
+                'stats': {
+                    'win': is_blue,
+                    'goldEarned': 13000 if is_blue else 10000,
+                    'totalMinionsKilled': lcs * 2,
+                    'neutralMinionsKilled': jcs * 2,
+                    'item0': item0,
+                    'item1': 3006,
+                    'gameEndedInEarlySurrender': False,
+                },
+                'timeline': {'lane': rlane, 'role': rrole},
+            })
+            identities.append({'participantId': pid, 'player': {'puuid': p_puuid}})
+
+        # 2-12m coordinates placing each role accurately on Summoner's Rift
+        lane_coords = {
+            1: (2200, 12600), 6: (2600, 12900),    # Top
+            2: (4200, 7600),  7: (10600, 7200),    # Jungle
+            3: (7200, 7300),  8: (7600, 7600),     # Mid
+            4: (12400, 2200), 9: (12800, 2600),    # Bot ADC
+            5: (12200, 2500), 10: (12600, 2900),   # Bot Support
+        }
+        gold_14 = {1: 5000, 2: 4900, 3: 5100, 4: 5800, 5: 3800, 6: 4300, 7: 3731, 8: 4950, 9: 4600, 10: 3600}
+        cs_map = {pid: (lcs, jcs) for pid, _, _, _, _, _, lcs, jcs, _, _ in (t1_specs + t2_specs)}
+
+        frames = []
+        for minute in range(16):
+            pframes = {}
+            for pid in range(1, 11):
+                lcs, jcs = cs_map[pid]
+                pos = lane_coords[pid]
+                if afk_enemy_pid == pid:
+                    pos = (14250, 14250)  # Stuck in Red fountain
+                scale = min(1.0, minute / 14.0)
+                pframes[str(pid)] = {
+                    'participantId': pid,
+                    'totalGold': gold_14[pid] if minute >= 14 else int(500 + minute * 300),
+                    'minionsKilled': int(round(lcs * scale)),
+                    'jungleMinionsKilled': int(round(jcs * scale)),
+                    'xp': minute * 450,
+                    'position': {'x': pos[0], 'y': pos[1]},
+                }
+            events = []
+            if minute == 1:
+                events.append({'type': 'ITEM_PURCHASED', 'timestamp': 15_000, 'participantId': 5, 'itemId': 3865})
+                events.append({'type': 'ITEM_PURCHASED', 'timestamp': 15_000, 'participantId': 10, 'itemId': 3865})
+            frames.append({'timestamp': minute * 60_000, 'participantFrames': pframes, 'events': events})
+
+        game = {
+            'gameId': game_id,
+            'queueId': 420,
+            'gameCreation': creation,
+            'gameDuration': 1860,
+            'gameVersion': '16.24.1.1',
+            'participants': participants,
+            'participantIdentities': identities,
+        }
+        return game, {'frames': frames}
+
+    def test_v2_solver_fixes_shyvana_nasus_mislabeled_duo_support_and_splits_bot_duo(self):
+        game, tl = self._make_5v5_v4_game_and_timeline(77001, my_slot_pid=4)
+        rec = rl.extract_laning_14m_record(game, PUUID_ME, timeline=tl)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec['role_algo_version'], rl.ROLE_ALGO_VERSION)
+        # User (pid 4, Jinx) must be resolved as BOTTOM vs enemy Caitlyn (51), NOT Support vs Shyvana (102)/Nasus (75)!
+        self.assertEqual(rec['my_lane'], 'bottom')
+        self.assertEqual(rec['enemy_champion_id'], 51)
+        self.assertEqual(rec['gold_diff_14'], 1200.0)  # 5800 - 4600
+
+        # Verify all 10 roles on both teams are solved strictly 1-to-1
+        solved = rl.solve_match_roles(game, timeline=tl)
+        self.assertIsNotNone(solved)
+        role_by_pid, _ = solved
+        self.assertEqual(role_by_pid[6], 'top')      # Nasus -> top, never utility
+        self.assertEqual(role_by_pid[7], 'jungle')   # Shyvana -> jungle, never utility
+        self.assertEqual(role_by_pid[8], 'middle')
+        self.assertEqual(role_by_pid[9], 'bottom')   # Caitlyn -> bottom
+        self.assertEqual(role_by_pid[10], 'utility') # Thresh -> utility
+
+        # Verify hidden enemy PUUIDs do NOT displace participants in LCU games/{id}
+        game_hidden, tl_hidden = self._make_5v5_v4_game_and_timeline(77002, my_slot_pid=4, hide_enemy_puuids=True)
+        rec_hidden = rl.extract_laning_14m_record(game_hidden, PUUID_ME, timeline=tl_hidden)
+        self.assertIsNotNone(rec_hidden)
+        self.assertEqual(rec_hidden['my_lane'], 'bottom')
+        self.assertEqual(rec_hidden['enemy_champion_id'], 51)
+
+    def test_v2_solver_prefers_authoritative_match_v5_team_position_and_rejects_abnormal_games(self):
+        # 1) Authoritative Match-V5 SGP game (flat participant fields, no timeline coordinates)
+        lanes = ('TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY')
+        parts = []
+        for idx, pos in enumerate(lanes):
+            parts.append({
+                'participantId': idx + 1, 'teamId': 100,
+                'puuid': PUUID_ME if idx == 3 else f'a{idx:07d}-1111-2222-3333-444455556666',
+                'championId': 200 + idx, 'teamPosition': pos, 'individualPosition': pos,
+                'summoner1Id': 11 if pos == 'JUNGLE' else 4, 'summoner2Id': 7,
+                'win': True, 'goldEarned': 12600, 'totalMinionsKilled': 190, 'neutralMinionsKilled': 0,
+                'gameEndedInEarlySurrender': False,
+            })
+        for idx, pos in enumerate(lanes):
+            parts.append({
+                'participantId': idx + 6, 'teamId': 200,
+                'puuid': f'b{idx:07d}-1111-2222-3333-444455556666',
+                'championId': 300 + idx, 'teamPosition': pos, 'individualPosition': pos,
+                'summoner1Id': 11 if pos == 'JUNGLE' else 4, 'summoner2Id': 7,
+                'win': False, 'goldEarned': 10200, 'totalMinionsKilled': 160, 'neutralMinionsKilled': 0,
+                'gameEndedInEarlySurrender': False,
+            })
+        sgp_game = {
+            'gameId': 77010, 'queueId': 420, 'gameCreation': 1_766_000_000_000,
+            'gameDuration': 1680, 'gameVersion': '16.24.1', 'participants': parts,
+        }
+        rec = rl.extract_laning_14m_record(sgp_game, PUUID_ME, timeline=None)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec['my_lane'], 'bottom')
+        self.assertEqual(rec['enemy_champion_id'], 303)
+
+        # 2) Double-Smite abnormal enemy team -> rejected (returns None, never hallucinates fake pairing!)
+        game_ds, tl_ds = self._make_5v5_v4_game_and_timeline(77011, double_smite_enemy=True)
+        self.assertIsNone(rl.extract_laning_14m_record(game_ds, PUUID_ME, timeline=tl_ds))
+
+        # 3) Fountain-AFK enemy -> rejected
+        game_afk, tl_afk = self._make_5v5_v4_game_and_timeline(77012, afk_enemy_pid=9)
+        self.assertIsNone(rl.extract_laning_14m_record(game_afk, PUUID_ME, timeline=tl_afk))
+
+        # 4) Pure garbage NONE/DUO_SUPPORT with no coords, no Smite, no support item, no CS -> rejected
+        garbage_parts = [
+            {'participantId': i, 'teamId': 100 if i <= 5 else 200, 'puuid': PUUID_ME if i == 1 else f'{i:08x}-aaaa-bbbb-cccc-ddddeeeeffff',
+             'championId': 10 + i, 'stats': {'win': i <= 5, 'goldEarned': 8000, 'gameEndedInEarlySurrender': False},
+             'timeline': {'lane': 'NONE', 'role': 'DUO_SUPPORT'}}
+            for i in range(1, 11)
+        ]
+        garbage_game = {
+            'gameId': 77013, 'queueId': 420, 'gameCreation': 1_766_000_000_000,
+            'gameDuration': 1500, 'participants': garbage_parts,
+        }
+        self.assertIsNone(rl.extract_laning_14m_record(garbage_game, PUUID_ME, timeline=None))
+
+    def test_legacy_v1_record_auto_overwritten_in_window_and_out_of_window_preserved(self):
+        import contextlib
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'legacy_v1.db'
+            # Create a legacy pre-v0.1.119 DB without `role_algo_version` containing:
+            #   - game 77101 (in-window): corrupted Shyvana utility +2069g
+            #   - game 70001 (out-of-window): older record that must remain untouched
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
+                conn.executescript("""
+                    CREATE TABLE ranked_matchups (
+                        game_id INTEGER NOT NULL,
+                        puuid TEXT NOT NULL,
+                        queue_id INTEGER NOT NULL,
+                        game_creation INTEGER NOT NULL,
+                        game_duration INTEGER NOT NULL,
+                        patch TEXT NOT NULL DEFAULT '',
+                        my_champion_id INTEGER NOT NULL,
+                        my_lane TEXT NOT NULL,
+                        enemy_champion_id INTEGER NOT NULL,
+                        win INTEGER NOT NULL,
+                        gold_diff_14 REAL NOT NULL,
+                        cs_diff_14 REAL NOT NULL,
+                        xp_diff_14 REAL NOT NULL,
+                        kills_14 INTEGER NOT NULL DEFAULT 0,
+                        deaths_14 INTEGER NOT NULL DEFAULT 0,
+                        assists_14 INTEGER NOT NULL DEFAULT 0,
+                        enemy_deaths_14 INTEGER NOT NULL DEFAULT 0,
+                        lane_score_14 REAL NOT NULL,
+                        metric_source TEXT NOT NULL,
+                        created_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (game_id, puuid)
+                    );
+                    CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
+                """)
+                conn.execute(
+                    "INSERT INTO ranked_matchups VALUES (77101, ?, 420, 1765000000000, 1860, '16.24', 222, 'utility', 102, 1, 2069.0, 25.0, 500.0, 2, 0, 1, 1, 40.0, 'timeline_frames_14', 100)",
+                    (PUUID_ME,),
+                )
+                conn.execute(
+                    "INSERT INTO ranked_matchups VALUES (70001, ?, 420, 1750000000000, 1800, '16.20', 222, 'bottom', 51, 1, 350.0, 10.0, 200.0, 1, 0, 1, 1, 10.0, 'timeline_frames_14', 90)",
+                    (PUUID_ME,),
+                )
+                conn.execute("INSERT INTO ledger_meta VALUES (?, ?)", (f'backfill_cursor:{PUUID_ME}', '{"nextBegIndex":0,"rankedScanned":80,"completed":true}'))
+                conn.commit()
+
+            game_fix, tl_fix = self._make_5v5_v4_game_and_timeline(77101, my_slot_pid=4, creation=1_765_000_000_000)
+            game_missed, tl_missed = self._make_5v5_v4_game_and_timeline(77102, my_slot_pid=4, enemy_adc_champ=21, creation=1_765_100_000_000)
+            # Put 22 ARAM games ahead of ranked games to verify multi-page LCU fallback isn't blocked by 20-game cap!
+            aram_noise = [
+                {'gameId': 99000 + i, 'queueId': 450, 'gameCreation': 1_765_500_000_000 - i * 1000, 'gameDuration': 1200}
+                for i in range(22)
+            ]
+            lcu_pages = aram_noise + [
+                {'gameId': 77102, 'queueId': 420, 'gameCreation': 1_765_100_000_000, 'gameDuration': 1860},
+                {'gameId': 77101, 'queueId': 420, 'gameCreation': 1_765_000_000_000, 'gameDuration': 1860},
+            ]
+
+            class _LcuCatchupClient:
+                def in_backoff(self): return False
+                def fetch_gameflow_session(self): return {'phase': 'Lobby'}
+                def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+                def fetch_match_history_raw(self, puuid, beg_index=0, end_index=19):
+                    return {'games': {'games': lcu_pages[beg_index:end_index + 1]}}
+                def fetch_game_detail_with_status(self, gid):
+                    if gid == 77101:
+                        return 200, game_fix
+                    if gid == 77102:
+                        return 200, game_missed
+                    return 404, None
+                def fetch_game_timeline_with_status(self, gid):
+                    if gid == 77101:
+                        return 200, tl_fix
+                    if gid == 77102:
+                        return 200, tl_missed
+                    return 404, None
+
+            store = rl.RankedLedgerStore(db)
+            svc = rl.RankedLedgerService(store=store, client=_LcuCatchupClient(), sleep_fn=lambda s: None)
+            try:
+                # Manual sync_recent_now catches up missed game 77102 behind 22 ARAMs AND overwrites legacy 77101!
+                res = svc.sync_recent_now(max_games=30)
+                self.assertTrue(res['synced'])
+                self.assertEqual(res['updated'], 2)
+
+                rows = {r['game_id']: r for r in store.recent_records(PUUID_ME, window_games=50)}
+                self.assertEqual(set(rows.keys()), {77102, 77101, 70001})
+                # 77101 overwritten from Shyvana(102) utility +2069g -> Caitlyn(51) bottom +1200g!
+                self.assertEqual(rows[77101]['my_lane'], 'bottom')
+                self.assertEqual(rows[77101]['enemy_champion_id'], 51)
+                self.assertEqual(rows[77101]['gold_diff_14'], 1200.0)
+                # 77102 newly caught up!
+                self.assertEqual(rows[77102]['my_lane'], 'bottom')
+                self.assertEqual(rows[77102]['enemy_champion_id'], 21)
+                # 70001 out-of-window preserved non-destructively at version 1!
+                versions = store.existing_game_algo_versions(PUUID_ME)
+                self.assertEqual(versions[77101], rl.ROLE_ALGO_VERSION)
+                self.assertEqual(versions[77102], rl.ROLE_ALGO_VERSION)
+                self.assertEqual(versions[70001], 1)
+
+                # InProgress phase MUST strictly reject sync_recent_now!
+                in_match_res = svc.sync_recent_now(max_games=30, phase='InProgress')
+                self.assertFalse(in_match_res['synced'])
+                self.assertEqual(in_match_res['reason'], 'in_match')
+            finally:
+                svc.close()
+
+    def test_sgp_pure_ranked_summary_backfill_bypasses_aram_noise_and_desktop_checks(self):
+        lanes = ('TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY')
+        parts = [
+            {'participantId': i + 1, 'teamId': 100, 'puuid': PUUID_ME if i == 3 else f'p1{i:06d}-1111-2222-3333-444455556666',
+             'championId': 222 if i == 3 else (10 + i), 'teamPosition': lanes[i], 'win': True,
+             'goldEarned': 13500, 'totalMinionsKilled': 200, 'neutralMinionsKilled': 0, 'gameEndedInEarlySurrender': False}
+            for i in range(5)
+        ] + [
+            {'participantId': i + 6, 'teamId': 200, 'puuid': f'p2{i:06d}-1111-2222-3333-444455556666',
+             'championId': 51 if i == 3 else (30 + i), 'teamPosition': lanes[i], 'win': False,
+             'goldEarned': 10500, 'totalMinionsKilled': 160, 'neutralMinionsKilled': 0, 'gameEndedInEarlySurrender': False}
+            for i in range(5)
+        ]
+        sgp_summary_420 = {
+            'games': [{
+                'metadata': {'match_id': 'HN1_88201', 'participants': [p['puuid'] for p in parts]},
+                'json': {
+                    'gameId': 88201, 'queueId': 420, 'gameCreation': 1_767_000_000_000,
+                    'gameDuration': 1800, 'gameVersion': '16.24.1', 'participants': parts,
+                },
+            }]
+        }
+        sgp_details_tl = {
+            'metadata': {'participants': [p['puuid'] for p in parts]},
+            'json': {
+                'frames': [
+                    {'timestamp': 0, 'participantFrames': {
+                        '4': {'totalGold': 500, 'minionsKilled': 0, 'jungleMinionsKilled': 0, 'xp': 0},
+                        '9': {'totalGold': 500, 'minionsKilled': 0, 'jungleMinionsKilled': 0, 'xp': 0},
+                    }, 'events': []},
+                    {'timestamp': 840_000, 'participantFrames': {
+                        '4': {'totalGold': 5900, 'minionsKilled': 115, 'jungleMinionsKilled': 0, 'xp': 6400},
+                        '9': {'totalGold': 4700, 'minionsKilled': 95, 'jungleMinionsKilled': 0, 'xp': 5600},
+                    }, 'events': []},
+                ]
+            },
+        }
+
+        class _FakeSgp:
+            def in_backoff(self): return False
+            def discover_platform(self): return 'HN1'
+            def fetch_ranked_summary(self, puuid, queue_id=420, count=25, start_index=0):
+                if queue_id == 420 and start_index == 0:
+                    return 200, sgp_summary_420
+                return 200, {'games': []}
+            def fetch_game_details(self, match_id):
+                return (200, sgp_details_tl) if match_id == 'HN1_88201' else (404, None)
+
+        class _LcuWith404Timeline:
+            def in_backoff(self): return False
+            def fetch_current_summoner(self): return {'puuid': PUUID_ME}
+            def fetch_match_history_raw(self, *a, **kw):
+                raise AssertionError('LCU mixed match-history must not be called when SGP SUMMARY succeeds')
+            def fetch_game_timeline_with_status(self, gid):
+                return 404, None  # Falls back cleanly to SGP DETAILS!
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = rl.RankedLedgerStore(Path(tmp) / 'sgp_ledger.db')
+            svc = rl.RankedLedgerService(
+                store=store, client=_LcuWith404Timeline(), sgp_client=_FakeSgp(), sleep_fn=lambda s: None,
+            )
+            try:
+                res = svc.sync_recent_now(max_games=30, phase='Lobby')
+                self.assertTrue(res['synced'])
+                self.assertEqual(res['updated'], 1)
+                rows = store.recent_records(PUUID_ME)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['game_id'], 88201)
+                self.assertEqual(rows[0]['my_lane'], 'bottom')
+                self.assertEqual(rows[0]['enemy_champion_id'], 51)
+                self.assertEqual(rows[0]['gold_diff_14'], 1200.0)
+                self.assertEqual(rows[0]['metric_source'], rl.METRIC_TIMELINE_FRAMES_14)
+            finally:
+                svc.close()
+
+        # Verify RuneDesktop.cs cross-elevation mutex dialog, async Refresh sync, and asInvoker manifest
+        cs_text = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
+        mutex_idx = cs_text.index('new Mutex(true, @"Local\\LOLHextechAssistant.Desktop.v1"')
+        mutex_block = cs_text[mutex_idx:mutex_idx + 1200]
+        self.assertIn('catch (UnauthorizedAccessException)', mutex_block)
+        self.assertIn('MessageBox.Show', mutex_block)
+        self.assertIn('以管理员权限', mutex_block)
+        self.assertIn('以管理员身份运行', mutex_block)
+        self.assertIn('RefreshRankedLedgerDashboard(true)', cs_text)
+        self.assertIn('--ranked-ledger-dashboard --sync --report ', cs_text)
+        self.assertIn('UseShellExecute = false', cs_text[cs_text.index('void ApplyStagedUpdateAndRestart()'):cs_text.index('void ApplyStagedUpdateAndRestart()') + 1300])
+        manifest_text = (ROOT / 'desktop' / 'DesktopApp.manifest').read_text(encoding='utf-8')
+        self.assertIn('level="asInvoker"', manifest_text)
+
+    def test_desktop_backend_ranked_ledger_dashboard_sync_flag(self):
+        import desktop_backend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'sync_dash.db'
+            with patch.object(rl.RankedLedgerService, 'sync_recent_now', return_value={'synced': True, 'reason': 'ok', 'updated': 0}) as spy:
+                # sync=False must NEVER invoke sync_recent_now
+                d0 = desktop_backend.ranked_ledger_dashboard(db_path=db, sync=False)
+                self.assertTrue(d0['ready'])
+                self.assertNotIn('syncResult', d0)
+                spy.assert_not_called()
+
+                # sync=True invokes bounded sync_recent_now and returns dashboard with syncResult
+                d1 = desktop_backend.ranked_ledger_dashboard(db_path=db, sync=True)
+                self.assertTrue(d1['ready'])
+                self.assertEqual(d1['syncResult'], {'synced': True, 'reason': 'ok', 'updated': 0})
+                spy.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

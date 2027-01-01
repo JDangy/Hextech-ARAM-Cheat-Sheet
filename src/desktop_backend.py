@@ -396,11 +396,39 @@ def clear_ranked_ledger(db_path=None):
     }
 
 
-def ranked_ledger_dashboard(db_path=None, limit_recent=20):
-    """Read-only local aggregation of the ranked laning ledger for the desktop review page (0 network calls)."""
+def ranked_ledger_dashboard(db_path=None, limit_recent=20, *, sync=False, max_sync_games=35):
+    """Aggregate the local 14m ranked laning ledger for the desktop review page.
+
+    Default (`sync=False`) is strictly read-only with zero network calls and zero heavy imports.
+    When `sync=True` (explicit user click on Refresh button), performs one phase-gated recent
+    ranked sync (strictly skipped during active matches) before aggregating the latest DB rows.
+    """
     from ranked_ledger import summarize_ledger_dashboard
 
-    return summarize_ledger_dashboard(db_path=db_path, limit_recent=limit_recent)
+    sync_result = None
+    if sync:
+        from ranked_ledger import RankedLedgerService, RankedLedgerStore
+        from ranked_stats import LocalRankedClient
+
+        store = RankedLedgerStore(db_path)
+        client = LocalRankedClient(max_workers=1, sgp_enabled=True)
+        svc = RankedLedgerService(
+            store=store,
+            client=client,
+            polite_delay_range=(0.10, 0.18),
+        )
+        try:
+            sync_result = svc.sync_recent_now(max_games=max_sync_games)
+        except Exception:
+            sync_result = {'synced': False, 'reason': 'error', 'updated': 0}
+        finally:
+            svc.close()
+            client.close()
+
+    dash = summarize_ledger_dashboard(db_path=db_path, limit_recent=limit_recent)
+    if sync_result is not None and isinstance(dash, dict):
+        dash['syncResult'] = sync_result
+    return dash
 
 
 def main():
@@ -409,6 +437,7 @@ def main():
     parser.add_argument('--owner', type=int)
     parser.add_argument('--ranked-status', action='store_true')
     parser.add_argument('--ranked-ledger-dashboard', action='store_true')
+    parser.add_argument('--sync', action='store_true')
     parser.add_argument('--clear-ranked-ledger', action='store_true')
     parser.add_argument('--sync-ranked-data', action='store_true')
     parser.add_argument('--pause-ranked-sync', action='store_true')
@@ -418,7 +447,7 @@ def main():
         if args.ranked_status:
             result = ranked_data_status()
         elif args.ranked_ledger_dashboard:
-            result = ranked_ledger_dashboard()
+            result = ranked_ledger_dashboard(sync=bool(args.sync))
         elif args.clear_ranked_ledger:
             result = clear_ranked_ledger()
         elif args.sync_ranked_data:

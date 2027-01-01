@@ -390,12 +390,21 @@ def _build_sgp_opener() -> _HttpsKeepAliveOpener:
     )
 
 
-def _build_local_lcu_opener() -> urllib.request.OpenerDirector:
-    """Loopback-only stdlib opener for local LCU self-signed certificate (proven Riot LCU compatibility)."""
+def _build_local_lcu_urllib_opener() -> urllib.request.OpenerDirector:
+    """Loopback-only stdlib opener for local LCU self-signed certificate (Connection: close fallback)."""
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=_LCU_SSL_CTX),
         _NoRedirect(),
+    )
+
+
+def _build_local_lcu_opener() -> _HttpsKeepAliveOpener:
+    """Hardened loopback HTTPS Keep-Alive opener for local LCU with transparent stdlib urllib fallback."""
+    return _HttpsKeepAliveOpener(
+        _LCU_SSL_CTX,
+        max_per_host=2,
+        fallback_opener=_build_local_lcu_urllib_opener(),
     )
 
 

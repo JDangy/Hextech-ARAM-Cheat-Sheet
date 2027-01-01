@@ -85,17 +85,20 @@ def _try_generate_self_signed_cert(directory: str) -> tuple[str, str] | None:
 
 
 class TestDefaultOpenerSafetyArchitecture(unittest.TestCase):
-    def test_local_lcu_defaults_to_stdlib_urllib_and_sgp_has_fallback_opener(self):
-        self.assertIsInstance(rs._LOCAL_OPENER, urllib.request.OpenerDirector)
+    def test_local_lcu_and_sgp_default_to_hardened_keepalive_with_urllib_fallback(self):
+        self.assertIsInstance(rs._LOCAL_OPENER, rs._LocalHttpsKeepAliveOpener)
+        self.assertIsInstance(rs._LOCAL_OPENER._fallback_opener, urllib.request.OpenerDirector)
         cli = rs.LocalRankedClient(jitter_range=(0.0, 0.0), sgp_enabled=False)
         try:
-            self.assertIsInstance(cli._opener, urllib.request.OpenerDirector)
+            self.assertIsInstance(cli._opener, rs._LocalHttpsKeepAliveOpener)
+            self.assertIsInstance(cli._opener._fallback_opener, urllib.request.OpenerDirector)
         finally:
             cli.close()
 
         sgp_cli = sgp.SgpClient(min_interval=0.0)
         try:
-            self.assertIsInstance(sgp_cli._lcu_opener, urllib.request.OpenerDirector)
+            self.assertIsInstance(sgp_cli._lcu_opener, sgp._HttpsKeepAliveOpener)
+            self.assertIsInstance(sgp_cli._lcu_opener._fallback_opener, urllib.request.OpenerDirector)
             self.assertIsInstance(sgp_cli._sgp_opener, sgp._HttpsKeepAliveOpener)
             self.assertIsInstance(sgp_cli._sgp_opener._fallback_opener, urllib.request.OpenerDirector)
         finally:
@@ -333,6 +336,60 @@ class TestKeepAliveOpenerWireProtocol(unittest.TestCase):
                 self.assertEqual(opener.fallback_recoveries, 1)
             finally:
                 opener.close()
+
+    def test_fresh_protocol_error_falls_back_while_401_403_404_429_500_never_duplicate(self):
+        class _BrokenProtocolConn:
+            sock = None
+
+            def request(self, *args, **kwargs):
+                raise http.client.BadStatusLine('malformed-keepalive')
+
+            def close(self):
+                pass
+
+        for cls, ctx in (
+            (rs._LocalHttpsKeepAliveOpener, rs._SSL_CTX),
+            (sgp._HttpsKeepAliveOpener, sgp._LCU_SSL_CTX),
+        ):
+            opener_broken = cls(
+                ctx,
+                max_per_host=2,
+                connection_factory=lambda *a, **kw: _BrokenProtocolConn(),
+                fallback_opener=_plain_urllib_opener(),
+            )
+            try:
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{self.port}/ok?proto=1',
+                    headers={'Authorization': 'Basic dGVzdA=='},
+                )
+                with opener_broken.open(req, timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.load(resp)['ok'])
+                self.assertEqual(opener_broken.fallback_recoveries, 1)
+            finally:
+                opener_broken.close()
+
+            # Verify 401/403/404/429/500 hit the server strictly ONCE (0 fallback duplicates!)
+            opener_normal = cls(
+                ctx,
+                max_per_host=2,
+                connection_factory=_plain_http_factory,
+                fallback_opener=_plain_urllib_opener(),
+            )
+            try:
+                for code in (401, 403, 404, 429, 500):
+                    self.captured.clear()
+                    req = urllib.request.Request(f'http://127.0.0.1:{self.port}/status/{code}')
+                    with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                        opener_normal.open(req, timeout=2.0)
+                    try:
+                        self.assertEqual(err_ctx.exception.code, code)
+                    finally:
+                        err_ctx.exception.close()
+                    self.assertEqual(len(self.captured), 1, msg=f'HTTP {code} must never duplicate request')
+                self.assertEqual(opener_normal.fallback_recoveries, 0)
+            finally:
+                opener_normal.close()
 
     def test_idle_server_close_detected_before_checkout_and_mid_request_drop_retried(self):
         # Raw socket server that closes immediately after response without sending Connection: close
@@ -620,7 +677,8 @@ class TestEndToEndRealTlsAndRankedMatchProtocol(unittest.TestCase):
             t.start()
             try:
                 logs: list[str] = []
-                # Production default opener (stdlib urllib.request) over real self-signed TLS!
+                # Production default opener (hardened _LocalHttpsKeepAliveOpener with urllib fallback) over real self-signed TLS!
+                reused_before = rs._LOCAL_OPENER.connections_reused
                 cli = rs.LocalRankedClient(
                     port_token_fn=lambda: (str(port), 'local-tok-99'),
                     jitter_range=(0.0, 0.0),
@@ -638,31 +696,26 @@ class TestEndToEndRealTlsAndRankedMatchProtocol(unittest.TestCase):
                     self.assertEqual(len(hidden_rows), 1)
                     self.assertEqual(hidden_rows[0]['puuid'], puuids[9])
                     self.assertTrue(any(ua.startswith('Python-urllib/') for ua in seen_uas))
-                    self.assertEqual(seen_conns, {'close'})
+                    self.assertIn('keep-alive', seen_conns)
+                    self.assertGreater(rs._LOCAL_OPENER.connections_reused, reused_before)
                     self.assertTrue(any('ranked200=9/10' in line for line in logs))
                 finally:
                     cli.close()
 
-                # Also verify _LocalHttpsKeepAliveOpener over the SAME real self-signed TLS server!
-                ka_opener = rs._LocalHttpsKeepAliveOpener(
-                    rs._SSL_CTX,
-                    max_per_host=3,
-                    fallback_opener=rs._build_local_urllib_opener(),
-                )
-                cli_ka = rs.LocalRankedClient(
+                # Also verify stdlib urllib fallback opener over the SAME real self-signed TLS server!
+                urllib_opener = rs._build_local_urllib_opener()
+                cli_fb = rs.LocalRankedClient(
                     port_token_fn=lambda: (str(port), 'local-tok-99'),
-                    opener=ka_opener,
+                    opener=urllib_opener,
                     jitter_range=(0.0, 0.0),
                     sgp_enabled=False,
                 )
                 try:
-                    snap_ka = cli_ka.query_match(live_playerlist=[])
-                    rows_ka = snap_ka['teamOne'] + snap_ka['teamTwo']
-                    self.assertEqual(sum(1 for r in rows_ka if r.get('status') == 'ok'), 9)
-                    self.assertGreater(ka_opener.connections_reused, 0)
+                    snap_fb = cli_fb.query_match(live_playerlist=[])
+                    rows_fb = snap_fb['teamOne'] + snap_fb['teamTwo']
+                    self.assertEqual(sum(1 for r in rows_fb if r.get('status') == 'ok'), 9)
                 finally:
-                    cli_ka.close()
-                    ka_opener.close()
+                    cli_fb.close()
             finally:
                 srv.shutdown()
                 srv.server_close()

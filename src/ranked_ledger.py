@@ -17,6 +17,7 @@ Design & Anti-Ban / Zero-In-Game-Overhead Redlines:
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -34,6 +35,15 @@ from runtime_paths import HERE, PROBE, ROOT
 # so desktop_backend --ranked-ledger-dashboard never pulls in urllib/http/concurrent/ranked_stats.
 RANKED_QUEUES: frozenset[int] = frozenset((420, 440))
 REMAKE_MIN_DURATION_SEC = 240
+ROLE_ALGO_VERSION = 2
+SMITE_SPELL_ID = 11
+# World Atlas quest line (3865-3877) + classic Relic Shield / Shoulderguards / Spellthief / Sickle lines (3850-3864).
+SUPPORT_ITEM_IDS: frozenset[int] = frozenset(range(3850, 3878))
+_BLUE_FOUNTAIN = (400.0, 400.0)
+_RED_FOUNTAIN = (14300.0, 14300.0)
+_FOUNTAIN_AFK_RADIUS = 1800.0
+_COORD_WINDOW_START_MS = 2 * 60 * 1000   # 2:00 (skip fountain/early invade noise)
+_COORD_WINDOW_END_MS = 12 * 60 * 1000    # 12:00 (before mid-game ARAM grouping)
 _ZERO_PUUID = '00000000-0000-0000-0000-000000000000'
 _VALID_PUUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
@@ -127,6 +137,7 @@ CREATE TABLE IF NOT EXISTS ranked_matchups (
     enemy_deaths_14   INTEGER NOT NULL DEFAULT 0,
     lane_score_14     REAL    NOT NULL,
     metric_source     TEXT    NOT NULL,
+    role_algo_version INTEGER NOT NULL DEFAULT 1,
     created_at        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (game_id, puuid)
 )
@@ -219,17 +230,81 @@ def _extract_patch(game: dict[str, Any]) -> str:
     return m.group(1) if m else raw[:12]
 
 
-def normalize_participant_lane(participant: dict[str, Any] | None) -> str | None:
-    """Normalize a match participant's position from individualPosition / teamPosition / timeline."""
+def _participant_stats(participant: dict[str, Any] | None) -> dict[str, Any]:
+    """Return nested LCU Match-V4 `stats` dict or flat SGP Match-V5 participant dict."""
+    if not isinstance(participant, dict):
+        return {}
+    nested = participant.get('stats')
+    return nested if isinstance(nested, dict) else participant
+
+
+def _timeline_frames(timeline: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract frame list from either LCU (`timeline['frames']`) or SGP DETAILS (`timeline['json']['frames']`)."""
+    if not isinstance(timeline, dict):
+        return []
+    frames = timeline.get('frames')
+    if not isinstance(frames, list):
+        nested = timeline.get('json')
+        if isinstance(nested, dict):
+            frames = nested.get('frames')
+    if not isinstance(frames, list):
+        return []
+    return [f for f in frames if isinstance(f, dict)]
+
+
+def _participant_smite(participant: dict[str, Any] | None) -> bool:
+    if not isinstance(participant, dict):
+        return False
+    for key in ('spell1Id', 'spell2Id', 'summoner1Id', 'summoner2Id'):
+        if _positive_int(participant.get(key)) == SMITE_SPELL_ID:
+            return True
+    return False
+
+
+def _participant_support_item_static(participant: dict[str, Any] | None) -> bool:
+    if not isinstance(participant, dict):
+        return False
+    stats = _participant_stats(participant)
+    for src in (stats, participant):
+        for slot in range(7):
+            iid = _positive_int(src.get(f'item{slot}'))
+            if iid in SUPPORT_ITEM_IDS:
+                return True
+    return False
+
+
+def _authoritative_participant_lane(participant: dict[str, Any] | None) -> str | None:
+    """Extract authoritative Match-V5 position (`teamPosition` / `individualPosition` / `selectedPosition`)."""
     if not isinstance(participant, dict):
         return None
-    for field in ('individualPosition', 'teamPosition', 'selectedPosition', 'assignedPosition'):
+    for field in ('teamPosition', 'individualPosition', 'selectedPosition', 'assignedPosition'):
         lane = normalize_lane(participant.get(field))
         if lane in CANONICAL_LANES:
             return lane
+    return None
+
+
+def _weak_timeline_lane_role(participant: dict[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(participant, dict):
+        return '', ''
     tl = participant.get('timeline') if isinstance(participant.get('timeline'), dict) else {}
     raw_lane = str(tl.get('lane') or participant.get('lane') or '').strip().upper()
     raw_role = str(tl.get('role') or participant.get('role') or '').strip().upper()
+    return raw_lane, raw_role
+
+
+def normalize_participant_lane(participant: dict[str, Any] | None) -> str | None:
+    """Normalize a single participant's position from authoritative fields or explicit timeline lane.
+
+    NOTE: Deliberately ignores Riot Match-V4's notorious garbage fallback (`lane='NONE', role='DUO_SUPPORT'`)
+    unless authoritative fields or explicit lane/support item signals exist.
+    """
+    if not isinstance(participant, dict):
+        return None
+    auth = _authoritative_participant_lane(participant)
+    if auth is not None:
+        return auth
+    raw_lane, raw_role = _weak_timeline_lane_role(participant)
     if raw_lane == 'TOP':
         return 'top'
     if raw_lane == 'JUNGLE':
@@ -242,18 +317,455 @@ def normalize_participant_lane(participant: dict[str, Any] | None) -> str | None
         if raw_role in ('CARRY', 'DUO_CARRY', 'BOTTOM', 'ADC', 'DUO', 'SOLO', 'NONE', ''):
             return 'bottom'
         return 'bottom'
-    if raw_role in ('SUPPORT', 'DUO_SUPPORT', 'UTILITY'):
+    if raw_role in ('SUPPORT', 'DUO_SUPPORT', 'UTILITY') and _participant_support_item_static(participant):
         return 'utility'
     return None
+
+
+def _classify_sr_lane_coord(x: float, y: float) -> str:
+    """Classify a Summoner's Rift coordinate `(x, y)` into `'top'`, `'middle'`, `'bottom'`, or `'jungle'`."""
+    # Top lane L-corridor (upper-left)
+    if (x <= 4200.0 and y >= 9200.0) or (x <= 3200.0 and y >= 5000.0) or (y >= 11600.0 and x <= 9800.0):
+        return 'top'
+    # Bot lane L-corridor (lower-right)
+    if (x >= 10600.0 and y <= 5600.0) or (x >= 11600.0 and y <= 9800.0) or (y <= 3200.0 and x >= 5000.0):
+        return 'bottom'
+    # Mid lane diagonal corridor
+    if abs(x - y) <= 1750.0 and 3600.0 <= x <= 11200.0 and 3600.0 <= y <= 11200.0:
+        return 'middle'
+    return 'jungle'
+
+
+def _extract_timeline_role_signals(
+    timeline: dict[str, Any] | None,
+    team_by_pid: dict[int, int] | None = None,
+) -> tuple[dict[int, tuple[float, float]], dict[int, dict[str, float]], set[int], set[int]]:
+    """Extract 14m CS, 2-12m map zone heat fractions, early support item buys, and fountain-AFK PIDs."""
+    frames = _timeline_frames(timeline)
+    if not frames:
+        return {}, {}, set(), set()
+
+    bought_support_pids: set[int] = set()
+    coord_counts: dict[int, dict[str, int]] = {}
+    total_pos_frames: dict[int, int] = {}
+    non_fountain_frames: dict[int, int] = {}
+
+    for idx, frame in enumerate(frames):
+        ts = _finite_float(frame.get('timestamp'))
+        for ev in frame.get('events') or ():
+            if not isinstance(ev, dict):
+                continue
+            ev_ts = _finite_float(ev.get('timestamp'))
+            if ev_ts is not None and ev_ts > PLATE_CUTOFF_MS:
+                continue
+            if ev.get('type') == 'ITEM_PURCHASED':
+                iid = _positive_int(ev.get('itemId'))
+                pid = _positive_int(ev.get('participantId'))
+                if pid is not None and iid in SUPPORT_ITEM_IDS:
+                    bought_support_pids.add(pid)
+
+        in_window = (
+            (_COORD_WINDOW_START_MS <= ts <= _COORD_WINDOW_END_MS)
+            if ts is not None
+            else (2 <= idx <= 12)
+        )
+        if not in_window:
+            continue
+
+        pframes = frame.get('participantFrames')
+        if not isinstance(pframes, dict):
+            continue
+        for raw_pid, pf in pframes.items():
+            if not isinstance(pf, dict):
+                continue
+            pid = _positive_int(pf.get('participantId')) or _positive_int(raw_pid)
+            if pid is None:
+                continue
+            pos = pf.get('position')
+            if not isinstance(pos, dict):
+                continue
+            x = _finite_float(pos.get('x'))
+            y = _finite_float(pos.get('y'))
+            if x is None or y is None:
+                continue
+            total_pos_frames[pid] = total_pos_frames.get(pid, 0) + 1
+            tid = (team_by_pid or {}).get(pid)
+            if tid not in (100, 200):
+                tid = 100 if pid <= 5 else 200
+            fountain = _BLUE_FOUNTAIN if tid == 100 else _RED_FOUNTAIN
+            if math.hypot(x - fountain[0], y - fountain[1]) <= _FOUNTAIN_AFK_RADIUS:
+                continue
+            non_fountain_frames[pid] = non_fountain_frames.get(pid, 0) + 1
+            zone = _classify_sr_lane_coord(x, y)
+            bucket = coord_counts.setdefault(pid, {'top': 0, 'middle': 0, 'bottom': 0, 'jungle': 0})
+            bucket[zone] += 1
+
+    coord_fracs: dict[int, dict[str, float]] = {}
+    for pid, bucket in coord_counts.items():
+        n = non_fountain_frames.get(pid, 0)
+        if n >= 3:
+            coord_fracs[pid] = {k: bucket[k] / float(n) for k in ('top', 'middle', 'bottom', 'jungle')}
+
+    afk_pids: set[int] = {
+        pid for pid, tot in total_pos_frames.items()
+        if tot >= 4 and non_fountain_frames.get(pid, 0) <= 1
+    }
+
+    cs14_by_pid: dict[int, tuple[float, float]] = {}
+    target_frame = frames[min(14, len(frames) - 1)]
+    pframes_14 = target_frame.get('participantFrames')
+    if isinstance(pframes_14, dict):
+        for raw_pid, pf in pframes_14.items():
+            if not isinstance(pf, dict):
+                continue
+            pid = _positive_int(pf.get('participantId')) or _positive_int(raw_pid)
+            if pid is None:
+                continue
+            lane_cs = _finite_float(pf.get('minionsKilled'))
+            jg_cs = _finite_float(pf.get('jungleMinionsKilled'))
+            if lane_cs is not None or jg_cs is not None:
+                cs14_by_pid[pid] = (lane_cs or 0.0, jg_cs or 0.0)
+
+    return cs14_by_pid, coord_fracs, bought_support_pids, afk_pids
+
+
+def _estimate_14m_cs(
+    participant: dict[str, Any],
+    pid: int | None,
+    cs14_by_pid: dict[int, tuple[float, float]],
+    game_duration: int,
+) -> tuple[float | None, float | None]:
+    """Return `(lane_cs_14, jg_cs_14)` from L1 timeline frame, L2 deltas, or scaled full-game stats."""
+    if pid is not None and pid in cs14_by_pid:
+        return cs14_by_pid[pid]
+    dur_min = max(1.0, float(game_duration) / 60.0) if game_duration > 0 else 25.0
+    scale_14 = min(14.0, dur_min) / dur_min
+    stats = _participant_stats(participant)
+    tl = participant.get('timeline') if isinstance(participant.get('timeline'), dict) else {}
+
+    lane_cs = _weighted_14m_delta(tl.get('creepsPerMinDeltas'))
+    if lane_cs is None:
+        raw_lane = _finite_float(stats.get('totalMinionsKilled'))
+        if raw_lane is not None:
+            lane_cs = raw_lane * scale_14
+
+    raw_jg = _finite_float(stats.get('neutralMinionsKilled'))
+    jg_cs = (raw_jg * scale_14) if raw_jg is not None else None
+    return lane_cs, jg_cs
+
+
+def _resolve_participant_ids(
+    game: dict[str, Any],
+    participants: list[dict[str, Any]],
+    timeline: dict[str, Any] | None = None,
+) -> dict[int, int]:
+    """Map participant index -> canonical timeline participantId (1..10)."""
+    tl_puuid_to_pid: dict[str, int] = {}
+    if isinstance(timeline, dict):
+        meta = timeline.get('metadata') if isinstance(timeline.get('metadata'), dict) else {}
+        mp = meta.get('participants')
+        if isinstance(mp, list):
+            for idx, item in enumerate(mp):
+                if isinstance(item, str) and item.strip():
+                    tl_puuid_to_pid[item.strip().casefold()] = idx + 1
+                elif isinstance(item, dict) and isinstance(item.get('puuid'), str):
+                    pid = _positive_int(item.get('participantId')) or (idx + 1)
+                    tl_puuid_to_pid[item['puuid'].strip().casefold()] = pid
+
+    pid_map: dict[int, int] = {}
+    meta_game_puuids = game.get('_metaParticipants')
+    for idx, p in enumerate(participants):
+        p_puuid = p.get('puuid')
+        if (not isinstance(p_puuid, str) or not p_puuid.strip()) and isinstance(meta_game_puuids, list) and idx < len(meta_game_puuids):
+            if isinstance(meta_game_puuids[idx], str):
+                p_puuid = meta_game_puuids[idx]
+        if isinstance(p_puuid, str) and p_puuid.strip().casefold() in tl_puuid_to_pid:
+            pid_map[idx] = tl_puuid_to_pid[p_puuid.strip().casefold()]
+            continue
+        pid = _positive_int(p.get('participantId'))
+        pid_map[idx] = pid if pid is not None else (idx + 1)
+    return pid_map
+
+
+def solve_team_roles(
+    team_entries: list[tuple[int, dict[str, Any]]],
+    *,
+    cs14_by_pid: dict[int, tuple[float, float]] | None = None,
+    coord_fracs: dict[int, dict[str, float]] | None = None,
+    bought_support_pids: set[int] | None = None,
+    afk_pids: set[int] | None = None,
+    game_duration: int = 1800,
+) -> dict[int, str] | None:
+    """Assign canonical roles (`top/jungle/middle/bottom/utility`) strictly 1-to-1 for a team.
+
+    Priority:
+      1. Authoritative Match-V5 `teamPosition` / `individualPosition` (validated 5 distinct + sane).
+      2. Team-level 5-player global optimal multi-signal solver (Smite -> Support item + CS@14 ->
+         2-12m map coordinates `(x, y)` -> weak explicit `timeline.lane`/`role` tie-breaker).
+      3. Returns `None` on abnormal/low-confidence games (double Smite, fountain AFK, incomplete
+         multi-player team without authoritative roles, or pure `NONE/DUO_SUPPORT` ambiguity).
+    """
+    if not team_entries:
+        return None
+    cs14_map = cs14_by_pid or {}
+    coord_map = coord_fracs or {}
+    supp_buys = bought_support_pids or set()
+    afk_set = afk_pids or set()
+
+    n = len(team_entries)
+    pids = [pid for pid, _ in team_entries]
+    parts = [p for _, p in team_entries]
+
+    # Single-player synthetic test fixtures (1v1 unit tests)
+    if n == 1:
+        pid, part = pids[0], parts[0]
+        lane = normalize_participant_lane(part)
+        if lane is not None:
+            return {pid: lane}
+        if _participant_smite(part):
+            return {pid: 'jungle'}
+        return None
+
+    smite_flags = [_participant_smite(p) for p in parts]
+    smite_count = sum(1 for f in smite_flags if f)
+    cs_est = [_estimate_14m_cs(parts[i], pids[i], cs14_map, game_duration) for i in range(n)]
+
+    # Reject double-Smite abnormal teams (two active junglers break 1-to-1 lane pairing).
+    if smite_count >= 2:
+        return None
+    if any(pid in afk_set for pid in pids):
+        return None
+
+    # Priority 1: Authoritative Match-V5 teamPosition / individualPosition
+    auth_lanes = [_authoritative_participant_lane(p) for p in parts]
+    if all(ln in CANONICAL_LANES for ln in auth_lanes) and len(set(auth_lanes)) == n:
+        contradiction = False
+        if n == 5 and smite_count == 1:
+            smite_idx = smite_flags.index(True)
+            jg_idx = auth_lanes.index('jungle')
+            if smite_idx != jg_idx:
+                smite_jg_cs = cs_est[smite_idx][1] or 0.0
+                assigned_jg_cs = cs_est[jg_idx][1] or 0.0
+                if smite_jg_cs >= 15.0 and assigned_jg_cs < 5.0:
+                    contradiction = True
+        if not contradiction:
+            return {pids[i]: str(auth_lanes[i]) for i in range(n)}
+
+    # Incomplete team (e.g. 4v5 missing participant data without authoritative roles) -> low confidence.
+    if n != 5:
+        return None
+
+    supp_flags = [
+        (pids[i] in supp_buys) or _participant_support_item_static(parts[i])
+        for i in range(5)
+    ]
+    any_supp_item = any(supp_flags)
+    coords_list = [coord_map.get(pids[i]) for i in range(5)]
+    weak_lr = [_weak_timeline_lane_role(p) for p in parts]
+
+    has_any_strong_or_coord = (
+        smite_count == 1
+        or any_supp_item
+        or any(c is not None for c in coords_list)
+        or any((lc is not None and lc > 0) or (jc is not None and jc > 0) for lc, jc in cs_est)
+    )
+
+    scores: list[dict[str, float]] = [{role: 0.0 for role in CANONICAL_LANES} for _ in range(5)]
+
+    # Identify non-jungler candidates for relative CS comparison
+    likely_jg_indices = {
+        i for i in range(5)
+        if smite_flags[i] or ((cs_est[i][1] or 0.0) >= 25.0 and (cs_est[i][1] or 0.0) > (cs_est[i][0] or 0.0))
+    }
+
+    for i in range(5):
+        lane_cs, jg_cs = cs_est[i]
+        cf = coords_list[i]
+        raw_lane, raw_role = weak_lr[i]
+
+        # Signal 1: Smite strong lock for JUNGLE
+        if smite_count == 1:
+            if smite_flags[i]:
+                scores[i]['jungle'] += 65.0
+                for other in ('top', 'middle', 'bottom', 'utility'):
+                    scores[i][other] -= 35.0
+            else:
+                scores[i]['jungle'] -= 35.0
+
+        # Signal 1b: Jungle CS confirmation
+        if jg_cs is not None:
+            if jg_cs >= 25.0 and (lane_cs is None or jg_cs >= lane_cs * 0.6):
+                scores[i]['jungle'] += 35.0
+                for other in ('top', 'middle', 'bottom', 'utility'):
+                    scores[i][other] -= 15.0
+            elif jg_cs >= 12.0 and lane_cs is not None and jg_cs > lane_cs:
+                scores[i]['jungle'] += 24.0
+                for other in ('top', 'middle', 'bottom', 'utility'):
+                    scores[i][other] -= 10.0
+            elif jg_cs <= 4.0 and (lane_cs or 0.0) >= 35.0:
+                scores[i]['jungle'] -= 15.0
+
+        # Signal 2: Support item strong lock for UTILITY
+        if supp_flags[i]:
+            scores[i]['utility'] += 55.0
+            scores[i]['bottom'] -= 28.0
+            scores[i]['top'] -= 22.0
+            scores[i]['middle'] -= 22.0
+            scores[i]['jungle'] -= 25.0
+        elif any_supp_item:
+            scores[i]['utility'] -= 22.0
+
+        # Signal 3: 2-12m Summoner's Rift map coordinate heat
+        if cf is not None:
+            ft, fm, fb, fj = cf['top'], cf['middle'], cf['bottom'], cf['jungle']
+            scores[i]['top'] += 42.0 * ft - 10.0 * (fb + fm)
+            scores[i]['middle'] += 42.0 * fm - 10.0 * (ft + fb)
+            scores[i]['bottom'] += 40.0 * fb - 12.0 * (ft + fm)
+            scores[i]['utility'] += 36.0 * fb + 8.0 * fj - 14.0 * ft - 10.0 * fm
+            scores[i]['jungle'] += 38.0 * fj - 12.0 * (ft + fm + fb)
+
+        # Signal 2b: Absolute 14m lane CS
+        if lane_cs is not None:
+            if lane_cs >= 55.0:
+                scores[i]['utility'] -= 24.0
+                scores[i]['bottom'] += 6.0
+                scores[i]['top'] += 4.0
+                scores[i]['middle'] += 4.0
+            elif lane_cs <= 32.0 and i not in likely_jg_indices:
+                scores[i]['utility'] += 18.0
+                scores[i]['bottom'] -= 10.0
+
+        # Signal 4: Weak Match-V4 timeline.lane/role (NEVER trust lane=NONE + role=DUO_SUPPORT!)
+        if raw_lane in ('TOP', 'JUNGLE', 'MID', 'MIDDLE', 'BOT', 'BOTTOM'):
+            has_c = cf is not None
+            if raw_lane == 'TOP':
+                scores[i]['top'] += 6.0 if has_c else 14.0
+            elif raw_lane == 'JUNGLE':
+                scores[i]['jungle'] += 6.0 if (has_c or smite_count == 1) else 14.0
+            elif raw_lane in ('MID', 'MIDDLE'):
+                scores[i]['middle'] += 6.0 if has_c else 14.0
+            elif raw_lane in ('BOT', 'BOTTOM'):
+                if raw_role in ('CARRY', 'DUO_CARRY'):
+                    scores[i]['bottom'] += 6.0 if has_c else 14.0
+                elif raw_role in ('SUPPORT', 'DUO_SUPPORT', 'UTILITY'):
+                    scores[i]['utility'] += 6.0 if has_c else 12.0
+                else:
+                    scores[i]['bottom'] += 4.0 if has_c else 8.0
+                    scores[i]['utility'] += 3.0 if has_c else 6.0
+
+    # Relative CS split for bot-lane duo (separates ADC from Support cleanly even without support item)
+    bot_pair = [i for i in range(5) if coords_list[i] is not None and coords_list[i]['bottom'] >= 0.35 and i not in likely_jg_indices]
+    if len(bot_pair) == 2:
+        a, b = bot_pair[0], bot_pair[1]
+        cs_a, cs_b = cs_est[a][0], cs_est[b][0]
+        if cs_a is not None and cs_b is not None:
+            hi, lo = (a, b) if cs_a >= cs_b else (b, a)
+            cs_hi, cs_lo = max(cs_a, cs_b), min(cs_a, cs_b)
+            if (cs_hi - cs_lo >= 15.0) or (cs_hi > 0 and cs_lo <= 0.65 * cs_hi):
+                scores[lo]['utility'] += 22.0
+                scores[lo]['bottom'] -= 16.0
+                scores[hi]['bottom'] += 22.0
+                scores[hi]['utility'] -= 18.0
+    else:
+        non_jg_cs = [(i, cs_est[i][0]) for i in range(5) if i not in likely_jg_indices and cs_est[i][0] is not None]
+        if len(non_jg_cs) >= 3:
+            non_jg_cs.sort(key=lambda pair: pair[1])
+            lo_idx, lo_val = non_jg_cs[0]
+            med_val = non_jg_cs[len(non_jg_cs) // 2][1]
+            if lo_val <= 35.0 and (med_val - lo_val) >= 20.0:
+                scores[lo_idx]['utility'] += 18.0
+                scores[lo_idx]['bottom'] -= 10.0
+
+    # Exact global optimal 1-to-1 assignment over all 5! = 120 role permutations
+    best_score = float('-inf')
+    best_perm: tuple[str, ...] | None = None
+    for perm in itertools.permutations(CANONICAL_LANES):
+        tot = sum(scores[i][perm[i]] for i in range(5))
+        if tot > best_score:
+            best_score = tot
+            best_perm = perm
+
+    if best_perm is None or best_score <= 0.0:
+        return None
+
+    # Confidence & anti-hallucination verification
+    if not has_any_strong_or_coord:
+        positive_roles = sum(1 for i in range(5) if scores[i][best_perm[i]] > 0.0)
+        if positive_roles < 4:
+            return None
+
+    for i in range(5):
+        assigned = best_perm[i]
+        if assigned == 'jungle' and smite_count == 1 and not smite_flags[i]:
+            return None
+        if assigned == 'utility' and not supp_flags[i]:
+            cf = coords_list[i]
+            lane_cs = cs_est[i][0]
+            if cf is not None and cf['bottom'] < 0.20 and (lane_cs is None or lane_cs >= 55.0):
+                return None
+
+    return {pids[i]: best_perm[i] for i in range(5)}
+
+
+def solve_match_roles(
+    game: dict[str, Any],
+    timeline: dict[str, Any] | None = None,
+) -> tuple[dict[int, str], dict[int, int]] | None:
+    """Solve canonical roles for both teams in a match.
+
+    Returns `(role_by_pid, pid_by_index)` or `None` if roles cannot be reliably determined.
+    """
+    participants = [p for p in (game.get('participants') or ()) if isinstance(p, dict)]
+    if len(participants) < 2:
+        return None
+    pid_by_index = _resolve_participant_ids(game, participants, timeline)
+    team_by_pid: dict[int, int] = {}
+    teams: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, p in enumerate(participants):
+        pid = pid_by_index[idx]
+        tid = _positive_int(p.get('teamId'))
+        if tid not in (100, 200):
+            tid = 100 if pid <= 5 else 200
+        team_by_pid[pid] = tid
+        teams.setdefault(tid, []).append((pid, p))
+
+    if len(teams) != 2:
+        return None
+
+    duration = _positive_int(game.get('gameDuration')) or 1800
+    cs14_by_pid, coord_fracs, bought_support_pids, afk_pids = _extract_timeline_role_signals(
+        timeline, team_by_pid=team_by_pid,
+    )
+
+    role_by_pid: dict[int, str] = {}
+    for tid, entries in teams.items():
+        solved = solve_team_roles(
+            entries,
+            cs14_by_pid=cs14_by_pid,
+            coord_fracs=coord_fracs,
+            bought_support_pids=bought_support_pids,
+            afk_pids=afk_pids,
+            game_duration=duration,
+        )
+        if not solved:
+            return None
+        role_by_pid.update(solved)
+    return role_by_pid, pid_by_index
 
 
 def _find_my_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
     participants = game.get('participants')
     if not isinstance(participants, list) or not participants:
         return None
+    target_norm = puuid.strip().casefold()
     for p in participants:
-        if isinstance(p, dict) and p.get('puuid') == puuid:
+        if isinstance(p, dict) and isinstance(p.get('puuid'), str) and p['puuid'].strip().casefold() == target_norm:
             return p
+    meta_puuids = game.get('_metaParticipants')
+    if isinstance(meta_puuids, list) and len(meta_puuids) == len(participants):
+        for idx, mp in enumerate(meta_puuids):
+            if isinstance(mp, str) and mp.strip().casefold() == target_norm and isinstance(participants[idx], dict):
+                return participants[idx]
     identities = game.get('participantIdentities')
     target_pid = None
     if isinstance(identities, list):
@@ -261,7 +773,8 @@ def _find_my_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | N
             if not isinstance(ident, dict):
                 continue
             player = ident.get('player') if isinstance(ident.get('player'), dict) else {}
-            if player.get('puuid') == puuid:
+            p_val = player.get('puuid')
+            if isinstance(p_val, str) and p_val.strip().casefold() == target_norm:
                 target_pid = ident.get('participantId')
                 break
     if target_pid is not None:
@@ -275,32 +788,37 @@ def _pair_enemy_opponent(
     participants: list[dict[str, Any]],
     my_part: dict[str, Any],
     my_lane: str,
+    *,
+    role_by_pid: dict[int, str] | None = None,
+    pid_by_index: dict[int, int] | None = None,
 ) -> dict[str, Any] | None:
     """Find the enemy participant on the opposite team sharing `my_lane`."""
     my_team = my_part.get('teamId')
     my_pid = my_part.get('participantId')
     candidates: list[dict[str, Any]] = []
-    for p in participants:
+    for idx, p in enumerate(participants):
         if not isinstance(p, dict):
             continue
         if p is my_part or (my_pid is not None and p.get('participantId') == my_pid):
             continue
         if my_team is not None and p.get('teamId') == my_team:
             continue
-        if normalize_participant_lane(p) == my_lane:
+        if role_by_pid is not None and pid_by_index is not None:
+            p_lane = role_by_pid.get(pid_by_index.get(idx, -1))
+        else:
+            p_lane = normalize_participant_lane(p)
+        if p_lane == my_lane:
             candidates.append(p)
     if len(candidates) == 1:
         return candidates[0]
-    if len(candidates) > 1:
-        # Prefer exact individualPosition/teamPosition match over coarse timeline lane.
+    if len(candidates) > 1 and role_by_pid is None:
         exact = [
             c for c in candidates
-            if normalize_lane(c.get('individualPosition')) == my_lane
-            or normalize_lane(c.get('teamPosition')) == my_lane
+            if normalize_lane(c.get('teamPosition')) == my_lane
+            or normalize_lane(c.get('individualPosition')) == my_lane
         ]
         if len(exact) == 1:
             return exact[0]
-        return candidates[0]
     return None
 
 
@@ -337,8 +855,8 @@ def _extract_l1_timeline_frames(
     """L1: Extract exact 14:00 (turret plate drop) frame diffs & <= 840000ms kill events."""
     if not isinstance(timeline, dict) or my_pid is None or enemy_pid is None:
         return None
-    frames = timeline.get('frames')
-    if not isinstance(frames, list) or len(frames) < 2:
+    frames = _timeline_frames(timeline)
+    if len(frames) < 2:
         return None
 
     target_frame = frames[min(14, len(frames) - 1)]
@@ -468,8 +986,8 @@ def _extract_l3_full_game_fallback(
     game_duration: int,
 ) -> dict[str, Any] | None:
     """L3: Fallback scaling full-game per-minute gold/CS differentials to 14 minutes."""
-    my_stats = my_part.get('stats') if isinstance(my_part.get('stats'), dict) else {}
-    en_stats = en_part.get('stats') if isinstance(en_part.get('stats'), dict) else {}
+    my_stats = _participant_stats(my_part)
+    en_stats = _participant_stats(en_part)
     my_gold = _finite_float(my_stats.get('goldEarned'))
     en_gold = _finite_float(en_stats.get('goldEarned'))
     if my_gold is None or en_gold is None:
@@ -504,7 +1022,7 @@ def extract_laning_14m_record(
     puuid: str,
     timeline: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Extract one normalized first-14-minute ranked lane-matchup record from LCU game + timeline."""
+    """Extract one normalized first-14-minute ranked lane-matchup record from LCU/SGP game + timeline."""
     if not isinstance(game, dict) or not is_valid_puuid(puuid):
         return None
     game_id = _positive_int(game.get('gameId'))
@@ -518,28 +1036,43 @@ def extract_laning_14m_record(
     my_part = _find_my_participant(game, puuid)
     if not isinstance(my_part, dict):
         return None
-    my_stats = my_part.get('stats') if isinstance(my_part.get('stats'), dict) else {}
-    if my_stats.get('gameEndedInEarlySurrender') is True:
+    my_stats = _participant_stats(my_part)
+    if my_stats.get('gameEndedInEarlySurrender') is True or my_part.get('gameEndedInEarlySurrender') is True:
         return None
     win = my_stats.get('win')
     if not isinstance(win, bool):
         return None
 
     my_champ_id = _positive_int(my_part.get('championId'))
-    my_lane = normalize_participant_lane(my_part)
-    if not my_champ_id or not my_lane:
+    if not my_champ_id:
         return None
 
     participants = [p for p in (game.get('participants') or ()) if isinstance(p, dict)]
-    enemy_part = _pair_enemy_opponent(participants, my_part, my_lane)
+    solved = solve_match_roles(game, timeline=timeline)
+    if solved is None:
+        return None
+    role_by_pid, pid_by_index = solved
+
+    my_idx = next((idx for idx, p in enumerate(participants) if p is my_part), None)
+    if my_idx is None:
+        return None
+    my_pid = pid_by_index.get(my_idx)
+    my_lane = role_by_pid.get(my_pid) if my_pid is not None else None
+    if my_lane not in CANONICAL_LANES:
+        return None
+
+    enemy_part = _pair_enemy_opponent(
+        participants, my_part, my_lane,
+        role_by_pid=role_by_pid, pid_by_index=pid_by_index,
+    )
     if not isinstance(enemy_part, dict):
         return None
     enemy_champ_id = _positive_int(enemy_part.get('championId'))
     if not enemy_champ_id:
         return None
 
-    my_pid = _positive_int(my_part.get('participantId'))
-    en_pid = _positive_int(enemy_part.get('participantId'))
+    en_idx = next((idx for idx, p in enumerate(participants) if p is enemy_part), None)
+    en_pid = pid_by_index.get(en_idx) if en_idx is not None else _positive_int(enemy_part.get('participantId'))
 
     metrics = (
         _extract_l1_timeline_frames(timeline, my_pid, en_pid)
@@ -572,6 +1105,7 @@ def extract_laning_14m_record(
         'enemy_deaths_14': int(metrics['enemy_deaths_14']),
         'lane_score_14': float(metrics['lane_score_14']),
         'metric_source': str(metrics['metric_source']),
+        'role_algo_version': ROLE_ALGO_VERSION,
     }
 
 
@@ -631,11 +1165,13 @@ class RankedLedgerStore:
         cols = conn.execute('PRAGMA table_info(ranked_matchups)').fetchall()
         if not cols:
             return
+        col_names = {row[1] for row in cols}
         pk_cols = [row[1] for row in sorted((r for r in cols if r[5] > 0), key=lambda r: r[5])]
         if pk_cols == ['game_id', 'puuid']:
             return
         if pk_cols != ['game_id']:
             return
+        algo_select = 'role_algo_version' if 'role_algo_version' in col_names else '1'
         conn.execute('BEGIN IMMEDIATE')
         try:
             conn.execute('DROP TABLE IF EXISTS ranked_matchups_v2')
@@ -647,20 +1183,20 @@ class RankedLedgerStore:
                 )
             )
             conn.execute(
-                """
+                f"""
                 INSERT OR IGNORE INTO ranked_matchups_v2 (
                     game_id, puuid, queue_id, game_creation, game_duration, patch,
                     my_champion_id, my_lane, enemy_champion_id, win,
                     gold_diff_14, cs_diff_14, xp_diff_14,
                     kills_14, deaths_14, assists_14, enemy_deaths_14,
-                    lane_score_14, metric_source, created_at
+                    lane_score_14, metric_source, role_algo_version, created_at
                 )
                 SELECT
                     game_id, puuid, queue_id, game_creation, game_duration, patch,
                     my_champion_id, my_lane, enemy_champion_id, win,
                     gold_diff_14, cs_diff_14, xp_diff_14,
                     kills_14, deaths_14, assists_14, enemy_deaths_14,
-                    lane_score_14, metric_source, created_at
+                    lane_score_14, metric_source, {algo_select}, created_at
                 FROM ranked_matchups
                 """
             )
@@ -672,6 +1208,17 @@ class RankedLedgerStore:
         except Exception:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _migrate_role_algo_version(conn: sqlite3.Connection) -> None:
+        """Add `role_algo_version` column (default 1 for legacy rows) if missing."""
+        cols = conn.execute('PRAGMA table_info(ranked_matchups)').fetchall()
+        if not cols:
+            return
+        col_names = {row[1] for row in cols}
+        if 'role_algo_version' not in col_names:
+            conn.execute('ALTER TABLE ranked_matchups ADD COLUMN role_algo_version INTEGER NOT NULL DEFAULT 1')
+            conn.commit()
 
     def _connect(self, *, allow_migrate: bool = False) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -685,6 +1232,7 @@ class RankedLedgerStore:
             self._initialized = True
         if allow_migrate and not self._migrated:
             self._migrate_composite_pk(conn)
+            self._migrate_role_algo_version(conn)
             self._migrated = True
         return conn
 
@@ -732,10 +1280,26 @@ class RankedLedgerStore:
                     cur = conn.execute('SELECT game_id FROM ranked_matchups')
                 return {int(row[0]) for row in cur.fetchall()}
 
-    def upsert_record(self, record: dict[str, Any], *, phase: str | None = None, enforce_phase: bool = False) -> bool:
-        """Insert a single record with `(game_id, puuid)` composite PRIMARY KEY deduplication.
+    def existing_game_algo_versions(self, puuid: str | None = None) -> dict[int, int]:
+        """Return `{game_id: role_algo_version}` for existing rows (unmigrated DB rows default to 1)."""
+        if not self.db_path.is_file():
+            return {}
+        with self._lock:
+            with contextlib.closing(self._connect(allow_migrate=False)) as conn:
+                cols = {r[1] for r in conn.execute('PRAGMA table_info(ranked_matchups)').fetchall()}
+                has_ver = 'role_algo_version' in cols
+                sel = 'game_id, role_algo_version' if has_ver else 'game_id, 1'
+                if puuid:
+                    cur = conn.execute(f'SELECT {sel} FROM ranked_matchups WHERE puuid = ?', (puuid,))
+                else:
+                    cur = conn.execute(f'SELECT {sel} FROM ranked_matchups')
+                return {int(row[0]): int(row[1] or 1) for row in cur.fetchall()}
 
-        Returns True if newly inserted, False if duplicate or phase-rejected.
+    def upsert_record(self, record: dict[str, Any], *, phase: str | None = None, enforce_phase: bool = False) -> bool:
+        """Insert a single record with `(game_id, puuid)` composite PRIMARY KEY deduplication
+        and automatic overwrite when `role_algo_version` increases.
+
+        Returns True if newly inserted or upgraded, False if duplicate or phase-rejected.
         """
         if enforce_phase and not is_write_phase_allowed(phase):
             return False
@@ -748,7 +1312,7 @@ class RankedLedgerStore:
         phase: str | None = None,
         enforce_phase: bool = False,
     ) -> int:
-        """Batch-insert records with `INSERT OR IGNORE` deduplication on `(game_id, puuid)`."""
+        """Batch-insert records on `(game_id, puuid)`, upgrading rows with older `role_algo_version`."""
         if enforce_phase and not is_write_phase_allowed(phase):
             return 0
         if not records:
@@ -768,15 +1332,37 @@ class RankedLedgerStore:
                         gc = int(rec.get('game_creation') or 0)
                         if cleared_at_ms > 0 and gc <= cleared_at_ms:
                             continue
+                        algo_ver = int(rec.get('role_algo_version') or ROLE_ALGO_VERSION)
                         cur = conn.execute(
                             """
-                            INSERT OR IGNORE INTO ranked_matchups (
+                            INSERT INTO ranked_matchups (
                                 game_id, puuid, queue_id, game_creation, game_duration, patch,
                                 my_champion_id, my_lane, enemy_champion_id, win,
                                 gold_diff_14, cs_diff_14, xp_diff_14,
                                 kills_14, deaths_14, assists_14, enemy_deaths_14,
-                                lane_score_14, metric_source, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                lane_score_14, metric_source, role_algo_version, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(game_id, puuid) DO UPDATE SET
+                                queue_id = excluded.queue_id,
+                                game_creation = excluded.game_creation,
+                                game_duration = excluded.game_duration,
+                                patch = excluded.patch,
+                                my_champion_id = excluded.my_champion_id,
+                                my_lane = excluded.my_lane,
+                                enemy_champion_id = excluded.enemy_champion_id,
+                                win = excluded.win,
+                                gold_diff_14 = excluded.gold_diff_14,
+                                cs_diff_14 = excluded.cs_diff_14,
+                                xp_diff_14 = excluded.xp_diff_14,
+                                kills_14 = excluded.kills_14,
+                                deaths_14 = excluded.deaths_14,
+                                assists_14 = excluded.assists_14,
+                                enemy_deaths_14 = excluded.enemy_deaths_14,
+                                lane_score_14 = excluded.lane_score_14,
+                                metric_source = excluded.metric_source,
+                                role_algo_version = excluded.role_algo_version,
+                                created_at = excluded.created_at
+                            WHERE excluded.role_algo_version > ranked_matchups.role_algo_version
                             """,
                             (
                                 int(rec['game_id']),
@@ -798,6 +1384,7 @@ class RankedLedgerStore:
                                 int(rec.get('enemy_deaths_14') or 0),
                                 float(rec['lane_score_14']),
                                 str(rec.get('metric_source') or METRIC_FULL_GAME_FALLBACK),
+                                algo_ver,
                                 now_ms,
                             ),
                         )
@@ -1038,6 +1625,7 @@ class RankedLedgerService:
         *,
         store: RankedLedgerStore | None = None,
         client: Any | None = None,
+        sgp_client: Any | None = None,
         backfill_interval: float = 180.0,
         backfill_max_games: int | None = None,
         backfill_target_games: int = DEFAULT_BACKFILL_TARGET_GAMES,
@@ -1052,6 +1640,7 @@ class RankedLedgerService:
     ):
         self.store = store or RankedLedgerStore()
         self._client = client
+        self._sgp_client = sgp_client
         self.backfill_interval = float(backfill_interval)
         if backfill_max_games is not None:
             self.backfill_max_games = max(1, int(backfill_max_games))
@@ -1089,8 +1678,18 @@ class RankedLedgerService:
     def _lcu_client(self) -> Any:
         if self._client is None:
             from ranked_stats import LocalRankedClient
-            self._client = LocalRankedClient()
+            self._client = LocalRankedClient(max_workers=1, sgp_enabled=True)
         return self._client
+
+    def _resolve_sgp_client(self, client: Any) -> Any | None:
+        if self._sgp_client is not None:
+            return self._sgp_client
+        if _has_real_attr(client, '_get_sgp_client'):
+            try:
+                return client._get_sgp_client()
+            except Exception:
+                return None
+        return None
 
     def _get_executor(self) -> Any:
         with self._lock:
@@ -1294,26 +1893,142 @@ class RankedLedgerService:
             return 'abort', None
         return ('ok', detail) if isinstance(detail, dict) else ('not_found', None)
 
-    def _fetch_timeline_safe(self, client: Any, gid: int) -> tuple[str, dict[str, Any] | None]:
+    def _fetch_timeline_safe(
+        self,
+        client: Any,
+        gid: int,
+        *,
+        sgp_client: Any | None = None,
+        match_id: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
         """Returns ('ok', dict), ('not_found', None) for explicit 404, or ('abort', None) on 429/transport error."""
         if _client_in_backoff(client):
             return 'abort', None
+        lcu_state: str
+        lcu_tl: dict[str, Any] | None = None
         if _has_real_attr(client, 'fetch_game_timeline_with_status'):
             status, tl = client.fetch_game_timeline_with_status(gid)
             if status == 200 and isinstance(tl, dict):
                 return 'ok', tl
-            if status == 404:
-                return 'not_found', None
             if status in (429, 0) or _client_in_backoff(client):
                 return 'abort', None
-            return 'not_found', None
-        tl = client.fetch_game_timeline(gid)
-        if _client_in_backoff(client):
-            return 'abort', None
-        return ('ok', tl) if isinstance(tl, dict) else ('not_found', None)
+            lcu_state = 'not_found'
+        else:
+            tl = client.fetch_game_timeline(gid)
+            if _client_in_backoff(client):
+                return 'abort', None
+            if isinstance(tl, dict):
+                return 'ok', tl
+            lcu_state = 'not_found'
+
+        if lcu_state == 'not_found' and sgp_client is not None and match_id and _has_real_attr(sgp_client, 'fetch_game_details'):
+            if not _client_in_backoff(sgp_client):
+                try:
+                    s_status, s_tl = sgp_client.fetch_game_details(match_id)
+                    if s_status == 200 and isinstance(s_tl, dict):
+                        return 'ok', s_tl
+                except Exception:
+                    pass
+        return 'not_found', lcu_tl
+
+    @staticmethod
+    def _extract_sgp_summary_games(
+        raw_summary: Any,
+        *,
+        platform_hint: str | None = None,
+    ) -> list[tuple[dict[str, Any], str | None]]:
+        """Normalize raw CN SGP `SUMMARY` response into `(match_v5_game_dict, match_id)` pairs."""
+        if not isinstance(raw_summary, dict):
+            return []
+        raw_games = raw_summary.get('games')
+        if not isinstance(raw_games, list):
+            return []
+        out: list[tuple[dict[str, Any], str | None]] = []
+        for entry in raw_games:
+            if not isinstance(entry, dict):
+                continue
+            meta = entry.get('metadata') if isinstance(entry.get('metadata'), dict) else {}
+            body = entry.get('json') if isinstance(entry.get('json'), dict) else entry
+            if not isinstance(body, dict):
+                continue
+            gid = _positive_int(body.get('gameId'))
+            match_id_raw = meta.get('match_id') or meta.get('matchId') or body.get('matchId')
+            match_id = str(match_id_raw).strip() if isinstance(match_id_raw, str) and match_id_raw.strip() else None
+            if gid is None and match_id and '_' in match_id:
+                tail = match_id.rsplit('_', 1)[-1].strip()
+                if tail.isdigit():
+                    gid = _positive_int(int(tail))
+            if gid is None:
+                continue
+            if match_id is None and platform_hint:
+                match_id = f'{platform_hint}_{gid}'
+            game_copy = dict(body)
+            game_copy['gameId'] = gid
+            if isinstance(meta.get('participants'), list) and '_metaParticipants' not in game_copy:
+                game_copy['_metaParticipants'] = list(meta['participants'])
+            out.append((game_copy, match_id))
+        return out
+
+    def _fetch_sgp_ranked_candidates(
+        self,
+        sgp_client: Any,
+        puuid: str,
+        *,
+        max_games: int = 40,
+    ) -> list[tuple[dict[str, Any], str | None]]:
+        """Fetch recent pure-ranked games (Solo/Duo `q_420` + Flex `q_440`) via CN SGP `SUMMARY`.
+
+        Unaffected by ARAM / Normal / Arena games crowding out the LCU mixed 20-game window.
+        """
+        if sgp_client is None or not _has_real_attr(sgp_client, 'fetch_ranked_summary'):
+            return []
+        if _client_in_backoff(sgp_client):
+            return []
+        platform_hint: str | None = None
+        if _has_real_attr(sgp_client, 'discover_platform'):
+            try:
+                plat = sgp_client.discover_platform()
+                if isinstance(plat, str) and plat.strip():
+                    platform_hint = plat.strip().upper()
+            except Exception:
+                platform_hint = None
+
+        target = max(1, min(50, int(max_games)))
+        by_gid: dict[int, tuple[dict[str, Any], str | None]] = {}
+        # Query Solo/Duo (420) up to 2 pages (max 40) + Flex (440) page 0 (up to 25).
+        queries: list[tuple[int, int, int]] = [(420, 0, min(25, target))]
+        if target > 25:
+            queries.append((420, 25, min(25, target - 25)))
+        queries.append((440, 0, min(25, target)))
+
+        solo_p0_full = False
+        for qid, start_idx, cnt in queries:
+            if qid == 420 and start_idx > 0 and not solo_p0_full:
+                continue
+            if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(sgp_client):
+                break
+            try:
+                status, payload = sgp_client.fetch_ranked_summary(
+                    puuid, queue_id=qid, count=cnt, start_index=start_idx,
+                )
+            except Exception:
+                continue
+            if status != 200 or not isinstance(payload, dict):
+                continue
+            entries = self._extract_sgp_summary_games(payload, platform_hint=platform_hint)
+            if qid == 420 and start_idx == 0 and len(entries) >= cnt:
+                solo_p0_full = True
+            for gobj, mid in entries:
+                gid = _positive_int(gobj.get('gameId'))
+                if gid is not None and gid not in by_gid:
+                    by_gid[gid] = (gobj, mid)
+
+        merged = list(by_gid.values())
+        merged.sort(key=lambda pair: (int(pair[0].get('gameCreation') or 0), int(pair[0].get('gameId') or 0)), reverse=True)
+        return merged[:target]
 
     def _sync_worker(self, *, mode: str, max_games: int) -> int:
-        """Background sync worker; re-verifies phase, backoff, and cleared_at_ms before EVERY LCU call & SQLite write."""
+        """Background sync worker; re-verifies phase, backoff, and cleared_at_ms before EVERY LCU/SGP call & SQLite write."""
         inserted = 0
         try:
             with self._lock:
@@ -1343,13 +2058,19 @@ class RankedLedgerService:
                 return 0
 
             cleared_at_ms = self.store.get_cleared_at_ms()
-            existing = self.store.existing_game_ids(puuid)
+            existing_versions = self.store.existing_game_algo_versions(puuid)
+            has_legacy_rows = any(v < ROLE_ALGO_VERSION for v in existing_versions.values())
+            sgp_client = self._resolve_sgp_client(client)
             new_records: list[dict[str, Any]] = []
 
             if mode == 'endgame':
-                raw_hist = client.fetch_match_history_raw(puuid, beg_index=0, end_index=max(0, max_games - 1))
-                games_list = self._extract_games_page(raw_hist)
-                for raw_game in games_list:
+                candidates: list[tuple[dict[str, Any], str | None]] = []
+                if sgp_client is not None:
+                    candidates = self._fetch_sgp_ranked_candidates(sgp_client, puuid, max_games=max(5, int(max_games)))
+                if not candidates:
+                    raw_hist = client.fetch_match_history_raw(puuid, beg_index=0, end_index=max(0, max_games - 1))
+                    candidates = [(g, None) for g in self._extract_games_page(raw_hist)]
+                for raw_game, match_id in candidates:
                     if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
                         break
                     gid = _positive_int(raw_game.get('gameId'))
@@ -1358,7 +2079,9 @@ class RankedLedgerService:
                     gc = int(raw_game.get('gameCreation') or 0)
                     if cleared_at_ms > 0 and gc <= cleared_at_ms:
                         break
-                    if not gid or gid in existing or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                    if not gid or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                        continue
+                    if existing_versions.get(gid, 0) >= ROLE_ALGO_VERSION:
                         continue
 
                     game_obj = raw_game
@@ -1372,25 +2095,88 @@ class RankedLedgerService:
 
                     if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
                         break
-                    t_state, timeline = self._fetch_timeline_safe(client, gid)
+                    t_state, timeline = self._fetch_timeline_safe(client, gid, sgp_client=sgp_client, match_id=match_id)
                     if t_state == 'abort':
                         break
                     rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
                     if rec is not None:
                         new_records.append(rec)
-                        existing.add(gid)
+                        existing_versions[gid] = ROLE_ALGO_VERSION
                         break
             else:
-                # Progressive paginated idle-lobby backfill (up to 80 ranked games, <= 10 new games/round).
-                cursor = self._load_cursor(puuid)
+                # Backfill or manual refresh:
+                # 1) Prefer CN SGP pure-ranked SUMMARY (q_420 + q_440, immune to ARAM/Normal crowding
+                #    and carries authoritative Match-V5 teamPosition).
+                # 2) Fall back seamlessly to paginated LCU match-history when SGP is unavailable.
+                is_manual_refresh = (mode == 'refresh')
                 target_ranked = max(1, int(max_games))
-                batch_limit = max(1, int(self.backfill_batch_size))
-                beg_index = 0 if cursor['completed'] else int(cursor['nextBegIndex'])
-                ranked_scanned = 0 if cursor['completed'] else int(cursor['rankedScanned'])
-                refresh_only = bool(cursor['completed'])
-                max_pages = 1 if refresh_only else 12
+                batch_limit = target_ranked if is_manual_refresh else max(1, int(self.backfill_batch_size))
                 ingested_this_round = 0
                 aborted = False
+
+                sgp_candidates: list[tuple[dict[str, Any], str | None]] = []
+                if sgp_client is not None:
+                    sgp_candidates = self._fetch_sgp_ranked_candidates(
+                        sgp_client, puuid, max_games=min(40, target_ranked),
+                    )
+
+                if sgp_candidates:
+                    for ranked_idx, (game_obj, match_id) in enumerate(sgp_candidates):
+                        if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                            aborted = True
+                            break
+                        if ingested_this_round >= batch_limit:
+                            break
+                        gid = _positive_int(game_obj.get('gameId'))
+                        qid = _positive_int(game_obj.get('queueId'))
+                        dur = _positive_int(game_obj.get('gameDuration'))
+                        gc = int(game_obj.get('gameCreation') or 0)
+                        if cleared_at_ms > 0 and gc <= cleared_at_ms:
+                            break
+                        if not gid or qid not in RANKED_QUEUES or not dur or dur < REMAKE_MIN_DURATION_SEC:
+                            continue
+                        prev_ver = existing_versions.get(gid, 0)
+                        if prev_ver >= ROLE_ALGO_VERSION:
+                            continue
+
+                        if ingested_this_round > 0 and self.polite_delay_range[1] > 0:
+                            lo, hi = self.polite_delay_range
+                            self._sleep(random.uniform(lo, hi) if hi > lo else lo)
+                            if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
+                                aborted = True
+                                break
+
+                        need_timeline = is_manual_refresh or (0 < prev_ver < ROLE_ALGO_VERSION) or (ranked_idx < self.timeline_recent_limit)
+                        timeline = None
+                        if need_timeline:
+                            t_state, timeline = self._fetch_timeline_safe(
+                                client, gid, sgp_client=sgp_client, match_id=match_id,
+                            )
+                            if t_state == 'abort':
+                                aborted = True
+                                break
+
+                        rec = extract_laning_14m_record(game_obj, puuid, timeline=timeline)
+                        if rec is not None:
+                            new_records.append(rec)
+                            existing_versions[gid] = ROLE_ALGO_VERSION
+                            ingested_this_round += 1
+
+                    final_phase = self.current_phase()
+                    if new_records and is_write_phase_allowed(final_phase):
+                        inserted = self.store.upsert_records(new_records, phase=final_phase, enforce_phase=True)
+                        with self._lock:
+                            self._reload_cache_locked(puuid)
+                    return inserted
+
+                # LCU paginated fallback (progressive cold-start backfill up to 80 ranked games,
+                # plus multi-page catch-up when refreshing or upgrading legacy role_algo_version < 2).
+                cursor = self._load_cursor(puuid)
+                refresh_only = is_manual_refresh or bool(cursor['completed'])
+                beg_index = 0 if (refresh_only or has_legacy_rows) else int(cursor['nextBegIndex'])
+                ranked_scanned = 0 if (refresh_only or has_legacy_rows) else int(cursor['rankedScanned'])
+                # Allow up to 4 pages (80 mixed matches) during refresh/legacy-upgrade so ARAMs don't hide recent ranked games!
+                max_pages = 4 if (is_manual_refresh or has_legacy_rows) else (3 if refresh_only else 12)
                 reached_end = False
 
                 for _page in range(max_pages):
@@ -1416,6 +2202,7 @@ class RankedLedgerService:
                     page_finished = True
                     hit_cleared_cutoff = False
                     consumed_in_page = 0
+                    consecutive_v2_hits = 0
                     for idx_in_page, raw_game in enumerate(games_list):
                         if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
                             aborted = True
@@ -1434,7 +2221,9 @@ class RankedLedgerService:
                             consumed_in_page = idx_in_page + 1
                             continue
 
-                        if gid not in existing and ingested_this_round >= batch_limit:
+                        prev_ver = existing_versions.get(gid, 0)
+                        needs_work = prev_ver < ROLE_ALGO_VERSION
+                        if needs_work and ingested_this_round >= batch_limit:
                             page_finished = False
                             break
 
@@ -1444,9 +2233,11 @@ class RankedLedgerService:
                             reached_end = True
                             consumed_in_page = idx_in_page + 1
                             break
-                        if gid in existing:
+                        if not needs_work:
                             consumed_in_page = idx_in_page + 1
+                            consecutive_v2_hits += 1
                             continue
+                        consecutive_v2_hits = 0
 
                         # Polite spacing between LCU game detail/timeline fetches.
                         if ingested_this_round > 0 and self.polite_delay_range[1] > 0:
@@ -1470,8 +2261,9 @@ class RankedLedgerService:
                             if d_state == 'ok' and detail is not None:
                                 game_obj = detail
 
-                        # Tiered Timeline strategy: recent 30 ranked games fetch L1 timeline; 31..80 use L2 deltas directly.
-                        need_timeline = refresh_only or (ranked_idx < self.timeline_recent_limit)
+                        # Tiered Timeline strategy: recent 30 ranked games (or legacy upgrades / manual refresh)
+                        # fetch L1 timeline; older 31..80 games use L2 deltas directly.
+                        need_timeline = refresh_only or (0 < prev_ver < ROLE_ALGO_VERSION) or (ranked_idx < self.timeline_recent_limit)
                         timeline = None
                         if need_timeline:
                             if not is_write_phase_allowed(self.current_phase()) or _client_in_backoff(client):
@@ -1490,7 +2282,7 @@ class RankedLedgerService:
                         consumed_in_page = idx_in_page + 1
                         if rec is not None:
                             new_records.append(rec)
-                            existing.add(gid)
+                            existing_versions[gid] = ROLE_ALGO_VERSION
                             ingested_this_round += 1
 
                     if aborted:
@@ -1498,6 +2290,9 @@ class RankedLedgerService:
                     beg_index += consumed_in_page
                     if hit_cleared_cutoff or reached_end or (page_finished and len(games_list) < DEFAULT_PAGE_SIZE):
                         reached_end = True
+                        break
+                    # When caught up on refresh without legacy rows, stop paging early once a full page is all v2.
+                    if refresh_only and not has_legacy_rows and consecutive_v2_hits >= 5 and ingested_this_round == 0:
                         break
                     if not page_finished:
                         break
@@ -1509,7 +2304,7 @@ class RankedLedgerService:
                     with self._lock:
                         self._reload_cache_locked(puuid)
 
-                if not refresh_only and not aborted and is_write_phase_allowed(self.current_phase()):
+                if not refresh_only and not has_legacy_rows and not aborted and is_write_phase_allowed(self.current_phase()):
                     completed_now = reached_end or (ranked_scanned >= target_ranked)
                     cursor = {
                         'nextBegIndex': 0 if completed_now else beg_index,
@@ -1534,6 +2329,46 @@ class RankedLedgerService:
                     self._endgame_last_at = self._clock()
                     if inserted > 0 or self._endgame_attempts >= self.endgame_max_attempts:
                         self._endgame_synced = True
+
+    def sync_recent_now(
+        self,
+        *,
+        max_games: int = 35,
+        phase: str | None = None,
+    ) -> dict[str, Any]:
+        """Run one bounded, phase-gated immediate catch-up sync (used by desktop Refresh button).
+
+        Strictly obeys zero-in-game-I/O: immediately skips if client is in `InProgress`/`GameStart`/`ChampSelect`.
+        """
+        eff_phase = phase
+        client = self._lcu_client()
+        if eff_phase is None:
+            try:
+                sess = client.fetch_gameflow_session() if _has_real_attr(client, 'fetch_gameflow_session') else None
+                if isinstance(sess, dict) and isinstance(sess.get('phase'), str) and sess['phase'].strip():
+                    eff_phase = sess['phase'].strip()
+                else:
+                    # LCU session absent -> check if current-summoner responds (idle 'None' / Lobby)
+                    summ = client.fetch_current_summoner() if _has_real_attr(client, 'fetch_current_summoner') else None
+                    if isinstance(summ, dict) and is_valid_puuid(summ.get('puuid')):
+                        eff_phase = 'None'
+                        self.set_local_puuid(str(summ['puuid']).strip())
+                    else:
+                        return {'synced': False, 'reason': 'client_unavailable', 'updated': 0}
+            except Exception:
+                return {'synced': False, 'reason': 'client_unavailable', 'updated': 0}
+
+        if not is_write_phase_allowed(eff_phase):
+            return {'synced': False, 'reason': 'in_match', 'updated': 0}
+
+        with self._lock:
+            if self._in_flight:
+                return {'synced': False, 'reason': 'busy', 'updated': 0}
+            self._current_phase = eff_phase
+            self._in_flight = True
+
+        updated = self._sync_worker(mode='refresh', max_games=max(1, int(max_games)))
+        return {'synced': True, 'reason': 'ok', 'updated': int(updated)}
 
     def on_phase_update(
         self,
@@ -1910,6 +2745,9 @@ __all__ = [
     'METRIC_FULL_GAME_FALLBACK',
     'METRIC_TIMELINE_DELTAS_14',
     'METRIC_TIMELINE_FRAMES_14',
+    'ROLE_ALGO_VERSION',
+    'SMITE_SPELL_ID',
+    'SUPPORT_ITEM_IDS',
     'RankedLedgerService',
     'RankedLedgerStore',
     'compute_lane_score_14',
@@ -1919,5 +2757,7 @@ __all__ = [
     'is_endgame_phase',
     'is_write_phase_allowed',
     'normalize_participant_lane',
+    'solve_match_roles',
+    'solve_team_roles',
     'summarize_ledger_dashboard',
 ]

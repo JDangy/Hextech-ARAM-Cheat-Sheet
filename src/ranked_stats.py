@@ -400,9 +400,18 @@ def _build_local_urllib_opener() -> urllib.request.OpenerDirector:
     )
 
 
-# Default local LCU & Live Client opener uses proven stdlib urllib.request (1-2ms loopback TLS,
-# exact Connection: close + User-Agent compatibility with Riot's embedded LCU HTTP server).
-_LOCAL_OPENER = _build_local_urllib_opener()
+def _build_local_keepalive_opener() -> _LocalHttpsKeepAliveOpener:
+    """Hardened loopback HTTPS Keep-Alive opener with urllib-aligned wire headers and automatic fallback."""
+    return _LocalHttpsKeepAliveOpener(
+        _SSL_CTX,
+        max_per_host=4,
+        fallback_opener=_build_local_urllib_opener(),
+    )
+
+
+# Default local LCU & Live Client opener uses hardened Keep-Alive pooling (v0.1.119)
+# with transparent fallback to stdlib urllib.request on fresh keep-alive protocol/400 failures.
+_LOCAL_OPENER = _build_local_keepalive_opener()
 
 
 def is_valid_puuid(value: Any) -> bool:

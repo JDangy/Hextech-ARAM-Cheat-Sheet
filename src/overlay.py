@@ -956,8 +956,9 @@ class Shower:
         if svc is None:
             from ranked_ledger import RankedLedgerService
             from ranked_stats import LocalRankedClient
-            # Isolate background ledger sync from real-time stats semaphore & backoff state.
-            client = LocalRankedClient(max_workers=1)
+            # Isolate background ledger sync from real-time stats semaphore & backoff state,
+            # while enabling CN SGP pure-ranked SUMMARY backfill with seamless LCU fallback.
+            client = LocalRankedClient(max_workers=1, sgp_enabled=True)
             svc = self.ranked_ledger = RankedLedgerService(client=client)
         return svc
 
@@ -3660,6 +3661,13 @@ def main():
                     sh.ranked_bp_final_lanes = None
             front = foreground_target()
             in_match = policy.state.get('state') in ('loading', 'waiting', 'in_game', 'death')
+            if (
+                not in_match
+                and policy.state.get('lcuPhase') in ('None', 'Lobby')
+                and now - getattr(sh, '_ranked_ledger_idle_poll_at', 0.0) >= 30.0
+            ):
+                sh._ranked_ledger_idle_poll_at = now
+                sh.sync_ranked_ledger_phase(policy.state)
             if policy.state.get('state') == 'champ_select' and now-policy.state_at <= policy.STATE_TTL:
                 target = draft_window.resolve(front, tick_started)
             else:
