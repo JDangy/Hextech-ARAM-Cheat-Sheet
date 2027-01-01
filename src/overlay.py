@@ -2397,8 +2397,7 @@ class Shower:
             self.hide_ranked_tab_timers()
             return
 
-        enemy_cids = tuple(p.get('championId') if isinstance(p, dict) else None for p in enemy_team[:5])
-        match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key, enemy_cids)
+        match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key)
         sw.sync_match(match_key, active=True)
         self._ranked_stopwatch_roster = (list(enemy_team), enemy_live_team, dock_side)
 
@@ -2409,6 +2408,9 @@ class Shower:
             live_pl,
             enemy_live_team=enemy_live_team,
             game_time=gt,
+            sticky_spells=sw.sticky_spells,
+            diag_log=log,
+            diag_seen=sw.diag_seen,
         )
 
         # Drain left/right click events from the non-activating companion window.
@@ -2686,6 +2688,7 @@ class Shower:
             live_pl,
             enemy_live_team=enemy_live_team,
             game_time=gt,
+            sticky_spells=sw.sticky_spells,
         )
         enriched_rows = sw.apply_to_rows(enemy_rows, game_time=gt, mono=mono_now)
         entries = collect_corner_stopwatch_entries(enriched_rows)

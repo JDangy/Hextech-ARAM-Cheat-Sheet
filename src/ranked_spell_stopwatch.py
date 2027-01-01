@@ -380,6 +380,59 @@ def _live_player_champion_id(row: dict[str, Any]) -> int | None:
         return None
 
 
+def _clip_diag_text(value: Any, limit: int = 48) -> str:
+    if value is None:
+        return ''
+    s = str(value).replace('\r', ' ').replace('\n', ' ').strip()
+    return s[:limit] + ('...' if len(s) > limit else '')
+
+
+def _summarize_diag_spell(raw: Any) -> str:
+    if raw is None:
+        return 'none'
+    if isinstance(raw, dict):
+        rd = _clip_diag_text(raw.get('rawDisplayName'))
+        dn = _clip_diag_text(raw.get('displayName'))
+        return f'raw={rd!r}/disp={dn!r}'
+    return _clip_diag_text(raw)
+
+
+def _resolve_slot_spell_id(
+    slot_name: str,
+    live_row: dict[str, Any] | None,
+    player: dict[str, Any],
+    cid: int | None,
+    sticky_spells: dict[tuple[int, str], int] | None,
+) -> int | None:
+    """Resolve D/F spell ID with non-short-circuiting fallback: live -> player.summonerSpells -> LCU spellId -> sticky."""
+    live_key = 'summonerSpellOne' if slot_name == 'D' else 'summonerSpellTwo'
+    lcu_key = 'spell1Id' if slot_name == 'D' else 'spell2Id'
+
+    candidates: list[Any] = []
+    if isinstance(live_row, dict):
+        lsp = live_row.get('summonerSpells')
+        if isinstance(lsp, dict) and live_key in lsp:
+            candidates.append(lsp.get(live_key))
+    psp = player.get('summonerSpells')
+    if isinstance(psp, dict) and live_key in psp:
+        candidates.append(psp.get(live_key))
+    if lcu_key in player:
+        candidates.append(player.get(lcu_key))
+
+    for cand in candidates:
+        sid = parse_summoner_spell_id(cand)
+        if sid is not None:
+            if sticky_spells is not None and cid is not None:
+                sticky_spells[(cid, slot_name)] = sid
+            return sid
+
+    if sticky_spells is not None and cid is not None:
+        cached = sticky_spells.get((cid, slot_name))
+        if isinstance(cached, int) and cached in STANDARD_SUMMONER_SPELLS:
+            return cached
+    return None
+
+
 def build_enemy_stopwatch_rows(
     enemy_team: list[dict[str, Any]],
     live_playerlist: list[dict[str, Any]] | None = None,
@@ -387,8 +440,13 @@ def build_enemy_stopwatch_rows(
     enemy_live_team: str | None = None,
     game_time: float | None = None,
     snapshot: dict[str, Any] | None = None,
+    sticky_spells: dict[tuple[int, str], int] | None = None,
+    diag_log: Any = None,
+    diag_seen: set[tuple[Any, ...]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build 5 row specs aligned 1:1 with the enemy team rows in `render_tab_ranked_board`."""
+    from ranked_counter_data import normalize_lane
+
     raw_team = list(enemy_team or ())[:5]
     valid_team = [p for p in raw_team if isinstance(p, dict)]
     if len(valid_team) >= 2 or any(p is None for p in raw_team):
@@ -397,18 +455,32 @@ def build_enemy_stopwatch_rows(
     else:
         aligned_team = [valid_team[0] if valid_team else None, None, None, None, None]
 
-    live_by_cid: dict[int, dict[str, Any]] = {}
+    # 3-tier 2999 lookup: (enemy_live_team, championId) -> (enemy_live_team, unique canonical_position) -> cross-team unique championId.
+    live_by_team_cid: dict[int, dict[str, Any]] = {}
+    live_by_team_pos_raw: dict[str, list[dict[str, Any]]] = {}
+    live_by_any_cid_raw: dict[int, list[dict[str, Any]]] = {}
     target_team = str(enemy_live_team or '').upper()
     if isinstance(live_playerlist, list):
         for prow in live_playerlist:
             if not isinstance(prow, dict):
                 continue
             pteam = str(prow.get('team') or '').upper()
+            cid = _live_player_champion_id(prow)
+            if cid is not None:
+                live_by_any_cid_raw.setdefault(cid, []).append(prow)
             if target_team and pteam and pteam != target_team:
                 continue
-            cid = _live_player_champion_id(prow)
-            if cid is not None and cid not in live_by_cid:
-                live_by_cid[cid] = prow
+            if cid is not None and cid not in live_by_team_cid:
+                live_by_team_cid[cid] = prow
+            pos_live = normalize_lane(prow.get('position'))
+            if pos_live:
+                live_by_team_pos_raw.setdefault(pos_live, []).append(prow)
+    live_by_team_pos: dict[str, dict[str, Any]] = {
+        pos: items[0] for pos, items in live_by_team_pos_raw.items() if len(items) == 1
+    }
+    live_by_unique_cid: dict[int, dict[str, Any]] = {
+        c_id: items[0] for c_id, items in live_by_any_cid_raw.items() if len(items) == 1
+    }
 
     rows: list[dict[str, Any]] = []
     for row_idx in range(5):
@@ -430,7 +502,12 @@ def build_enemy_stopwatch_rows(
             continue
 
         cid = _positive_int(player.get('championId'))
-        live_row = live_by_cid.get(cid) if cid is not None else None
+        player_pos = normalize_lane(player.get('position'))
+        live_row = live_by_team_cid.get(cid) if cid is not None else None
+        if live_row is None and player_pos is not None:
+            live_row = live_by_team_pos.get(player_pos)
+        if live_row is None and cid is not None:
+            live_row = live_by_unique_cid.get(cid)
         if live_row is None and isinstance(player.get('livePlayer'), dict):
             live_row = player['livePlayer']
 
@@ -445,21 +522,37 @@ def build_enemy_stopwatch_rows(
             items = player.get('items')
         haste = compute_player_item_haste(items, snapshot=snapshot)
 
-        # Summoner spells D / F
-        spells_obj = (live_row or {}).get('summonerSpells')
-        if not isinstance(spells_obj, dict):
-            spells_obj = player.get('summonerSpells') if isinstance(player.get('summonerSpells'), dict) else {}
-        d_raw = spells_obj.get('summonerSpellOne') if isinstance(spells_obj, dict) else None
-        f_raw = spells_obj.get('summonerSpellTwo') if isinstance(spells_obj, dict) else None
-        if d_raw is None and 'spell1Id' in player:
-            d_raw = player.get('spell1Id')
-        if f_raw is None and 'spell2Id' in player:
-            f_raw = player.get('spell2Id')
-
-        d_id = parse_summoner_spell_id(d_raw)
-        f_id = parse_summoner_spell_id(f_raw)
+        # Summoner spells D / F (non-short-circuiting multi-source + per-match sticky cache)
+        d_id = _resolve_slot_spell_id('D', live_row, player, cid, sticky_spells)
+        f_id = _resolve_slot_spell_id('F', live_row, player, cid, sticky_spells)
         d_cd = summoner_effective_cooldown(d_id, game_time=game_time, summoner_haste=haste['summonerHaste'])
         f_cd = summoner_effective_cooldown(f_id, game_time=game_time, summoner_haste=haste['summonerHaste'])
+
+        # Rate-limited, strictly sanitized diagnostic log (zero riotId / summonerName / puuid)
+        if (
+            callable(diag_log)
+            and isinstance(live_playerlist, list)
+            and live_playerlist
+            and (live_row is None or d_id is None or f_id is None)
+        ):
+            diag_key = (cid, player_pos, live_row is not None, d_id is None, f_id is None)
+            if diag_seen is None or diag_key not in diag_seen:
+                if diag_seen is not None:
+                    diag_seen.add(diag_key)
+                l_spells = live_row.get('summonerSpells') if isinstance(live_row, dict) else None
+                spell_keys = sorted(str(k) for k in l_spells.keys()) if isinstance(l_spells, dict) else []
+                d_diag = _summarize_diag_spell(l_spells.get('summonerSpellOne') if isinstance(l_spells, dict) else None)
+                f_diag = _summarize_diag_spell(l_spells.get('summonerSpellTwo') if isinstance(l_spells, dict) else None)
+                raw_cn = _clip_diag_text(live_row.get('rawChampionName')) if isinstance(live_row, dict) else ''
+                disp_cn = _clip_diag_text(live_row.get('championName')) if isinstance(live_row, dict) else ''
+                try:
+                    diag_log(
+                        f'秒表技能诊断：cid={cid} pos={player_pos} live_hit={live_row is not None} '
+                        f'rawChampionName={raw_cn!r} championName={disp_cn!r} '
+                        f'spell_keys={spell_keys} D=({d_id}:{d_diag}) F=({f_id}:{f_diag})'
+                    )
+                except Exception:
+                    pass
 
         d_slot = {
             'slot': 'D',
@@ -516,11 +609,23 @@ class RankedSpellStopwatch:
         self.click_delay_seconds = max(0.0, float(click_delay_seconds))
         self._match_key: Any = None
         self._timers: dict[tuple[int, str], dict[str, float]] = {}
+        self._sticky_spells: dict[tuple[int, str], int] = {}
+        self._diag_logged: set[tuple[Any, ...]] = set()
         self._anchor_game_time: float | None = None
         self._anchor_mono: float | None = None
 
+    @property
+    def sticky_spells(self) -> dict[tuple[int, str], int]:
+        return self._sticky_spells
+
+    @property
+    def diag_seen(self) -> set[tuple[Any, ...]]:
+        return self._diag_logged
+
     def clear(self) -> None:
         self._timers.clear()
+        self._sticky_spells.clear()
+        self._diag_logged.clear()
         self._anchor_game_time = None
         self._anchor_mono = None
 

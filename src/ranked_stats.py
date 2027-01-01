@@ -1846,6 +1846,30 @@ def extract_gameflow_players(
     meta = queue_metadata(session)
     game_data = session.get('gameData') if isinstance(session, dict) and isinstance(session.get('gameData'), dict) else {}
 
+    # Index LCU gameData.playerChampionSelections by puuid -> summonerInternalName -> unique championId
+    # so authoritative spell1Id / spell2Id are always populated even when teamOne/teamTwo omits them.
+    sel_by_puuid: dict[str, dict[str, Any]] = {}
+    sel_by_internal: dict[str, dict[str, Any]] = {}
+    sel_by_cid_raw: dict[int, list[dict[str, Any]]] = {}
+    raw_selections = game_data.get('playerChampionSelections')
+    if isinstance(raw_selections, list):
+        for sel in raw_selections:
+            if not isinstance(sel, dict):
+                continue
+            sp = sel.get('puuid')
+            if is_valid_puuid(sp):
+                sel_by_puuid[sp.strip().lower()] = sel
+            for ikey in ('summonerInternalName', 'summonerName'):
+                sval = sel.get(ikey)
+                if isinstance(sval, str) and sval.strip():
+                    sel_by_internal.setdefault(sval.strip().lower(), sel)
+            scid = _positive_int(sel.get('championId'))
+            if scid is not None:
+                sel_by_cid_raw.setdefault(scid, []).append(sel)
+    sel_by_unique_cid: dict[int, dict[str, Any]] = {
+        cid_k: items[0] for cid_k, items in sel_by_cid_raw.items() if len(items) == 1
+    }
+
     # Index liveclientdata/playerlist by riotId/summonerName, (team, championId), and (team, position).
     live_entries: list[dict[str, Any]] = []
     live_by_riot: dict[str, int] = {}
@@ -1944,6 +1968,23 @@ def extract_gameflow_players(
             position = live_pos or gf_pos
             s1 = _positive_int(member.get('spell1Id'))
             s2 = _positive_int(member.get('spell2Id'))
+            if s1 is None or s2 is None:
+                sel_match: dict[str, Any] | None = None
+                if puuid and puuid.strip().lower() in sel_by_puuid:
+                    sel_match = sel_by_puuid[puuid.strip().lower()]
+                if sel_match is None:
+                    for ikey in ('summonerInternalName', 'summonerName'):
+                        sval = member.get(ikey)
+                        if isinstance(sval, str) and sval.strip() and sval.strip().lower() in sel_by_internal:
+                            sel_match = sel_by_internal[sval.strip().lower()]
+                            break
+                if sel_match is None and champ_id is not None:
+                    sel_match = sel_by_unique_cid.get(champ_id)
+                if isinstance(sel_match, dict):
+                    if s1 is None:
+                        s1 = _positive_int(sel_match.get('spell1Id'))
+                    if s2 is None:
+                        s2 = _positive_int(sel_match.get('spell2Id'))
             live_spells = live_match.get('summonerSpells') if isinstance(live_match, dict) and isinstance(live_match.get('summonerSpells'), dict) else None
             row_entry: dict[str, Any] = {
                 'slot': idx,
@@ -2008,6 +2049,14 @@ def extract_gameflow_players(
                 }
                 if l_spells is not None:
                     sup_row['summonerSpells'] = l_spells
+                sel_sup = sel_by_unique_cid.get(lcid)
+                if isinstance(sel_sup, dict):
+                    sup_s1 = _positive_int(sel_sup.get('spell1Id'))
+                    sup_s2 = _positive_int(sel_sup.get('spell2Id'))
+                    if sup_s1 is not None:
+                        sup_row['spell1Id'] = sup_s1
+                    if sup_s2 is not None:
+                        sup_row['spell2Id'] = sup_s2
                 target_rows.append(sup_row)
 
     return {
@@ -2240,6 +2289,7 @@ class LocalRankedClient:
         self._backoff_until: float = 0.0
         self._consecutive_429: int = 0
         self._consecutive_timeouts: int = 0
+        self._last_live_playerlist: list[dict[str, Any]] | None = None
 
     def _get_batch_pool(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -3095,6 +3145,9 @@ class LocalRankedClient:
                 refreshed['itemGold'] = row['itemGold']
             if 'itemCount' in row and 'itemCount' not in refreshed:
                 refreshed['itemCount'] = row['itemCount']
+            for spell_key in ('spell1Id', 'spell2Id', 'summonerSpells'):
+                if row.get(spell_key) is not None and spell_key not in refreshed:
+                    refreshed[spell_key] = row[spell_key]
             return refreshed
 
         pool = self._get_batch_pool()
@@ -3263,6 +3316,8 @@ class LocalRankedClient:
         """Query all 10 players during Loading / InProgress (including Solo/Duo 420)."""
         session = gameflow_session if gameflow_session is not None else self.fetch_gameflow_session()
         live = live_playerlist if live_playerlist is not None else self.fetch_live_playerlist()
+        if isinstance(live, list) and live:
+            self._last_live_playerlist = list(live)
         extracted = extract_gameflow_players(
             session,
             live_playerlist=live,
@@ -3406,6 +3461,8 @@ class RankedStatsService:
             self._live_playerlist = None
             self._live_item_gold = None
             self._live_fetched_at = 0.0
+        if hasattr(self.client, '_last_live_playerlist'):
+            self.client._last_live_playerlist = None
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -3444,12 +3501,14 @@ class RankedStatsService:
             gold_summary = None
             try:
                 playerlist = self.client.fetch_live_playerlist()
-                if playerlist:
-                    from ranked_insights import compute_live_teams_item_gold
-                    gold_summary = compute_live_teams_item_gold(playerlist)
             except Exception:
                 playerlist = None
-                gold_summary = None
+            if playerlist:
+                try:
+                    from ranked_insights import compute_live_teams_item_gold
+                    gold_summary = compute_live_teams_item_gold(playerlist)
+                except Exception:
+                    gold_summary = None
             with self._lock:
                 if gen != self._generation:
                     return
@@ -3495,6 +3554,8 @@ class RankedStatsService:
                 self._live_playerlist = None
                 self._live_item_gold = None
                 self._live_fetched_at = 0.0
+                if hasattr(self.client, '_last_live_playerlist'):
+                    self.client._last_live_playerlist = None
             if anonymous is True:
                 self._active_key = key
                 self._snapshot = {'phase': 'champ_select', 'queueId': queue_id, 'anonymous': True, 'allies': []}
@@ -3627,6 +3688,14 @@ class RankedStatsService:
                         self._retry_count = 0
                     self._active_key = key
                     self._snapshot = data
+                    live_from_match = getattr(self.client, '_last_live_playerlist', None)
+                    if (
+                        not is_retry
+                        and isinstance(live_from_match, list)
+                        and live_from_match
+                        and (self._live_playerlist is None or self._live_fetched_at == 0.0)
+                    ):
+                        self._live_playerlist = list(live_from_match)
                     if self._live_item_gold is None and isinstance(data.get('itemGold'), dict):
                         self._live_item_gold = data['itemGold']
                     if _snapshot_pending_count(data) > 0 and self._retry_count < len(self._retry_delays):

@@ -360,5 +360,286 @@ class StopwatchDockingLayoutAndIntegrationTests(unittest.TestCase):
             self.assertIsNone(ctrl.ingame_tab_timers)
 
 
+class StopwatchEmptySlotHardeningV121Tests(unittest.TestCase):
+    """Regression suite for v0.1.121 fixes eliminating all 3 D+F empty-slot root causes."""
+
+    def test_lcu_player_champion_selections_three_tier_fallback_and_hidden_player(self):
+        import ranked_stats as rs
+
+        puuid_a = '11111111-1111-1111-1111-111111111111'
+        session = {
+            'gameData': {
+                'queue': {'id': 420, 'mapId': 11, 'gameMode': 'CLASSIC'},
+                'playerChampionSelections': [
+                    # Tier 1: match by puuid (case-insensitive)
+                    {'puuid': puuid_a.upper(), 'championId': 266, 'spell1Id': 4, 'spell2Id': 12},
+                    # Tier 2: match by summonerInternalName
+                    {'summonerInternalName': 'InternalMid', 'championId': 103, 'spell1Id': 4, 'spell2Id': 14},
+                    # Tier 3: hidden player with no puuid / internalName -> match by unique championId
+                    {'championId': 147, 'spell1Id': 4, 'spell2Id': 3},
+                ],
+                'teamOne': [
+                    {'puuid': puuid_a, 'championId': 266, 'selectedPosition': 'TOP'},
+                    {'puuid': None, 'summonerInternalName': 'internalmid', 'championId': 103, 'selectedPosition': 'MIDDLE'},
+                ],
+                'teamTwo': [
+                    # Hidden streamer-mode Seraphine (no puuid, no summonerInternalName, no direct spell1Id/spell2Id)
+                    {'puuid': None, 'championId': 147, 'selectedPosition': 'UTILITY'},
+                ],
+            },
+        }
+        extracted = rs.extract_gameflow_players(session, live_playerlist=None)
+        by_cid = {p['championId']: p for p in extracted['players']}
+        self.assertEqual((by_cid[266].get('spell1Id'), by_cid[266].get('spell2Id')), (4, 12))
+        self.assertEqual((by_cid[103].get('spell1Id'), by_cid[103].get('spell2Id')), (4, 14))
+        self.assertEqual((by_cid[147].get('spell1Id'), by_cid[147].get('spell2Id')), (4, 3))
+
+    def test_retry_pending_rows_preserves_spell_fields(self):
+        import ranked_stats as rs
+
+        class _StubClient(rs.LocalRankedClient):
+            def query_player(self, **kw):
+                return rs.hidden_player_stats(
+                    puuid=kw['puuid'],
+                    champion_id=kw['champion_id'],
+                    slot=kw['slot'],
+                    side=kw['side'],
+                    position=kw['position'],
+                )
+
+        cli = _StubClient(port_token_fn=lambda: ('1', 't'), jitter_range=(0.0, 0.0))
+        live_sp = {
+            'summonerSpellOne': {'rawDisplayName': 'GeneratedTip_SummonerSpell_SummonerFlash_DisplayName', 'displayName': '闪现'},
+            'summonerSpellTwo': {'rawDisplayName': 'GeneratedTip_SummonerSpell_SummonerTeleport_DisplayName', 'displayName': '传送'},
+        }
+        rows_in = [{
+            'status': 'ok',
+            'puuid': '22222222-2222-2222-2222-222222222222',
+            'championId': 266,
+            'slot': 0,
+            'side': 'teamTwo',
+            'position': 'top',
+            'historyPending': True,
+            'spell1Id': 4,
+            'spell2Id': 12,
+            'summonerSpells': live_sp,
+        }]
+        refreshed, _ = cli._retry_pending_rows(rows_in, queue_id=420)
+        self.assertEqual(refreshed[0].get('spell1Id'), 4)
+        self.assertEqual(refreshed[0].get('spell2Id'), 12)
+        self.assertEqual(refreshed[0].get('summonerSpells'), live_sp)
+
+    def test_query_match_syncs_live_playerlist_and_gold_error_does_not_clear_live_pl(self):
+        from unittest.mock import patch
+        import ranked_stats as rs
+
+        fake_live = [{
+            'team': 'CHAOS', 'position': 'TOP', 'level': 8,
+            'rawChampionName': 'game_character_displayname_Aatrox', 'championName': '暗裔剑魔',
+            'items': [],
+            'summonerSpells': {
+                'summonerSpellOne': {'rawDisplayName': 'SummonerFlash', 'displayName': '闪现'},
+                'summonerSpellTwo': {'rawDisplayName': 'SummonerTeleport', 'displayName': '传送'},
+            },
+        }]
+
+        class _LiveSyncClient(rs.LocalRankedClient):
+            def fetch_gameflow_session(self):
+                return {
+                    'gameData': {
+                        'queue': {'id': 420, 'mapId': 11, 'gameMode': 'CLASSIC'},
+                        'teamOne': [{'championId': 122, 'selectedPosition': 'TOP'}],
+                        'teamTwo': [{'championId': 266, 'selectedPosition': 'TOP'}],
+                    },
+                }
+
+            def fetch_live_playerlist(self):
+                return list(fake_live)
+
+        now_box = [100.0]
+        cli = _LiveSyncClient(port_token_fn=lambda: ('1', 't'), jitter_range=(0.0, 0.0), clock=lambda: now_box[0])
+        svc = rs.RankedStatsService(cli, clock=lambda: now_box[0])
+        try:
+            svc.request_match(('hwnd', 420, 122, 'CLASSIC', False), self_champion_id=122, min_interval=0.0)
+            svc._executor.shutdown(wait=True)
+            self.assertEqual(svc.current_live_playerlist(), fake_live)
+
+            # Reset live_playerlist, then force compute_live_teams_item_gold to raise -> live_playerlist must STILL persist!
+            svc._live_playerlist = None
+            svc._live_fetched_at = 0.0
+            with patch('ranked_insights.compute_live_teams_item_gold', side_effect=RuntimeError('boom')):
+                svc.request_live_item_gold(min_interval=0.0)
+                svc._live_executor.shutdown(wait=True)
+            self.assertEqual(svc.current_live_playerlist(), fake_live)
+        finally:
+            svc.close()
+
+    def test_champion_key_handles_cn_titles_slash_paths_double_casing_and_aliases(self):
+        from unittest.mock import patch
+        import game_states as gs
+
+        sample_champs = {
+            'Aatrox': {'zh': '亚托克斯', 'id': 266},
+            'Seraphine': {'zh': '萨勒芬妮', 'id': 147},
+            'MonkeyKing': {'zh': '孙悟空', 'id': 62},
+            'Renata': {'zh': '烈娜塔 · 戈拉斯克', 'id': 888},
+            'Nunu': {'zh': '努努和威朗普', 'id': 20},
+            # Simulate _refresh_champions double-casing keys for same ID!
+            'FiddleSticks': {'zh': '费德提克', 'id': 9},
+            'Fiddlesticks': {'zh': '费德提克', 'id': 9},
+            'KaiSa': {'zh': '卡莎', 'id': 145},
+            'Kaisa': {'zh': '卡莎', 'id': 145},
+            'LeBlanc': {'zh': '乐芙兰', 'id': 7},
+            'Leblanc': {'zh': '乐芙兰', 'id': 7},
+        }
+        sample_titles = {266: '暗裔剑魔', 147: '星籁歌姬', 62: '齐天大圣'}
+        sample_zh2id = {v['zh']: v for v in sample_champs.values()}
+
+        with (
+            patch.object(gs, '_refresh_champions', lambda: None),
+            patch.object(gs, 'CHAMPS', sample_champs),
+            patch.object(gs, 'ZH2ID', sample_zh2id),
+            patch.object(gs, '_load_champion_titles_map', return_value=sample_titles),
+        ):
+            # Seraphine & Aatrox with missing rawChampionName + CN titles
+            self.assertEqual(gs._champion_key({'rawChampionName': '', 'championName': '暗裔剑魔'})[2], 266)
+            self.assertEqual(gs._champion_key({'rawChampionName': '', 'championName': '星籁歌姬'})[2], 147)
+            # Slash-separated Characters/<Name>
+            self.assertEqual(gs._champion_key({'rawChampionName': 'Characters/Aatrox', 'championName': '暗裔剑魔'})[2], 266)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'Characters/Seraphine', 'championName': '星籁歌姬'})[2], 147)
+            # Mixed-case double-key collision (previously returned None when len(matches) == 2!)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_KAISA'})[2], 145)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_leblanc'})[2], 7)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_fiddlesticks'})[2], 9)
+            # Special English aliases
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_Wukong'})[2], 62)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_RenataGlasc'})[2], 888)
+            self.assertEqual(gs._champion_key({'rawChampionName': 'game_character_displayname_NunuWillump'})[2], 20)
+
+    def test_seraphine_aatrox_position_fallback_non_short_circuit_sticky_and_sanitized_diag(self):
+        from unittest.mock import patch
+        import game_states as gs
+
+        sw = rsw.RankedSpellStopwatch()
+        sw.sync_match(('hwnd-1', 420, 122, 'teamTwo'), active=True)
+
+        enemy_team = [
+            {'championId': 266, 'position': 'top', 'spell1Id': 4, 'spell2Id': 12},
+            {'championId': 147, 'position': 'utility'},
+        ]
+        # Scenario 1: _champion_key fails completely for Seraphine, yet (team, position='UTILITY') matches!
+        # Meanwhile Aatrox has empty summonerSpells={} in 2999 -> must NOT short-circuit LCU spell1Id/spell2Id!
+        live_pl_1 = [
+            {
+                'team': 'CHAOS', 'position': 'TOP', 'level': 10,
+                'rawChampionName': 'Characters/Aatrox', 'championName': '暗裔剑魔',
+                'riotId': 'SecretTop#CN1', 'summonerName': 'SecretTop',
+                'summonerSpells': {},  # Empty dict must fall back to LCU spell1Id=4 / spell2Id=12
+                'items': [],
+            },
+            {
+                'team': 'CHAOS', 'position': 'UTILITY', 'level': 8,
+                'rawChampionName': 'UNKNOWN_BLOB', 'championName': '未知称号',
+                'riotId': 'SecretSup#CN1', 'summonerName': 'SecretSup',
+                'summonerSpells': {
+                    'summonerSpellOne': {'rawDisplayName': 'GeneratedTip_SummonerSpell_SummonerFlash_DisplayName', 'displayName': '闪现'},
+                    'summonerSpellTwo': {'rawDisplayName': 'GeneratedTip_SummonerSpell_SummonerExhaust_DisplayName', 'displayName': '虚弱'},
+                },
+                'items': [],
+            },
+        ]
+        with patch.object(gs, '_champion_key', return_value=(None, None, None)):
+            rows1 = rsw.build_enemy_stopwatch_rows(
+                enemy_team, live_pl_1, enemy_live_team='CHAOS', game_time=700.0,
+                sticky_spells=sw.sticky_spells,
+            )
+        by_cid1 = {r['championId']: r for r in rows1 if r['championId']}
+        # Aatrox resolved via (team, position) + LCU fallback without short-circuit
+        self.assertEqual((by_cid1[266]['slots']['D']['spellId'], by_cid1[266]['slots']['F']['spellId']), (4, 12))
+        self.assertTrue(by_cid1[266]['slots']['D']['clickable'] and by_cid1[266]['slots']['F']['clickable'])
+        # Seraphine resolved via (team, position) despite broken champion name, and cached into sticky_spells
+        self.assertEqual((by_cid1[147]['slots']['D']['spellId'], by_cid1[147]['slots']['F']['spellId']), (4, 3))
+        self.assertTrue(by_cid1[147]['slots']['D']['clickable'] and by_cid1[147]['slots']['F']['clickable'])
+
+        # Scenario 2: Seraphine swaps to Unsealed Spellbook Clarity (SummonerMana) and transient empty Flash ->
+        # sticky cache keeps both D and F clickable instead of going blank!
+        live_pl_2 = [
+            {
+                'team': 'CHAOS', 'position': 'UTILITY', 'level': 9,
+                'rawChampionName': 'UNKNOWN_BLOB', 'championName': '未知称号',
+                'riotId': 'SecretSup#CN1', 'summonerName': 'SecretSup',
+                'summonerSpells': {
+                    'summonerSpellOne': {'rawDisplayName': '', 'displayName': ''},
+                    'summonerSpellTwo': {'rawDisplayName': 'GeneratedTip_SummonerSpell_SummonerMana_DisplayName', 'displayName': '清晰术'},
+                },
+                'items': [],
+            },
+        ]
+        with patch.object(gs, '_champion_key', return_value=(None, None, None)):
+            rows2 = rsw.build_enemy_stopwatch_rows(
+                enemy_team, live_pl_2, enemy_live_team='CHAOS', game_time=710.0,
+                sticky_spells=sw.sticky_spells,
+            )
+        by_cid2 = {r['championId']: r for r in rows2 if r['championId']}
+        self.assertEqual((by_cid2[147]['slots']['D']['spellId'], by_cid2[147]['slots']['F']['spellId']), (4, 3))
+        self.assertTrue(by_cid2[147]['slots']['D']['clickable'] and by_cid2[147]['slots']['F']['clickable'])
+
+        # Scenario 3: Match switch clears sticky_spells and diag_seen
+        sw.sync_match(('hwnd-2', 420, 122, 'teamTwo'), active=True)
+        self.assertEqual(sw.sticky_spells, {})
+        self.assertEqual(sw.diag_seen, set())
+
+        # Scenario 4: Rate-limited sanitized diagnostic log leaks ZERO riotId / summonerName / puuid
+        logs: list[str] = []
+        enemy_no_lcu = [{'championId': 147, 'position': 'utility', 'puuid': '99999999-9999-9999-9999-999999999999'}]
+        bad_live = [{
+            'team': 'CHAOS', 'position': 'UTILITY', 'level': 8,
+            'rawChampionName': 'WeirdRaw_147', 'championName': '神秘英雄',
+            'riotId': 'DoNotLeakMe#CN1', 'summonerName': 'SecretPlayerName',
+            'summonerSpells': {'summonerSpellOne': {'rawDisplayName': 'UnknownSpellKey', 'displayName': '未知'}},
+        }]
+        with patch.object(gs, '_champion_key', return_value=(None, None, None)):
+            for _ in range(3):
+                rsw.build_enemy_stopwatch_rows(
+                    enemy_no_lcu, bad_live, enemy_live_team='CHAOS', game_time=720.0,
+                    sticky_spells=sw.sticky_spells, diag_log=logs.append, diag_seen=sw.diag_seen,
+                )
+        self.assertEqual(len(logs), 1, 'Diagnostic log must be strictly rate-limited to 1 line per match/hero')
+        self.assertIn('cid=147', logs[0])
+        self.assertIn('WeirdRaw_147', logs[0])
+        self.assertNotIn('DoNotLeakMe', logs[0])
+        self.assertNotIn('SecretPlayerName', logs[0])
+        self.assertNotIn('99999999-9999-9999-9999-999999999999', logs[0])
+
+    def test_short_ult_visual_distinction_and_match_key_without_enemy_cids(self):
+        # Verify short-ult R slot renders distinct cool-slate pixels vs empty D/F slot
+        row_short = {
+            'rowIndex': 0, 'championId': 126, 'level': 11,
+            'slots': {
+                'D': {'slot': 'D', 'spellId': None, 'status': 'empty', 'clickable': False, 'effectiveCd': None, 'disabledLabel': '—'},
+                'F': {'slot': 'F', 'spellId': 4, 'status': 'ready', 'clickable': True, 'effectiveCd': 300, 'disabledLabel': ''},
+                'R': {'slot': 'R', 'spellId': None, 'status': 'disabled_short_ult', 'clickable': False, 'effectiveCd': None, 'disabledLabel': '—'},
+            },
+        }
+        rendered = rsv.render_tab_stopwatch_strip([row_short], 1920, 1080)
+        self.assertIsNotNone(rendered)
+        img, _, hotspots = rendered
+        self.assertIn('timer:0:F', hotspots)
+        self.assertNotIn('timer:0:D', hotspots)
+        self.assertNotIn('timer:0:R', hotspots)
+        # Compare D-box (empty —) vs R-box (short-ult 短R): must be visually distinct
+        fl, ft, fr, fb = hotspots['timer:0:F']
+        btn_w = fr - fl
+        # R sits right of F, D sits left of F
+        d_crop = img.crop((fl - btn_w - 3, ft, fl - 3, fb)).tobytes()
+        r_crop = img.crop((fr + 3, ft, fr + 3 + btn_w, fb)).tobytes()
+        self.assertNotEqual(d_crop, r_crop)
+
+        # Verify overlay.py match_key does not depend on dynamic enemy_cids
+        overlay_src = (ROOT / 'src' / 'overlay.py').read_text(encoding='utf-8')
+        self.assertIn("match_key = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), enemy_key)", overlay_src)
+        self.assertNotIn('enemy_cids)', overlay_src)
+
+
 if __name__ == '__main__':
     unittest.main()

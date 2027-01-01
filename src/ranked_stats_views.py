@@ -2681,14 +2681,25 @@ def render_tab_stopwatch_strip(
                 hotspots[action_name] = (bx, by, bx + btn_sz, by + btn_sz)
 
             if not clickable:
-                draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1),
-                               fill=(8, 14, 24, 214), outline=(74, 78, 86, 165), width=1)
-                lbl = str(spec.get('disabledLabel') or '—')
-                if lbl:
+                is_short_ult = (slot_name == 'R' and spec.get('status') == 'disabled_short_ult')
+                if is_short_ult:
+                    # Distinct cool-slate micro-badge (`短R`) so deliberate short-CD/form-swap ults
+                    # never visually look like an empty/missing `—` summoner-spell slot.
+                    draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1),
+                                   fill=(12, 21, 34, 218), outline=(92, 108, 126, 180), width=1)
                     hx.draw_mixed_text(
-                        draw, bx + btn_sz / 2.0, by + btn_sz / 2.0, lbl, dim_font_sz,
-                        (142, 146, 154, 210), bold=False, align='center',
+                        draw, bx + btn_sz / 2.0, by + btn_sz / 2.0, '短R', dim_font_sz,
+                        (166, 182, 198, 224), bold=False, numeric_ascii=True, align='center',
                     )
+                else:
+                    draw.rectangle((bx, by, bx + btn_sz - 1, by + btn_sz - 1),
+                                   fill=(8, 14, 24, 214), outline=(74, 78, 86, 165), width=1)
+                    lbl = str(spec.get('disabledLabel') or '—')
+                    if lbl:
+                        hx.draw_mixed_text(
+                            draw, bx + btn_sz / 2.0, by + btn_sz / 2.0, lbl, dim_font_sz,
+                            (142, 146, 154, 210), bold=False, align='center',
+                        )
                 continue
 
             if slot_name in ('D', 'F'):

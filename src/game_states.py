@@ -35,6 +35,41 @@ from league_draft_log import DraftLog
 URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
 OFFLINE, IN_GAME, DEATH = 'offline', 'in_game', 'death'
 _HERE = os.path.dirname(os.path.abspath(__file__))
+def _load_champion_titles_map():
+    """Return `{cid_int: title_zh}` from bundled `champion-titles.json` without raising."""
+    try:
+        from champion_titles import _titles
+        raw = _titles()
+        if isinstance(raw, dict) and raw:
+            return {int(k): v for k, v in raw.items() if str(k).isdigit() and isinstance(v, str) and v.strip()}
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(_HERE, '..', 'data', 'champion-titles.json'), encoding='utf-8-sig') as _tf:
+            raw = json.load(_tf)
+        if isinstance(raw, dict):
+            return {int(k): v.strip() for k, v in raw.items() if str(k).isdigit() and isinstance(v, str) and v.strip()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _merge_champion_titles_into_zh2id(champs, zh2id):
+    """Populate CN champion titles (e.g. '暗裔剑魔' -> 266, '星籁歌姬' -> 147) into ZH2ID without overwriting short names."""
+    titles = _load_champion_titles_map()
+    if not titles:
+        return zh2id
+    by_id = {
+        meta['id']: meta
+        for meta in (champs or {}).values()
+        if isinstance(meta, dict) and type(meta.get('id')) is int and meta['id'] > 0
+    }
+    for cid, title in titles.items():
+        if title not in zh2id:
+            zh2id[title] = by_id.get(cid, {'zh': title, 'id': cid})
+    return zh2id
+
+
 try:
     with open(os.path.join(_HERE, '..', 'data', 'champion-names.json'), encoding='utf-8') as _f:
         CHAMPS = json.load(_f)          # 英文名 -> {zh, id}
@@ -42,6 +77,7 @@ try:
 except OSError:
     CHAMPS = {}
     ZH2ID = {}      # 中文名 -> {zh, id}，客户端本地化 championName 用
+_merge_champion_titles_into_zh2id(CHAMPS, ZH2ID)
 
 _bundled_champs = CHAMPS
 _champ_revision = None
@@ -70,6 +106,7 @@ def _refresh_champions():
                 updated[alias] = entry
         CHAMPS = updated
         ZH2ID = {row['zh']: row for row in updated.values()}
+        _merge_champion_titles_into_zh2id(CHAMPS, ZH2ID)
     _champ_revision = revision
 
 
@@ -1286,39 +1323,72 @@ def _ranked_champion_fallback(en, cn):
     return None
 
 
+_CHAMPION_ALIAS_CANONICAL = {
+    'wukong': 'monkeyking',
+    'renataglasc': 'renata',
+    'nunuwillump': 'nunu',
+    'nunuandwillump': 'nunu',
+}
+
+
 def _champion_key(me):
     """把玩家身上的英雄字段解析成 (英文键, 中文名, id)。
 
-    客户端本地化时 championName 是「斯莫德」这种中文，rawChampionName 才是
-    `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
+    客户端本地化时 championName 是「斯莫德」或称号「暗裔剑魔」，rawChampionName 才是
+    `game_character_displayname_Smolder`（或 `Characters/Aatrox`）；先用后者做英文键，
+    再用中文短名与 `champion-titles.json` 称号反查兜底。
     """
     _refresh_champions()
     raw = (me or {}).get('rawChampionName') or ''
-    en = raw.split('_')[-1] if raw else ''
+    en = re.split(r'[_/\\]+', raw.strip())[-1] if isinstance(raw, str) and raw.strip() else ''
     if en in CHAMPS:
         return en, CHAMPS[en]['zh'], CHAMPS[en]['id']
+
     def alias(value):
-        return re.sub(r'[^a-z0-9]', '', value.casefold())
+        norm = re.sub(r'[^a-z0-9]', '', value.casefold())
+        return _CHAMPION_ALIAS_CANONICAL.get(norm, norm)
+
+    def _match_champs_unique_id(text):
+        norm = alias(text)
+        if not norm:
+            return None
+        matches = [(key, value) for key, value in CHAMPS.items() if alias(key) == norm]
+        if not matches:
+            return None
+        unique_ids = {meta.get('id') for _, meta in matches if isinstance(meta, dict) and meta.get('id') is not None}
+        if len(unique_ids) == 1:
+            key, meta = matches[0]
+            return key, meta['zh'], meta['id']
+        return None
+
     if en:
-        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(en)]
-        if len(matches)==1:
-            key,meta=matches[0]
-            return key,meta['zh'],meta['id']
-    cn = (me or {}).get('championName') or ''
+        hit = _match_champs_unique_id(en)
+        if hit is not None:
+            return hit
+    cn = ((me or {}).get('championName') or '').strip()
     if cn in CHAMPS:                       # 英文客户端
         return cn, CHAMPS[cn]['zh'], CHAMPS[cn]['id']
     if cn:
-        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(cn)]
-        if len(matches)==1:
-            key,meta=matches[0]
-            return key,meta['zh'],meta['id']
-    if cn in ZH2ID:                        # 中文客户端、且没给 rawChampionName
+        hit = _match_champs_unique_id(cn)
+        if hit is not None:
+            return hit
+    if cn in ZH2ID:                        # 中文客户端短名或称号兜底
         return None, ZH2ID[cn]['zh'], ZH2ID[cn]['id']
+    if cn:
+        titles = _load_champion_titles_map()
+        if titles:
+            for t_cid, t_zh in titles.items():
+                if t_zh == cn:
+                    by_id_meta = next(
+                        (meta for meta in CHAMPS.values() if isinstance(meta, dict) and meta.get('id') == t_cid),
+                        None,
+                    )
+                    return None, (by_id_meta['zh'] if by_id_meta else t_zh), t_cid
     ranked_hit = _ranked_champion_fallback(en, cn)
     if ranked_hit is not None:
         return ranked_hit
     for fb_en, fb_meta in _NEW_CHAMPIONS_FALLBACK.items():
-        if (en and alias(en) == alias(fb_en)) or (cn and (alias(cn) == alias(fb_en) or cn.strip() == fb_meta['zh'])):
+        if (en and alias(en) == alias(fb_en)) or (cn and (alias(cn) == alias(fb_en) or cn == fb_meta['zh'])):
             return fb_en, fb_meta['zh'], fb_meta['id']
     return (en or cn or None), None, None
 
