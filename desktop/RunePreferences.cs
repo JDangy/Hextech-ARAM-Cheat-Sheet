@@ -410,45 +410,60 @@ internal sealed partial class LeagueSkin {
     internal static string FormatRankedLedgerSyncNote(RankedLedgerSyncResult sync, out string ink) {
         ink = "#9E988C";
         if (sync == null) {
-            return "纯本地汇总单双排与灵活排位前 14 分钟对线表现";
+            return "本机全部账号 · 纯本地汇总单双排与灵活排位前 14 分钟对线表现";
+        }
+        bool partial = String.Equals(sync.reason, "partial_timeout", StringComparison.OrdinalIgnoreCase);
+        if (partial) {
+            ink = "#E2B96F";
+            if (sync.updated > 0 && sync.deleted > 0)
+                return "本机全部账号 · 同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
+            if (sync.updated > 0)
+                return "本机全部账号 · 同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场）";
+            if (sync.deleted > 0)
+                return "本机全部账号 · 同步部分超时，已保存已完成场次（清理 " + sync.deleted + " 场）";
+            return "本机全部账号 · 同步部分超时，已展示已保存的本地记录";
         }
         if (sync.synced) {
-            bool partial = String.Equals(sync.reason, "partial_timeout", StringComparison.OrdinalIgnoreCase);
-            if (partial) {
-                ink = "#E2B96F";
-                if (sync.updated > 0 && sync.deleted > 0)
-                    return "同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
-                if (sync.updated > 0)
-                    return "同步部分超时，已保存已完成场次（更新 " + sync.updated + " 场）";
-                if (sync.deleted > 0)
-                    return "同步部分超时，已保存已完成场次（清理 " + sync.deleted + " 场）";
-                return "同步部分超时，已保存已完成场次";
-            }
             ink = "#4CD8C8";
             if (sync.updated > 0 && sync.deleted > 0)
-                return "已同步最新排位（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
+                return "本机全部账号 · 已同步最新排位（更新 " + sync.updated + " 场，清理 " + sync.deleted + " 场）";
             if (sync.updated > 0)
-                return "已同步最新排位（更新 " + sync.updated + " 场）";
+                return "本机全部账号 · 已同步最新排位（更新 " + sync.updated + " 场）";
             if (sync.deleted > 0)
-                return "已同步最新排位（清理 " + sync.deleted + " 场）";
+                return "本机全部账号 · 已同步最新排位（清理 " + sync.deleted + " 场）";
             ink = "#9E988C";
-            return "已同步最新排位（无新增）";
+            return "本机全部账号 · 已同步最新排位（无新增）";
         }
         if (String.Equals(sync.reason, "client_unavailable", StringComparison.OrdinalIgnoreCase)) {
             ink = "#E2B96F";
-            return "客户端未提权或未连接，暂无法同步";
+            return "本机全部账号 · 客户端未提权或未连接，暂无法同步";
         }
         if (String.Equals(sync.reason, "in_match", StringComparison.OrdinalIgnoreCase)) {
             ink = "#E2B96F";
-            return "对局进行中，已刷新本地记录";
+            return "本机全部账号 · 对局进行中，已刷新本地记录";
         }
         if (String.Equals(sync.reason, "busy", StringComparison.OrdinalIgnoreCase)) {
             ink = "#E2B96F";
-            return "后台正在同步对线记录，请稍后重试";
+            return "本机全部账号 · 后台正在同步对线记录，请稍后重试";
+        }
+        if (String.Equals(sync.reason, "rate_limited", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E2B96F";
+            return "本机全部账号 · 请求受限，已保留本地记录，请稍后重试";
+        }
+        if (String.Equals(sync.reason, "db_locked", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E2B96F";
+            return "本机全部账号 · 本地账本正在被另一进程写入，请稍后重试";
+        }
+        if (String.Equals(sync.reason, "partial_error", StringComparison.OrdinalIgnoreCase)) {
+            ink = "#E49D8A";
+            string pcode = !String.IsNullOrWhiteSpace(sync.errorCode) ? sync.errorCode : "fetch_failed";
+            if (sync.updated > 0)
+                return "本机全部账号 · 部分对局拉取未完成（" + pcode + "），已保存 " + sync.updated + " 场";
+            return "本机全部账号 · 同步未完成（" + pcode + "），已保留本地记录";
         }
         ink = "#E49D8A";
         string code = !String.IsNullOrWhiteSpace(sync.errorCode) ? sync.errorCode : (sync.reason ?? "error");
-        return "同步未完成（" + code + "），已展示本地记录";
+        return "本机全部账号 · 同步未完成（" + code + "），已展示本地记录";
     }
     internal void ShowRankedLedgerDashboard(RankedLedgerDashboard data, string error=null) {
         var emptyPanel = Element("RankedLedgerEmptyState");
@@ -495,10 +510,13 @@ internal sealed partial class LeagueSkin {
         gLabel.View.Foreground = Brush(ov.avgGoldDiff14 >= 120 ? "#4CD8C8" : ov.avgGoldDiff14 <= -120 ? "#E28B85" : "#E8D3A1");
         Text("LedgerStatCs14").Text = "补刀差 " + (ov.avgCsDiff14 >= 0 ? "+" : "") + ov.avgCsDiff14.ToString("0.0", culture);
 
-        Text("LedgerStatKd14").Text = ov.avgKills14.ToString("0.0", culture) + " / " + ov.avgDeaths14.ToString("0.0", culture);
-        Text("LedgerStatKdNote").Text = ov.timelineGames > 0
-            ? ("基于 " + ov.timelineGames + " 场详细对线")
-            : "前 14 分钟对拼均值";
+        if (ov.timelineGames > 0) {
+            Text("LedgerStatKd14").Text = ov.avgKills14.ToString("0.0", culture) + " / " + ov.avgDeaths14.ToString("0.0", culture);
+            Text("LedgerStatKdNote").Text = "基于 " + ov.timelineGames + " 场详细对线";
+        } else {
+            Text("LedgerStatKd14").Text = "— / —";
+            Text("LedgerStatKdNote").Text = "暂无 14 分钟实测击杀";
+        }
 
         RenderLedgerTrendStrip(data.recentMatches);
         RenderLedgerRankList((StackPanel)Element("LedgerNemesisList"), data.nemesisTop5, true);

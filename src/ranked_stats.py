@@ -248,12 +248,13 @@ class _LocalHttpsKeepAliveOpener:
             return False
         return True
 
-    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool, int]:
         key = (host, port)
         now = time.monotonic()
         stale: list[http.client.HTTPConnection] = []
         chosen: http.client.HTTPConnection | None = None
         with self._pool_lock:
+            gen = getattr(self, '_pool_gen', 0)
             bucket = self._pools.get(key)
             while bucket:
                 conn, last_used = bucket.pop()
@@ -276,28 +277,57 @@ class _LocalHttpsKeepAliveOpener:
                     chosen.sock.settimeout(timeout)
                 except OSError:
                     pass
-            return chosen, True
+            return chosen, True, gen
         if self._connection_factory is not None:
-            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False
+            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False, gen
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False, gen
 
-    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection, checkout_gen: int | None = None) -> None:
         key = (host, port)
         now = time.monotonic()
         evicted: http.client.HTTPConnection | None = None
+        reject = False
         with self._pool_lock:
-            bucket = self._pools.setdefault(key, [])
-            if len(bucket) >= self._max_per_host:
-                evicted = bucket.pop(0)[0]
-            bucket.append((conn, now))
+            cur_gen = getattr(self, '_pool_gen', 0)
+            if getattr(self, '_closed', False) or (checkout_gen is not None and checkout_gen != cur_gen):
+                reject = True
+            else:
+                bucket = self._pools.setdefault(key, [])
+                if len(bucket) >= self._max_per_host:
+                    evicted = bucket.pop(0)[0]
+                bucket.append((conn, now))
+        if reject:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
         if evicted is not None:
             try:
                 evicted.close()
             except Exception:
                 pass
 
+    def evict_other_ports(self, keep_port: int | None = None) -> int:
+        """Close and remove cached loopback buckets for stale ports after LCU credential rotation."""
+        stale: list[http.client.HTTPConnection] = []
+        with self._pool_lock:
+            self._pool_gen = getattr(self, '_pool_gen', 0) + 1
+            for key in list(self._pools.keys()):
+                if keep_port is None or key[1] != keep_port:
+                    bucket = self._pools.pop(key, [])
+                    stale.extend(c for c, _ in bucket)
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return len(stale)
+
     def close(self) -> None:
         with self._pool_lock:
+            self._closed = True
+            self._pool_gen = getattr(self, '_pool_gen', 0) + 1
             all_conns = [c for bucket in self._pools.values() for c, _ in bucket]
             self._pools.clear()
         for conn in all_conns:
@@ -328,8 +358,15 @@ class _LocalHttpsKeepAliveOpener:
         if 'connection' not in lower_keys:
             req_headers['Connection'] = 'keep-alive'
 
+        total_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + total_timeout
+
         for attempt in range(2):
-            conn, reused = self._checkout(host, port, timeout)
+            rem = deadline - time.monotonic()
+            if attempt > 0 and rem <= 0.05:
+                raise TimeoutError('Shared local retry deadline exceeded')
+            eff_timeout = max(0.05, rem)
+            conn, reused, checkout_gen = self._checkout(host, port, eff_timeout)
             try:
                 conn.request(method, target, headers=req_headers)
                 resp = conn.getresponse()
@@ -344,11 +381,16 @@ class _LocalHttpsKeepAliveOpener:
                 except Exception:
                     pass
                 if reused and attempt == 0:
+                    if (deadline - time.monotonic()) <= 0.05:
+                        raise
                     with self._pool_lock:
                         self.reconnect_retries += 1
                     continue
                 if self._fallback_opener is not None and isinstance(exc, _LOCAL_KEEPALIVE_FALLBACK_ERRORS):
-                    fb_resp = self._fallback_opener.open(req, timeout=timeout)
+                    rem_fb = deadline - time.monotonic()
+                    if rem_fb <= 0.05:
+                        raise
+                    fb_resp = self._fallback_opener.open(req, timeout=max(0.05, rem_fb))
                     with self._pool_lock:
                         self.fallback_recoveries += 1
                     return fb_resp
@@ -367,7 +409,7 @@ class _LocalHttpsKeepAliveOpener:
                 and getattr(conn, 'sock', None) is not None
                 and resp.isclosed()
             ):
-                self._checkin(host, port, conn)
+                self._checkin(host, port, conn, checkout_gen)
             else:
                 try:
                     conn.close()
@@ -375,10 +417,12 @@ class _LocalHttpsKeepAliveOpener:
                     pass
 
             if status == 400 and self._fallback_opener is not None and req_headers.get('Connection', '').lower() == 'keep-alive':
-                fb_resp = self._fallback_opener.open(req, timeout=timeout)
-                with self._pool_lock:
-                    self.fallback_recoveries += 1
-                return fb_resp
+                rem_fb = deadline - time.monotonic()
+                if rem_fb > 0.05:
+                    fb_resp = self._fallback_opener.open(req, timeout=max(0.05, rem_fb))
+                    with self._pool_lock:
+                        self.fallback_recoveries += 1
+                    return fb_resp
             if status >= 300:
                 raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(body))
             return _LocalBufferedResponse(status=status, body=body, headers=resp_headers, url=url, reason=reason)
@@ -1846,10 +1890,11 @@ def extract_gameflow_players(
     meta = queue_metadata(session)
     game_data = session.get('gameData') if isinstance(session, dict) and isinstance(session.get('gameData'), dict) else {}
 
-    # Index LCU gameData.playerChampionSelections by puuid -> summonerInternalName -> unique championId
-    # so authoritative spell1Id / spell2Id are always populated even when teamOne/teamTwo omits them.
+    # Index LCU gameData.playerChampionSelections by puuid -> unique summonerInternalName -> unique summonerName -> unique championId
+    # Cross-checking known championId prevents duplicate-name players from stealing another champion's summoner spells.
     sel_by_puuid: dict[str, dict[str, Any]] = {}
-    sel_by_internal: dict[str, dict[str, Any]] = {}
+    sel_by_internal_raw: dict[str, list[dict[str, Any]]] = {}
+    sel_by_name_raw: dict[str, list[dict[str, Any]]] = {}
     sel_by_cid_raw: dict[int, list[dict[str, Any]]] = {}
     raw_selections = game_data.get('playerChampionSelections')
     if isinstance(raw_selections, list):
@@ -1859,20 +1904,36 @@ def extract_gameflow_players(
             sp = sel.get('puuid')
             if is_valid_puuid(sp):
                 sel_by_puuid[sp.strip().lower()] = sel
-            for ikey in ('summonerInternalName', 'summonerName'):
-                sval = sel.get(ikey)
-                if isinstance(sval, str) and sval.strip():
-                    sel_by_internal.setdefault(sval.strip().lower(), sel)
+            ival = sel.get('summonerInternalName')
+            if isinstance(ival, str) and ival.strip():
+                sel_by_internal_raw.setdefault(ival.strip().lower(), []).append(sel)
+            nval = sel.get('summonerName')
+            if isinstance(nval, str) and nval.strip():
+                sel_by_name_raw.setdefault(nval.strip().lower(), []).append(sel)
             scid = _positive_int(sel.get('championId'))
             if scid is not None:
                 sel_by_cid_raw.setdefault(scid, []).append(sel)
+    sel_by_unique_internal: dict[str, dict[str, Any]] = {
+        k: items[0] for k, items in sel_by_internal_raw.items() if len(items) == 1
+    }
+    sel_by_unique_name: dict[str, dict[str, Any]] = {
+        k: items[0] for k, items in sel_by_name_raw.items() if len(items) == 1
+    }
     sel_by_unique_cid: dict[int, dict[str, Any]] = {
         cid_k: items[0] for cid_k, items in sel_by_cid_raw.items() if len(items) == 1
     }
 
-    # Index liveclientdata/playerlist by riotId/summonerName, (team, championId), and (team, position).
+    def _sel_champ_compatible(sel: dict[str, Any] | None, member_cid: int | None) -> bool:
+        if not isinstance(sel, dict):
+            return False
+        scid = _positive_int(sel.get('championId'))
+        if member_cid is not None and scid is not None and scid != member_cid:
+            return False
+        return True
+
+    # Index liveclientdata/playerlist by unique riotId/summonerName, (team, championId), and (team, position).
     live_entries: list[dict[str, Any]] = []
-    live_by_riot: dict[str, int] = {}
+    live_by_riot_raw: dict[str, list[int]] = {}
     live_by_team_champ: dict[tuple[str, int], int] = {}
     live_by_team_pos_raw: dict[tuple[str, str], list[int]] = {}
     live_champ_counts: dict[int, int] = {}
@@ -1887,13 +1948,20 @@ def extract_gameflow_players(
                 continue
             l_idx = len(live_entries)
             live_entries.append(p)
+            seen_keys: set[str] = set()
             for key in ('riotId', 'summonerName'):
                 val = p.get(key)
                 if isinstance(val, str) and val.strip():
-                    live_by_riot[val.strip().casefold()] = l_idx
+                    k_norm = val.strip().casefold()
+                    if k_norm not in seen_keys:
+                        seen_keys.add(k_norm)
+                        live_by_riot_raw.setdefault(k_norm, []).append(l_idx)
             gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
             if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
-                live_by_riot[f'{gn.strip()}#{tl.strip()}'.casefold()] = l_idx
+                k_norm = f'{gn.strip()}#{tl.strip()}'.casefold()
+                if k_norm not in seen_keys:
+                    seen_keys.add(k_norm)
+                    live_by_riot_raw.setdefault(k_norm, []).append(l_idx)
             cid_live = _live_row_champion_id(p, _champion_key)
             team_u = str(p.get('team') or '').upper()
             if cid_live is not None:
@@ -1904,6 +1972,7 @@ def extract_gameflow_players(
             pos_live = normalize_lane(p.get('position'))
             if team_u in ('ORDER', 'CHAOS') and pos_live:
                 live_by_team_pos_raw.setdefault((team_u, pos_live), []).append(l_idx)
+    live_by_riot: dict[str, int] = {k: idxs[0] for k, idxs in live_by_riot_raw.items() if len(idxs) == 1}
     live_by_team_pos = {k: idxs[0] for k, idxs in live_by_team_pos_raw.items() if len(idxs) == 1}
 
     if not isinstance(session, dict) and not live_entries:
@@ -1931,10 +2000,20 @@ def extract_gameflow_players(
             gn, tl = member.get('riotIdGameName'), member.get('riotIdTagLine')
             if isinstance(gn, str) and isinstance(tl, str) and gn.strip() and tl.strip():
                 riot_candidates.append(f'{gn.strip()}#{tl.strip()}'.casefold())
-            live_idx = next(
-                (live_by_riot[rk] for rk in riot_candidates if rk in live_by_riot and live_by_riot[rk] not in matched_live_indices),
-                None,
-            )
+            live_idx = None
+            for rk in riot_candidates:
+                cand_idx = live_by_riot.get(rk)
+                if cand_idx is None or cand_idx in matched_live_indices:
+                    continue
+                cand_row = live_entries[cand_idx]
+                cand_cid = _live_row_champion_id(cand_row, _champion_key)
+                cand_team = str(cand_row.get('team') or '').upper()
+                if champ_id is not None and cand_cid is not None and cand_cid != champ_id:
+                    continue
+                if cand_team in ('ORDER', 'CHAOS') and cand_team != expected_live_team:
+                    continue
+                live_idx = cand_idx
+                break
             if live_idx is None and champ_id is not None:
                 cand_idx = live_by_team_champ.get((expected_live_team, champ_id))
                 if cand_idx is not None and cand_idx not in matched_live_indices:
@@ -1946,7 +2025,9 @@ def extract_gameflow_players(
             if live_idx is None and gf_pos is not None:
                 cand_idx = live_by_team_pos.get((expected_live_team, gf_pos))
                 if cand_idx is not None and cand_idx not in matched_live_indices:
-                    live_idx = cand_idx
+                    cand_cid = _live_row_champion_id(live_entries[cand_idx], _champion_key)
+                    if champ_id is None or cand_cid is None or cand_cid == champ_id:
+                        live_idx = cand_idx
             live_match = live_entries[live_idx] if live_idx is not None else None
             if live_idx is not None:
                 matched_live_indices.add(live_idx)
@@ -1971,16 +2052,25 @@ def extract_gameflow_players(
             if s1 is None or s2 is None:
                 sel_match: dict[str, Any] | None = None
                 if puuid and puuid.strip().lower() in sel_by_puuid:
-                    sel_match = sel_by_puuid[puuid.strip().lower()]
+                    cand_sel = sel_by_puuid[puuid.strip().lower()]
+                    if _sel_champ_compatible(cand_sel, champ_id):
+                        sel_match = cand_sel
                 if sel_match is None:
-                    for ikey in ('summonerInternalName', 'summonerName'):
-                        sval = member.get(ikey)
-                        if isinstance(sval, str) and sval.strip() and sval.strip().lower() in sel_by_internal:
-                            sel_match = sel_by_internal[sval.strip().lower()]
-                            break
+                    ival = member.get('summonerInternalName')
+                    if isinstance(ival, str) and ival.strip():
+                        cand_sel = sel_by_unique_internal.get(ival.strip().lower())
+                        if _sel_champ_compatible(cand_sel, champ_id):
+                            sel_match = cand_sel
+                if sel_match is None:
+                    nval = member.get('summonerName')
+                    if isinstance(nval, str) and nval.strip():
+                        cand_sel = sel_by_unique_name.get(nval.strip().lower())
+                        if _sel_champ_compatible(cand_sel, champ_id):
+                            sel_match = cand_sel
                 if sel_match is None and champ_id is not None:
                     sel_match = sel_by_unique_cid.get(champ_id)
                 if isinstance(sel_match, dict):
+                    # Fill only missing slots from THIS single matched selection; never splice across players.
                     if s1 is None:
                         s1 = _positive_int(sel_match.get('spell1Id'))
                     if s2 is None:
@@ -2275,8 +2365,18 @@ class LocalRankedClient:
         self._last_rediscover: float = float('-inf')
         self.rediscover_interval: float = 5.0
         self._semaphore = threading.Semaphore(self.max_workers)
-        # puuid -> (expires_at, status, ranked_dict, match_records_list, same_team_games_tuple, history_status, data_source)
-        self._puuid_cache: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
+        # Account-level rank cache (puuid -> ...) plus queue-partitioned history cache
+        # keyed by (platform, puuid, source, queue_tag) so 420 and 440 recent match records never bleed.
+        self._history_cache: OrderedDict[tuple[str, str, str, str], tuple[Any, ...]] = OrderedDict()
+        self._history_cache_max: int = DEFAULT_PUUID_CACHE_MAX * 2
+        history_ref = self._history_cache
+
+        class _SyncedPuuidCache(OrderedDict):
+            def clear(self_inner) -> None:
+                super().clear()
+                history_ref.clear()
+
+        self._puuid_cache: OrderedDict[str, tuple[Any, ...]] = _SyncedPuuidCache()
         self._puuid_cache_max: int = DEFAULT_PUUID_CACHE_MAX
         # Transient rank-only store for players whose match-history failed transiently (never poisons _puuid_cache).
         # puuid -> (ranked_dict, summoner_id)
@@ -2290,6 +2390,7 @@ class LocalRankedClient:
         self._consecutive_429: int = 0
         self._consecutive_timeouts: int = 0
         self._last_live_playerlist: list[dict[str, Any]] | None = None
+        self._last_creds: tuple[str, str] | None = None
 
     def _get_batch_pool(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -2310,6 +2411,58 @@ class LocalRankedClient:
             self._puuid_cache.move_to_end(puuid)
             while len(self._puuid_cache) > self._puuid_cache_max:
                 self._puuid_cache.popitem(last=False)
+
+    def _history_queue_tag(self, queue_id: int | None) -> str:
+        return 'q_440' if queue_id == RANKED_FLEX_QUEUE else 'q_420'
+
+    def _current_sgp_platform_key(self) -> str:
+        sgp_cli = self._sgp_client
+        if sgp_cli is not None:
+            plat = getattr(sgp_cli, '_cached_platform', None)
+            if isinstance(plat, str) and plat.strip():
+                return plat.strip().upper()
+        return 'local'
+
+    def _put_history_cache(
+        self,
+        platform_key: str,
+        puuid: str,
+        source: str,
+        queue_tag: str,
+        entry: tuple[Any, ...],
+    ) -> None:
+        now = self._clock()
+        hkey = (platform_key, puuid, source, queue_tag)
+        with self._lock:
+            expired = [k for k, v in self._history_cache.items() if v[0] <= now]
+            for k in expired:
+                self._history_cache.pop(k, None)
+            self._history_cache[hkey] = entry
+            self._history_cache.move_to_end(hkey)
+            while len(self._history_cache) > self._history_cache_max:
+                self._history_cache.popitem(last=False)
+
+    def _lookup_history_cache(
+        self,
+        puuid: str,
+        queue_id: int | None,
+    ) -> tuple[int | None, list[dict[str, Any]], tuple[tuple[int, int], ...], str] | None:
+        qtag = self._history_queue_tag(queue_id)
+        now = self._clock()
+        sgp_on = self._is_sgp_enabled()
+        plat_key = self._current_sgp_platform_key()
+        candidate_keys: list[tuple[str, str, str, str]] = []
+        if sgp_on:
+            candidate_keys.append((plat_key, puuid, 'sgp', qtag))
+        candidate_keys.append(('local', puuid, 'lcu', qtag))
+        candidate_keys.append(('local', puuid, 'none', qtag))
+        with self._lock:
+            for hk in candidate_keys:
+                ent = self._history_cache.get(hk)
+                if ent and ent[0] > now:
+                    self._history_cache.move_to_end(hk)
+                    return ent[1], ent[2], ent[3], ent[4]
+        return None
 
     def _put_sid_cache(self, summoner_id: int, entry: tuple[float, str | None]) -> None:
         now = self._clock()
@@ -2371,20 +2524,31 @@ class LocalRankedClient:
     def _credentials(self, *, force: bool = False) -> tuple[str, str] | None:
         # I4: Serialize credential discovery so worker threads never spawn concurrent PowerShell probes.
         with self._cred_lock:
+            creds: tuple[str, str] | None = None
             if self._port_token_fn is not None:
                 try:
                     sig = inspect.signature(self._port_token_fn)
                     if 'force' in sig.parameters or any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                     ):
-                        return self._port_token_fn(force=force)
+                        creds = self._port_token_fn(force=force)
+                    else:
+                        creds = self._port_token_fn()
                 except (TypeError, ValueError):
-                    pass
-                return self._port_token_fn()
-            import game_states
-            if not force and game_states.is_lcu_blocked_elevated():
-                return None
-            return game_states.lcu_port_token(force=force)
+                    creds = self._port_token_fn()
+            else:
+                import game_states
+                creds = game_states.lcu_port_token(force=force)
+            if creds and creds != self._last_creds:
+                old_creds = self._last_creds
+                self._last_creds = creds
+                if old_creds is not None and hasattr(self._opener, 'evict_other_ports'):
+                    keep_port = int(creds[0]) if str(creds[0]).isdigit() else None
+                    try:
+                        self._opener.evict_other_ports(keep_port=keep_port)
+                    except Exception:
+                        pass
+            return creds
 
     def _rediscover_credentials(self, failed_creds: tuple[str, str] | None) -> tuple[str, str] | None:
         """Throttled force-rediscovery after connection refused or HTTP 401 (client restart)."""
@@ -2526,10 +2690,6 @@ class LocalRankedClient:
         return None
 
     def fetch_gameflow_session(self) -> dict[str, Any] | None:
-        if self._port_token_fn is None:
-            import game_states
-            if game_states.is_lcu_blocked_elevated():
-                return None
         status, data = self._local_get_json('/lol-gameflow/v1/session')
         return data if status == 200 and isinstance(data, dict) else None
 
@@ -2541,15 +2701,15 @@ class LocalRankedClient:
         status, data = self._local_get_json('/lol-summoner/v1/current-summoner')
         return data if status == 200 and isinstance(data, dict) else None
 
-    def fetch_match_history_raw(
+    def fetch_match_history_with_status(
         self,
         puuid: str,
         *,
         beg_index: int = 0,
         end_index: int = 19,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[int, dict[str, Any] | None]:
         if not is_valid_puuid(puuid):
-            return None
+            return 400, None
         b = max(0, int(beg_index))
         e = max(b, int(end_index))
         quoted = urllib.parse.quote(puuid.strip(), safe='-')
@@ -2557,7 +2717,19 @@ class LocalRankedClient:
             f'/lol-match-history/v1/products/lol/{quoted}/matches?begIndex={b}&endIndex={e}',
             timeout=self.match_history_timeout,
         )
-        return data if status == 200 and isinstance(data, dict) else None
+        return status, (data if status == 200 and isinstance(data, dict) else None)
+
+    def fetch_match_history_raw(
+        self,
+        puuid: str,
+        *,
+        beg_index: int = 0,
+        end_index: int = 19,
+    ) -> dict[str, Any] | None:
+        _, data = self.fetch_match_history_with_status(
+            puuid, beg_index=beg_index, end_index=end_index,
+        )
+        return data
 
     def fetch_game_detail_with_status(self, game_id: int) -> tuple[int, dict[str, Any] | None]:
         if type(game_id) is not int or game_id <= 0:
@@ -2819,37 +2991,64 @@ class LocalRankedClient:
             )
 
         now = self._clock()
+        qtag = self._history_queue_tag(queue_id)
+        cached_rank_entry = None
         with self._lock:
-            cached = self._puuid_cache.get(resolved_puuid)
-            if cached and cached[0] > now:
-                if len(cached) >= 7:
-                    _, status, ranked, records, same_team_games, cached_h_status, cached_source = cached[:7]
-                elif len(cached) >= 6:
-                    _, status, ranked, records, same_team_games, cached_h_status = cached[:6]
-                    cached_source = 'lcu' if cached_h_status == 200 else 'none'
-                else:
-                    _, status, ranked, records, same_team_games = cached[:5]
-                    cached_h_status = 200 if status == 'ok' else None
-                    cached_source = 'lcu' if status == 'ok' else 'none'
+            cand = self._puuid_cache.get(resolved_puuid)
+            if cand and cand[0] > now:
+                cached_rank_entry = cand
+
+        cached_hist = self._lookup_history_cache(resolved_puuid, queue_id)
+
+        if cached_rank_entry is not None:
+            c_status = cached_rank_entry[1]
+            c_ranked = cached_rank_entry[2]
+            c_h_tag = cached_rank_entry[7] if len(cached_rank_entry) >= 8 else None
+            # Confirmed account-level hidden/403/404 or short-TTL 429 rate-limit -> return cached directly.
+            if c_status != 'ok':
                 if _diag is not None:
-                    r_cached_st: int | None = 200 if status == 'ok' else None
-                    if status.startswith('http_') and status[5:].isdigit():
-                        r_cached_st = int(status[5:])
-                    _diag.update(
-                        cached=True,
-                        ranked_status=r_cached_st,
-                        history_status=cached_h_status,
-                        data_source=cached_source,
-                        max_ms=0,
-                    )
+                    r_cached_st: int | None = None
+                    if c_status.startswith('http_') and c_status[5:].isdigit():
+                        r_cached_st = int(c_status[5:])
+                    _diag.update(cached=True, ranked_status=r_cached_st, history_status=None, data_source='none', max_ms=0)
                 return self._assemble_player_stats(
-                    puuid=resolved_puuid, status=status, ranked=ranked, records=records,
-                    same_team_games=same_team_games,
+                    puuid=resolved_puuid, status=c_status, ranked={}, records=[],
+                    same_team_games=(),
                     champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
                     is_self=is_self, position=position,
-                    history_pending=False, history_status=cached_h_status,
-                    data_source=cached_source,
+                    history_pending=(c_status == 'http_429'), history_status=(429 if c_status == 'http_429' else None),
+                    data_source='none',
                 )
+            # Full cache hit: account rank + queue-specific history both valid!
+            if cached_hist is not None:
+                c_h_status, c_records, c_same_team, c_source = cached_hist
+                if _diag is not None:
+                    _diag.update(cached=True, ranked_status=200, history_status=c_h_status, data_source=c_source, max_ms=0)
+                return self._assemble_player_stats(
+                    puuid=resolved_puuid, status='ok', ranked=c_ranked, records=c_records,
+                    same_team_games=c_same_team,
+                    champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
+                    is_self=is_self, position=position,
+                    history_pending=False, history_status=c_h_status, data_source=c_source,
+                )
+            # Legacy synthetic cache entry injected directly into _puuid_cache (no queue tag recorded).
+            if c_h_tag is None and len(cached_rank_entry) >= 5 and (len(cached_rank_entry) < 8):
+                c_records = cached_rank_entry[3]
+                c_same_team = cached_rank_entry[4]
+                c_h_status = cached_rank_entry[5] if len(cached_rank_entry) >= 6 else 200
+                c_source = cached_rank_entry[6] if len(cached_rank_entry) >= 7 else ('lcu' if c_h_status == 200 else 'none')
+                if _diag is not None:
+                    _diag.update(cached=True, ranked_status=200, history_status=c_h_status, data_source=c_source, max_ms=0)
+                return self._assemble_player_stats(
+                    puuid=resolved_puuid, status='ok', ranked=c_ranked, records=c_records,
+                    same_team_games=c_same_team,
+                    champion_id=champion_id, queue_id=queue_id, slot=slot, side=side,
+                    is_self=is_self, position=position,
+                    history_pending=False, history_status=c_h_status, data_source=c_source,
+                )
+            # Account rank is already cached (e.g. from 420), reuse it while fetching missing queue (440) history!
+            if _reuse_ranked is None:
+                _reuse_ranked = c_ranked
 
         quoted = urllib.parse.quote(resolved_puuid, safe='-')
         max_ms = 0
@@ -2860,17 +3059,29 @@ class LocalRankedClient:
             t0 = time.monotonic()
             r_status, r_data = self._local_get_json(f'/lol-ranked/v1/ranked-stats/{quoted}')
             max_ms = max(max_ms, int(round((time.monotonic() - t0) * 1000.0)))
-            if r_status in (403, 404, 429):
+            if r_status in (403, 404):
                 reason = f'http_{r_status}'
                 ttl = self._negative_cache_ttl(r_status)
                 if ttl > 0:
-                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), None, 'none'))
+                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), None, 'none', qtag))
                 if _diag is not None:
                     _diag.update(cached=False, ranked_status=r_status, history_status=None, data_source='none', max_ms=max_ms)
                 return hidden_player_stats(
                     puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                     side=side, is_self=is_self, reason=reason, position=position,
                     history_pending=False, history_status=None, data_source='none',
+                )
+            if r_status == 429:
+                # Transient rate limit: short 30s rate-limit cache + historyPending=True so bounded retry recovers!
+                ttl = self._negative_cache_ttl(429)
+                if ttl > 0:
+                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, 'http_429', {}, [], (), 429, 'none', qtag))
+                if _diag is not None:
+                    _diag.update(cached=False, ranked_status=429, history_status=None, data_source='none', max_ms=max_ms)
+                return hidden_player_stats(
+                    puuid=resolved_puuid, champion_id=champion_id, slot=slot,
+                    side=side, is_self=is_self, reason='http_429', position=position,
+                    history_pending=True, history_status=429, data_source='none',
                 )
             ranked = parse_ranked_stats_response(r_data) if r_status == 200 else {}
 
@@ -2944,9 +3155,10 @@ class LocalRankedClient:
         if r_status != 200 and m_status != 200:
             eff_code = m_status if m_status in (403, 404, 429) else r_status
             reason = f'http_{eff_code}' if eff_code in (403, 404, 429) else 'unavailable'
-            ttl = self._negative_cache_ttl(eff_code)
-            if ttl > 0:
-                self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none'))
+            if eff_code in (403, 404):
+                ttl = self._negative_cache_ttl(eff_code)
+                if ttl > 0:
+                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none', qtag))
             transient_both = eff_code not in (403, 404)
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
@@ -2959,9 +3171,10 @@ class LocalRankedClient:
 
         if not ranked and not records and m_status in (403, 404, 429):
             reason = f'http_{m_status}'
-            ttl = self._negative_cache_ttl(m_status)
-            if ttl > 0:
-                self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none'))
+            if m_status in (403, 404):
+                ttl = self._negative_cache_ttl(m_status)
+                if ttl > 0:
+                    self._put_puuid_cache(resolved_puuid, (self._clock() + ttl, reason, {}, [], (), m_status, 'none', qtag))
             return hidden_player_stats(
                 puuid=resolved_puuid, champion_id=champion_id, slot=slot,
                 side=side, is_self=is_self, reason=reason, position=position,
@@ -2970,9 +3183,15 @@ class LocalRankedClient:
 
         # Case 1: Full success (r_status == 200 and m_status == 200) -> 600s positive cache.
         if r_status == 200 and m_status == 200:
+            exp_ts = self._clock() + self.success_ttl
+            plat_key = self._current_sgp_platform_key() if data_source == 'sgp' else 'local'
             self._put_puuid_cache(
                 resolved_puuid,
-                (self._clock() + self.success_ttl, 'ok', ranked, records, same_team_games, 200, data_source),
+                (exp_ts, 'ok', ranked, records, same_team_games, 200, data_source, qtag),
+            )
+            self._put_history_cache(
+                plat_key, resolved_puuid, data_source, qtag,
+                (exp_ts, 200, records, same_team_games, data_source),
             )
             with self._lock:
                 self._partial_ranked.pop(resolved_puuid, None)
@@ -2988,9 +3207,14 @@ class LocalRankedClient:
         if r_status == 200 and m_status in (403, 404):
             denied_ttl = min(self.success_ttl, self.history_denied_ttl)
             if denied_ttl > 0:
+                exp_ts = self._clock() + denied_ttl
                 self._put_puuid_cache(
                     resolved_puuid,
-                    (self._clock() + denied_ttl, 'ok', ranked, [], (), m_status, 'none'),
+                    (exp_ts, 'ok', ranked, [], (), m_status, 'none', qtag),
+                )
+                self._put_history_cache(
+                    'local', resolved_puuid, 'none', qtag,
+                    (exp_ts, m_status, [], (), 'none'),
                 )
                 with self._lock:
                     self._partial_ranked.pop(resolved_puuid, None)
@@ -3203,22 +3427,29 @@ class LocalRankedClient:
             puuid = old.get('puuid')
 
             cached_entry = None
+            cached_hist = None
             if is_valid_puuid(puuid):
                 with self._lock:
                     cand = self._puuid_cache.get(puuid)
                     if cand and cand[0] > now:
                         cached_entry = cand
+                cached_hist = self._lookup_history_cache(puuid, eff_qid)
 
             if cached_entry is not None and (new_cid != old.get('championId') or new_pos != old.get('position')):
-                if len(cached_entry) >= 7:
-                    _, st, ranked, records, same_team_games, c_h_status, c_source = cached_entry[:7]
-                elif len(cached_entry) >= 6:
-                    _, st, ranked, records, same_team_games, c_h_status = cached_entry[:6]
-                    c_source = 'lcu' if c_h_status == 200 else 'none'
+                st = cached_entry[1]
+                ranked = cached_entry[2]
+                if cached_hist is not None:
+                    c_h_status, records, same_team_games, c_source = cached_hist
+                elif len(cached_entry) < 8 or cached_entry[7] == self._history_queue_tag(eff_qid):
+                    records = cached_entry[3]
+                    same_team_games = cached_entry[4]
+                    c_h_status = cached_entry[5] if len(cached_entry) >= 6 else (200 if st == 'ok' else None)
+                    c_source = cached_entry[6] if len(cached_entry) >= 7 else ('lcu' if st == 'ok' else 'none')
                 else:
-                    _, st, ranked, records, same_team_games = cached_entry[:5]
-                    c_h_status = 200 if st == 'ok' else None
-                    c_source = 'lcu' if st == 'ok' else 'none'
+                    records = []
+                    same_team_games = ()
+                    c_h_status = old.get('historyStatus')
+                    c_source = old.get('dataSource') or 'none'
                 updated = self._assemble_player_stats(
                     puuid=puuid,
                     status=st,
@@ -3345,10 +3576,16 @@ class LocalRankedClient:
                 gold_summary = None
         all_rows = team_one + team_two
         self._emit_batch_summary('match', all_rows, diags)
+        game_data_s = session.get('gameData') if isinstance(session, dict) and isinstance(session.get('gameData'), dict) else {}
+        gameflow_ready = bool(
+            (isinstance(game_data_s.get('teamOne'), list) and game_data_s['teamOne'])
+            or (isinstance(game_data_s.get('teamTwo'), list) and game_data_s['teamTwo'])
+        )
         snapshot: dict[str, Any] = {
             'phase': 'match',
             'queueId': qid,
             'isRanked': extracted['isRanked'],
+            'gameflowReady': gameflow_ready,
             'teamOne': team_one,
             'teamTwo': team_two,
             'byChampionId': {
@@ -3382,6 +3619,7 @@ class LocalRankedClient:
             'phase': 'match',
             'queueId': qid,
             'isRanked': snapshot.get('isRanked'),
+            'gameflowReady': snapshot.get('gameflowReady', True),
             'teamOne': team_one,
             'teamTwo': team_two,
             'byChampionId': {
@@ -3408,6 +3646,31 @@ def _snapshot_pending_count(snapshot: dict[str, Any] | None) -> int:
     return sum(1 for r in rows if isinstance(r, dict) and r.get('historyPending') is True)
 
 
+def _snapshot_needs_roster_refresh(snapshot: dict[str, Any] | None) -> bool:
+    """True when a match snapshot was captured with incomplete 2999 placeholder rows or missing gameflow/PUUIDs.
+
+    Never requires 10 players in Custom / Practice Tool or partial gameflow tests, and ignores bots
+    or confirmed 403/404 hidden rows.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get('phase') != 'match':
+        return False
+    if snapshot.get('gameflowReady') is False:
+        return True
+    rows = [
+        r for r in (list(snapshot.get('teamOne') or ()) + list(snapshot.get('teamTwo') or ()))
+        if isinstance(r, dict)
+    ]
+    for r in rows:
+        if r.get('isBot') is True:
+            continue
+        if r.get('reason') == 'no_puuid' and not is_valid_puuid(r.get('puuid')):
+            return True
+    return False
+
+
+LIVE_ITEM_GOLD_STALE_S = 30.0
+
+
 class RankedStatsService:
     """Non-blocking background wrapper for the overlay main loop."""
 
@@ -3417,6 +3680,7 @@ class RankedStatsService:
         *,
         retry_delays: tuple[float, ...] = DEFAULT_MATCH_RETRY_DELAYS,
         bp_retry_delays: tuple[float, ...] = DEFAULT_BP_RETRY_DELAYS,
+        live_stale_ttl: float = LIVE_ITEM_GOLD_STALE_S,
         clock: Callable[[], float] = time.monotonic,
         log_fn: Callable[[str], None] | None = None,
         sgp_enabled: bool | Callable[[], bool] | None = None,
@@ -3432,6 +3696,7 @@ class RankedStatsService:
                 pass
         self._retry_delays = tuple(max(0.0, float(d)) for d in retry_delays)
         self._bp_retry_delays = tuple(max(0.0, float(d)) for d in bp_retry_delays)
+        self._live_stale_ttl = max(5.0, float(live_stale_ttl))
         self._clock = clock
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ranked-stats-bg')
@@ -3442,8 +3707,11 @@ class RankedStatsService:
         self._last_requested_at: float = 0.0
         self._retry_count: int = 0
         self._next_retry_at: float = 0.0
+        self._roster_retry_count: int = 0
+        self._next_roster_retry_at: float = 0.0
         self._live_in_flight: bool = False
         self._live_fetched_at: float = 0.0
+        self._live_success_at: float = 0.0
         self._live_playerlist: list[dict[str, Any]] | None = None
         self._live_item_gold: dict[str, Any] | None = None
         self._generation: int = 0
@@ -3457,12 +3725,23 @@ class RankedStatsService:
             self._last_requested_at = 0.0
             self._retry_count = 0
             self._next_retry_at = 0.0
+            self._roster_retry_count = 0
+            self._next_roster_retry_at = 0.0
             self._live_in_flight = False
             self._live_playerlist = None
             self._live_item_gold = None
             self._live_fetched_at = 0.0
+            self._live_success_at = 0.0
         if hasattr(self.client, '_last_live_playerlist'):
             self.client._last_live_playerlist = None
+
+    def notify_lcu_recovered(self) -> None:
+        """Allow an immediate bounded roster re-read when LCU credentials recover mid-match."""
+        with self._lock:
+            if _snapshot_needs_roster_refresh(self._snapshot):
+                self._next_roster_retry_at = 0.0
+                if self._roster_retry_count >= len(self._retry_delays):
+                    self._roster_retry_count = max(0, len(self._retry_delays) - 1)
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -3478,19 +3757,31 @@ class RankedStatsService:
             return self._live_playerlist
 
     def current_item_gold(self) -> dict[str, Any] | None:
+        now = self._clock()
         with self._lock:
+            if (
+                self._live_item_gold is not None
+                and self._live_success_at > 0.0
+                and (now - self._live_success_at) > self._live_stale_ttl
+            ):
+                self._live_item_gold = None
             return self._live_item_gold
 
     def request_live_item_gold(self, *, min_interval: float = 1.5) -> dict[str, Any] | None:
         """Throttled non-blocking poll of local 2999 `liveclientdata/playerlist` for visible item gold.
 
-        Only invoke while the user is holding Tab or `~` in Ranked so idle frames pay 0 cost.
+        Separates `last_attempt_ts` (`_live_fetched_at`) from `last_success_ts` (`_live_success_at`)
+        so prolonged 2999 disconnects expire stale item gold to `None` instead of showing frozen diffs.
         """
         now = self._clock()
         with self._lock:
-            if self._live_in_flight or (self._live_item_gold is not None and now - self._live_fetched_at < min_interval):
-                return self._live_item_gold
-            if now - self._live_fetched_at < min_interval:
+            if (
+                self._live_item_gold is not None
+                and self._live_success_at > 0.0
+                and (now - self._live_success_at) > self._live_stale_ttl
+            ):
+                self._live_item_gold = None
+            if self._live_in_flight or (now - self._live_fetched_at < min_interval):
                 return self._live_item_gold
             self._live_in_flight = True
             self._live_fetched_at = now
@@ -3509,14 +3800,23 @@ class RankedStatsService:
                     gold_summary = compute_live_teams_item_gold(playerlist)
                 except Exception:
                     gold_summary = None
+            done_ts = self._clock()
             with self._lock:
                 if gen != self._generation:
                     return
                 self._live_in_flight = False
                 if playerlist is not None:
                     self._live_playerlist = playerlist
+                    self._live_success_at = done_ts
                 if gold_summary is not None:
                     self._live_item_gold = gold_summary
+                    self._live_success_at = done_ts
+                elif (
+                    self._live_item_gold is not None
+                    and self._live_success_at > 0.0
+                    and (done_ts - self._live_success_at) > self._live_stale_ttl
+                ):
+                    self._live_item_gold = None
 
         self._live_executor.submit(_work)
         return self.current_item_gold()
@@ -3639,13 +3939,29 @@ class RankedStatsService:
         key = ('match', signature)
         now = self._clock()
         is_retry = False
+        is_roster_retry = False
         attempt = 0
         prev_snapshot: dict[str, Any] | None = None
         with self._lock:
             if self._active_key == key and self._snapshot is not None:
                 current_snap = self._snapshot
+                needs_roster = _snapshot_needs_roster_refresh(current_snap)
                 pending = _snapshot_pending_count(current_snap)
                 if (
+                    needs_roster
+                    and not self._in_flight
+                    and self._roster_retry_count < len(self._retry_delays)
+                    and now >= self._next_roster_retry_at
+                    and not self._client_in_backoff()
+                ):
+                    is_roster_retry = True
+                    attempt = self._roster_retry_count + 1
+                    self._roster_retry_count = attempt
+                    self._in_flight = True
+                    self._last_requested_at = now
+                    prev_snapshot = current_snap
+                    gen = self._generation
+                elif (
                     pending > 0
                     and not self._in_flight
                     and self._retry_count < len(self._retry_delays)
@@ -3684,8 +4000,9 @@ class RankedStatsService:
                 # B3: Only lock _active_key when we obtained at least one non-empty team.
                 # Empty rosters during GameStart transitions retry cleanly after min_interval.
                 if data is not None and (bool(data.get('teamOne')) or bool(data.get('teamTwo'))):
-                    if not is_retry:
+                    if not is_retry and not is_roster_retry:
                         self._retry_count = 0
+                        self._roster_retry_count = 0
                     self._active_key = key
                     self._snapshot = data
                     live_from_match = getattr(self.client, '_last_live_playerlist', None)
@@ -3696,14 +4013,22 @@ class RankedStatsService:
                         and (self._live_playerlist is None or self._live_fetched_at == 0.0)
                     ):
                         self._live_playerlist = list(live_from_match)
+                        self._live_success_at = done_at
                     if self._live_item_gold is None and isinstance(data.get('itemGold'), dict):
                         self._live_item_gold = data['itemGold']
+                        self._live_success_at = done_at
                     if _snapshot_pending_count(data) > 0 and self._retry_count < len(self._retry_delays):
                         self._next_retry_at = done_at + self._retry_delays[self._retry_count]
                     else:
                         self._next_retry_at = 0.0
+                    if _snapshot_needs_roster_refresh(data) and self._roster_retry_count < len(self._retry_delays):
+                        self._next_roster_retry_at = done_at + self._retry_delays[self._roster_retry_count]
+                    else:
+                        self._next_roster_retry_at = 0.0
                 elif is_retry and self._retry_count < len(self._retry_delays):
                     self._next_retry_at = done_at + self._retry_delays[self._retry_count]
+                elif is_roster_retry and self._roster_retry_count < len(self._retry_delays):
+                    self._next_roster_retry_at = done_at + self._retry_delays[self._roster_retry_count]
 
         self._executor.submit(_work)
         with self._lock:

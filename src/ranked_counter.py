@@ -429,6 +429,11 @@ def parse_bp_session(
             cell_id = cell if type(cell) is int else None
             member_cid = _positive_int(member.get('championId'))
             action_cid = completed_pick_by_cell.get(cell_id) if cell_id is not None else None
+            explicit_locked = (
+                member.get('locked') is True
+                or member.get('isLocked') is True
+                or member.get('completed') is True
+            )
             if action_cid is not None:
                 # If a champion swap occurred after lock, member.championId holds the swapped hero.
                 cid = member_cid or action_cid
@@ -436,10 +441,13 @@ def parse_bp_session(
             elif final_phase and member_cid:
                 cid = member_cid
                 locked = True
-            elif not actions and member_cid:
-                # Session snapshot without action history (e.g. direct post-lock snapshot).
+            elif explicit_locked and member_cid:
                 cid = member_cid
                 locked = True
+            elif not actions and member_cid:
+                # During PLANNING/BAN_PICK with empty actions, a positive championId is a hover (not locked).
+                cid = member_cid
+                locked = timer_phase not in ('PLANNING', 'BAN_PICK')
             elif cell_id is not None and cell_id not in has_any_pick_action and member_cid and timer_phase not in ('PLANNING', 'BAN_PICK'):
                 cid = member_cid
                 locked = True

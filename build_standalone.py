@@ -14,6 +14,10 @@ import tempfile
 import uuid
 import zipfile
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 from tools.bundle_unpack import Resource
 
 ROOT = Path(__file__).resolve().parent
@@ -229,7 +233,26 @@ def verify(work, target):
         for name, src in sources().items():
             if sha(cache / name) != sha(src):
                 raise ValueError('Unpacked source does not match ' + name)
-        print('Extracted source checks passed.', flush=True)
+        ver_out = subprocess.check_output(
+            [str(pwsh), '-NoProfile', '-NonInteractive', '-Command',
+             f'[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; '
+             f'$v=(Get-Item -LiteralPath "{target}").VersionInfo; '
+             f'[Console]::Out.Write(($v.ProductName + "|" + $v.ProductVersion + "|" + $v.FileVersion))'],
+            timeout=30,
+        ).decode('utf-8', errors='replace').strip()
+        expected_ver = target.stem.split('-', 1)[-1]
+        parts = ver_out.split('|')
+        if len(parts) != 3 or parts[0] != '海克斯助手' or parts[1] != expected_ver or parts[2] != f'{expected_ver}.0':
+            raise ValueError(f'Built EXE metadata mismatch: got {ver_out!r}, expected 海克斯助手|{expected_ver}|{expected_ver}.0')
+        manifest_path = cache / 'manifest.json'
+        if not manifest_path.is_file():
+            raise ValueError('Extracted runtime missing manifest.json')
+        manifest_doc = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest_files = {entry['path']: entry for entry in manifest_doc.get('files', [])}
+        for name in sources():
+            if name not in manifest_files:
+                raise ValueError('Manifest missing source entry ' + name)
+        print('Extracted source and EXE metadata checks passed.', flush=True)
         env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
         env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
                    LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
@@ -244,7 +267,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag or v0.1.87')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.88')
+    parser.add_argument('--version', required=True, help='Explicit release version, e.g. 0.1.122 (no silent default)')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):

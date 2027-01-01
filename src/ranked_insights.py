@@ -1044,7 +1044,15 @@ def insights_snapshot_search_paths() -> list[Path]:
     if override:
         paths.append(Path(override))
     probe = _active_probe_dir()
-    dirs = [
+    dirs: list[Path] = []
+    try:
+        from ranked_counter_data import active_ranked_data_dir
+        active_ver_dir = active_ranked_data_dir(probe)
+        if active_ver_dir is not None:
+            dirs.append(active_ver_dir)
+    except Exception:
+        pass
+    dirs.extend([
         probe / 'ranked-data',
         probe / 'ranked-insights',
         HERE.parent / 'data',
@@ -1052,7 +1060,7 @@ def insights_snapshot_search_paths() -> list[Path]:
         ROOT / 'mvp' / 'data',
         ROOT / 'mvp-src' / 'data',
         ROOT / 'data',
-    ]
+    ])
     seen: set[Path] = set()
     for directory in dirs:
         if directory in seen:
@@ -1825,6 +1833,7 @@ def resolve_authoritative_match_lanes(
     loading_roster: dict[str, Any] | None = None,
     bp_lanes: dict[str, Any] | None = None,
     self_puuid: str | None = None,
+    my_team: str | None = None,
     insights: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Re-confirm all 10 players' canonical lanes from official Loading/In-Game sources.
@@ -1839,6 +1848,11 @@ def resolve_authoritative_match_lanes(
     my_id = _positive_int(my_champion_id)
     snap = insights if insights is not None else load_insights_snapshot()
     norm_self_puuid = self_puuid.strip().casefold() if isinstance(self_puuid, str) and self_puuid.strip() else None
+    raw_mt = str(my_team or '').strip().upper()
+    explicit_live_team: str | None = (
+        'ORDER' if raw_mt in ('ORDER', 'TEAMONE', 'BLUE')
+        else ('CHAOS' if raw_mt in ('CHAOS', 'TEAMTWO', 'RED') else None)
+    )
 
     try:
         from game_states import _champion_key
@@ -1855,7 +1869,8 @@ def resolve_authoritative_match_lanes(
 
     # 1. Parse Live Client 2999 playerlist (highest authority).
     live_rows: list[dict[str, Any]] = []
-    live_my_team: str | None = None
+    live_my_team: str | None = explicit_live_team
+    live_cid_teams: dict[int, set[str]] = {}
     if isinstance(live_playerlist, list):
         for row in live_playerlist:
             if not isinstance(row, dict):
@@ -1870,9 +1885,16 @@ def resolve_authoritative_match_lanes(
             idents = _row_identities(row)
             is_bot_row = row.get('isBot') is True
             live_rows.append({'cid': cid, 'team': team, 'pos': pos, 'idents': idents, 'isBot': is_bot_row})
+            if team and not is_bot_row:
+                live_cid_teams.setdefault(cid, set()).add(team)
             if live_my_team is None and team and not is_bot_row:
-                if (norm_self_puuid and norm_self_puuid in idents) or (my_id is not None and cid == my_id):
+                if norm_self_puuid and norm_self_puuid in idents:
                     live_my_team = team
+        # Only fall back to championId-based side detection when that champion is NOT mirrored across both teams.
+        if live_my_team is None and my_id is not None:
+            teams_for_my_id = live_cid_teams.get(my_id)
+            if teams_for_my_id and len(teams_for_my_id) == 1:
+                live_my_team = next(iter(teams_for_my_id))
 
     # 2. Parse Gameflow session teamOne/teamTwo (official loading/gameflow authority).
     gf_sides: dict[str, list[dict[str, Any]]] = {'teamOne': [], 'teamTwo': []}

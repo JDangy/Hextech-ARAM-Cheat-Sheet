@@ -2553,6 +2553,7 @@ def render_tab_stopwatch_strip(
     *,
     dock_side: str = 'right',
     hover_action: str | None = None,
+    layout_gen: int | None = None,
 ) -> tuple[Image.Image, tuple[int, int], dict[str, tuple[int, int, int, int]]] | None:
     """Render Plan A centered horizontal enemy `[Avatar D F R]` manual stopwatch dock below Tab banner.
 
@@ -2670,14 +2671,22 @@ def render_tab_stopwatch_strip(
             if not isinstance(spec, dict):
                 spec = {'slot': slot_name, 'clickable': False, 'status': 'empty', 'disabledLabel': ''}
 
-            action_name = f'timer:{row_idx}:{slot_name}'
-            clickable = bool(spec.get('clickable'))
+            player_key = row.get('playerKey')
+            spell_id_key = int(spec.get('spellId') or 0) if slot_name in ('D', 'F') else 0
+            if layout_gen is not None:
+                if isinstance(player_key, str) and player_key.strip():
+                    action_name = f'timer-id:{int(layout_gen)}:{slot_name}:{spell_id_key}:{player_key.strip()}'
+                else:
+                    action_name = None
+            else:
+                action_name = f'timer:{row_idx}:{slot_name}'
+            clickable = bool(spec.get('clickable')) and (action_name is not None)
             running = bool(spec.get('running')) and clickable
             rem_s = float(spec.get('remaining') or 0.0)
             urgent = running and (rem_s < CORNER_URGENT_REMAINING_S)
             hovered = clickable and (hover_action == action_name)
 
-            if clickable:
+            if clickable and action_name is not None:
                 hotspots[action_name] = (bx, by, bx + btn_sz, by + btn_sz)
 
             if not clickable:

@@ -454,16 +454,18 @@ def inspect_local_ranked_meta(probe_dir: Path | None = None) -> dict[str, Any]:
     """Inspect currently active ranked snapshots (prioritizing `PROBE/ranked-data` over bundled data)."""
     probe = _active_probe_dir(probe_dir)
     data_dir = ranked_data_dir(probe)
-    mf = read_json_safe(data_dir / 'manifest.json') or {}
+    active_dir = rcd.active_ranked_data_dir(probe)
+    hot_base = active_dir if active_dir is not None else data_dir
+    mf = read_json_safe(hot_base / 'manifest.json') or read_json_safe(data_dir / 'manifest.json') or {}
 
     counter_snap = None
     runes_snap = None
     insights_snap = None
     using_hot = False
 
-    hot_c = data_dir / 'ranked-counters-dual.json'
-    hot_r = data_dir / 'ranked-runes-dual.json'
-    hot_i = data_dir / 'ranked-insights-dual.json'
+    hot_c = hot_base / 'ranked-counters-dual.json'
+    hot_r = hot_base / 'ranked-runes-dual.json'
+    hot_i = hot_base / 'ranked-insights-dual.json'
     if hot_c.is_file() and hot_r.is_file() and hot_i.is_file():
         with contextlib.suppress(OSError, ValueError):
             counter_snap = rcd.load_counter_snapshot('dual', path=hot_c)
@@ -1772,18 +1774,27 @@ def _sync_ranked_data_locked(
             qq_cnt_snap = rcd.build_qq101_snapshot(
                 qq_counters_parsed, min_games=min_games, top_k=None, patch=target_patch, generated_at=gen_iso,
             )
+            qq_cnt_pub = rcd.build_qq101_snapshot(
+                qq_counters_parsed, min_games=min_games, top_k=top_k, patch=target_patch, generated_at=gen_iso,
+            )
             filtered_ov = {cid: row for cid, row in opgg_overview.items() if cid in set(target_ids)}
             op_cnt_snap = rcd.build_opgg_snapshot(
                 filtered_ov, op_counters_by_cl, region=region, tier=tier,
                 min_games=min_games, top_k=None, patch=target_patch, generated_at=gen_iso,
             )
+            op_cnt_pub = rcd.build_opgg_snapshot(
+                filtered_ov, op_counters_by_cl, region=region, tier=tier,
+                min_games=min_games, top_k=top_k, patch=target_patch, generated_at=gen_iso,
+            )
             counters_doc = rcd.fuse_dual_snapshots(qq_cnt_snap, op_cnt_snap, top_k=top_k, generated_at=gen_iso)
             if not counters_doc.get('patch'):
                 counters_doc['patch'] = target_patch
         else:
-            counters_doc = rcd.build_qq101_snapshot(
+            qq_cnt_pub = rcd.build_qq101_snapshot(
                 qq_counters_parsed, min_games=min_games, top_k=top_k, patch=target_patch, generated_at=gen_iso,
             )
+            op_cnt_pub = None
+            counters_doc = dict(qq_cnt_pub)
             counters_doc['degradedSource'] = 'qq101'
 
         # Primary lanes derived from fused counter snapshot + OP.GG overview
@@ -1960,39 +1971,114 @@ def _sync_ranked_data_locked(
         counts['addedSpellIcons'] = spell_icon_stats['downloaded']
         counts['skippedSpellIcons'] = spell_icon_stats['skipped']
 
-        # 9. Atomic commit into PROBE / 'ranked-data' + manifest.json + history (latest 20).
-        c_bytes = atomic_write_json(data_dir / 'ranked-counters-dual.json', counters_doc, compact=True)
-        r_bytes = atomic_write_json(data_dir / 'ranked-runes-dual.json', runes_doc, compact=True)
-        i_bytes = atomic_write_json(data_dir / 'ranked-insights-dual.json', insights_doc, compact=True)
+        # 9. Atomic versioned commit into PROBE/ranked-data/versions/<ver>/ + single-pointer switch (active.json).
+        # All files (dual + single-source qq101 + single-source opgg when present + runes + insights)
+        # are written and SHA-256 verified inside the versioned directory BEFORE switching active.json,
+        # guaranteeing readers never observe mixed-version snapshots if interrupted mid-write.
+        versions_root = data_dir / 'versions'
+        versions_root.mkdir(parents=True, exist_ok=True)
+        prev_active_doc = read_json_safe(data_dir / 'active.json') or {}
+        prev_active_ver = prev_active_doc.get('version') if isinstance(prev_active_doc.get('version'), str) else None
 
-        sha_map = {
-            'ranked-counters-dual.json': hashlib.sha256(c_bytes).hexdigest(),
-            'ranked-runes-dual.json': hashlib.sha256(r_bytes).hexdigest(),
-            'ranked-insights-dual.json': hashlib.sha256(i_bytes).hexdigest(),
+        bundle_payloads: dict[str, dict[str, Any]] = {
+            'ranked-counters-dual.json': counters_doc,
+            'ranked-counters-qq101.json': qq_cnt_pub,
+            'ranked-runes-dual.json': runes_doc,
+            'ranked-insights-dual.json': insights_doc,
         }
-        prev_mf = read_json_safe(data_dir / 'manifest.json') or {}
-        history = list(prev_mf.get('history') or []) if isinstance(prev_mf.get('history'), list) else []
-        history.insert(0, {
-            'updatedAt': gen_iso,
-            'patch': target_patch,
-            'qq101Date': qq_date,
-            'sources': sources_used,
-            'degradedSource': degraded_source,
-            'reason': probe_res['reason'],
-            'counts': counts,
-        })
-        manifest_doc = {
-            'schemaVersion': 1,
-            'updatedAt': gen_iso,
-            'patch': target_patch,
-            'qq101Date': qq_date,
-            'sources': sources_used,
-            'degradedSource': degraded_source,
-            'counts': counts,
-            'sha256': sha_map,
-            'history': history[:MAX_HISTORY_ENTRIES],
-        }
-        atomic_write_json(data_dir / 'manifest.json', manifest_doc, compact=False)
+        if op_cnt_pub is not None:
+            bundle_payloads['ranked-counters-opgg.json'] = op_cnt_pub
+
+        stage_id = f'stage-{os.getpid()}-{int(time.time() * 1000)}-{threading.get_ident()}'
+        stage_dir = versions_root / stage_id
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        sha_map: dict[str, str] = {}
+        try:
+            for fname, doc_obj in bundle_payloads.items():
+                raw_bytes = atomic_write_json(stage_dir / fname, doc_obj, compact=True)
+                sha_map[fname] = hashlib.sha256(raw_bytes).hexdigest()
+
+            # Compute deterministic content revision ID and verify every written file on disk.
+            rev_seed = '|'.join(f'{k}:{sha_map[k]}' for k in sorted(sha_map)).encode('ascii')
+            rev_hash = hashlib.sha256(rev_seed).hexdigest()[:16]
+            patch_slug = re.sub(r'[^0-9A-Za-z._-]', '_', target_patch or 'unknown')
+            version_id = f'{patch_slug}-{rev_hash}'
+            final_ver_dir = versions_root / version_id
+
+            for fname, expected_sha in sha_map.items():
+                actual_bytes = (stage_dir / fname).read_bytes()
+                if hashlib.sha256(actual_bytes).hexdigest() != expected_sha:
+                    raise IOError(f'Staged file checksum mismatch: {fname}')
+
+            prev_mf = read_json_safe(data_dir / 'manifest.json') or {}
+            history = list(prev_mf.get('history') or []) if isinstance(prev_mf.get('history'), list) else []
+            history.insert(0, {
+                'updatedAt': gen_iso,
+                'patch': target_patch,
+                'qq101Date': qq_date,
+                'sources': sources_used,
+                'degradedSource': degraded_source,
+                'reason': probe_res['reason'],
+                'counts': counts,
+                'version': version_id,
+            })
+            manifest_doc = {
+                'schemaVersion': 2,
+                'activeVersion': version_id,
+                'updatedAt': gen_iso,
+                'patch': target_patch,
+                'qq101Date': qq_date,
+                'sources': sources_used,
+                'degradedSource': degraded_source,
+                'counts': counts,
+                'sha256': sha_map,
+                'history': history[:MAX_HISTORY_ENTRIES],
+            }
+            atomic_write_json(stage_dir / 'manifest.json', manifest_doc, compact=False)
+
+            if final_ver_dir.exists():
+                if final_ver_dir != stage_dir:
+                    # Same content revision already exists; verify its files before reusing.
+                    all_ok = all(
+                        (final_ver_dir / fn).is_file()
+                        and hashlib.sha256((final_ver_dir / fn).read_bytes()).hexdigest() == sh
+                        for fn, sh in sha_map.items()
+                    )
+                    if not all_ok:
+                        shutil.rmtree(final_ver_dir, ignore_errors=True)
+                        os.replace(stage_dir, final_ver_dir)
+                    else:
+                        atomic_write_json(final_ver_dir / 'manifest.json', manifest_doc, compact=False)
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+            else:
+                os.replace(stage_dir, final_ver_dir)
+
+            # Single atomic pointer switch!
+            active_pointer = {
+                'schemaVersion': 1,
+                'version': version_id,
+                'previousVersion': prev_active_ver if prev_active_ver != version_id else prev_active_doc.get('previousVersion'),
+                'patch': target_patch,
+                'updatedAt': gen_iso,
+                'sources': sources_used,
+                'files': sha_map,
+            }
+            atomic_write_json(data_dir / 'active.json', active_pointer, compact=False)
+            atomic_write_json(data_dir / 'manifest.json', manifest_doc, compact=False)
+
+            # Prune old versioned snapshots, keeping current + previous 1 rollback version.
+            keep_vers = {version_id}
+            if active_pointer.get('previousVersion'):
+                keep_vers.add(str(active_pointer['previousVersion']))
+            for child in versions_root.iterdir():
+                if child.is_dir() and child.name not in keep_vers:
+                    with contextlib.suppress(OSError):
+                        shutil.rmtree(child)
+        except Exception:
+            with contextlib.suppress(OSError):
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir)
+            raise
 
         # Clean up finished checkpoint cache & hot-reload caches in-process.
         _cleanup_cache_buckets(cache_root, keep_bucket=None)

@@ -179,7 +179,24 @@ def _installed_game_build_light():
     return None
 
 
+def _active_ranked_version_dir(probe_dir=None):
+    data_dir = _ranked_data_dir(probe_dir)
+    ptr = _read_json_safe(data_dir / 'active.json')
+    if not isinstance(ptr, dict):
+        return None
+    ver = ptr.get('version')
+    if not isinstance(ver, str) or not ver.strip() or '/' in ver or '\\' in ver or '..' in ver:
+        return None
+    target = data_dir / 'versions' / ver.strip()
+    return target if target.is_dir() else None
+
+
 def _find_ranked_snapshot_file(filename, probe_dir=None):
+    active_ver = _active_ranked_version_dir(probe_dir)
+    if active_ver is not None:
+        cand = active_ver / filename
+        if cand.is_file():
+            return cand, True
     hot = _ranked_data_dir(probe_dir) / filename
     if hot.is_file():
         return hot, True
@@ -396,12 +413,27 @@ def clear_ranked_ledger(db_path=None):
     }
 
 
-def ranked_ledger_dashboard(db_path=None, limit_recent=20, *, sync=False, max_sync_games=35):
+def _read_ranked_sgp_enabled(probe_dir=None):
+    """Read user's `ranked_sgp_enabled` preference from local settings.json (default True if absent)."""
+    try:
+        settings_path = _active_probe_dir(probe_dir) / 'settings.json'
+        if not settings_path.is_file():
+            return True
+        doc = json.loads(settings_path.read_text(encoding='utf-8'))
+        if isinstance(doc, dict) and 'ranked_sgp_enabled' in doc:
+            return bool(doc['ranked_sgp_enabled'])
+    except (OSError, ValueError, TypeError):
+        pass
+    return True
+
+
+def ranked_ledger_dashboard(db_path=None, limit_recent=20, *, sync=False, max_sync_games=35, probe_dir=None, sgp_enabled=None, budget_s=45.0):
     """Aggregate the local 14m ranked laning ledger for the desktop review page.
 
     Default (`sync=False`) is strictly read-only with zero network calls and zero heavy imports.
     When `sync=True` (explicit user click on Refresh button), performs one phase-gated recent
-    ranked sync (strictly skipped during active matches) before aggregating the latest DB rows.
+    ranked sync (strictly skipped during active matches, honoring user's `ranked_sgp_enabled`
+    preference and a bounded internal budget below the desktop timeout) before aggregating.
     """
     from ranked_ledger import summarize_ledger_dashboard
 
@@ -410,15 +442,19 @@ def ranked_ledger_dashboard(db_path=None, limit_recent=20, *, sync=False, max_sy
         from ranked_ledger import RankedLedgerService, RankedLedgerStore
         from ranked_stats import LocalRankedClient
 
+        eff_sgp = (
+            (lambda: _read_ranked_sgp_enabled(probe_dir))
+            if sgp_enabled is None else sgp_enabled
+        )
         store = RankedLedgerStore(db_path)
-        client = LocalRankedClient(max_workers=1, sgp_enabled=True)
+        client = LocalRankedClient(max_workers=1, sgp_enabled=eff_sgp)
         svc = RankedLedgerService(
             store=store,
             client=client,
             polite_delay_range=(0.10, 0.18),
         )
         try:
-            sync_result = svc.sync_recent_now(max_games=max_sync_games)
+            sync_result = svc.sync_recent_now(max_games=max_sync_games, budget_s=budget_s)
         except Exception as exc:
             err_code = re.sub(r'[^A-Za-z0-9_]', '', type(exc).__name__)[:40] or 'Exception'
             sync_result = {

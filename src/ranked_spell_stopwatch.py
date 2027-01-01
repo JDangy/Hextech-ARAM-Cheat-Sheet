@@ -433,6 +433,33 @@ def _resolve_slot_spell_id(
     return None
 
 
+def _resolve_player_identity_key(player: dict[str, Any], team_cid_counts: dict[int, int]) -> str | None:
+    """Compute a stable within-match enemy player identity key (PUUID first, else team-unique championId)."""
+    if not isinstance(player, dict):
+        return None
+    raw_puuid = player.get('puuid')
+    if isinstance(raw_puuid, str):
+        cleaned = raw_puuid.strip().lower()
+        if cleaned and cleaned != '00000000-0000-0000-0000-000000000000' and len(cleaned) >= 8:
+            return f'puuid:{cleaned}'
+    cid = _positive_int(player.get('championId'))
+    if cid is not None and team_cid_counts.get(cid, 0) == 1:
+        return f'cid:{cid}'
+    return None
+
+
+def make_stopwatch_timer_key(
+    match_key: Any,
+    enemy_team: str | None,
+    player_key: str,
+    slot: str,
+    spell_id: int | None = None,
+) -> tuple[Any, str, str, str, int]:
+    """Canonical identity key `(match_key, enemy_team, player_identity_key, slot, spell_id)`."""
+    sid = int(spell_id) if (slot in ('D', 'F') and isinstance(spell_id, int) and spell_id > 0) else 0
+    return (match_key, str(enemy_team or '').upper(), str(player_key), str(slot), sid)
+
+
 def build_enemy_stopwatch_rows(
     enemy_team: list[dict[str, Any]],
     live_playerlist: list[dict[str, Any]] | None = None,
@@ -440,7 +467,7 @@ def build_enemy_stopwatch_rows(
     enemy_live_team: str | None = None,
     game_time: float | None = None,
     snapshot: dict[str, Any] | None = None,
-    sticky_spells: dict[tuple[int, str], int] | None = None,
+    sticky_spells: dict[tuple[Any, str], int] | None = None,
     diag_log: Any = None,
     diag_seen: set[tuple[Any, ...]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -454,6 +481,12 @@ def build_enemy_stopwatch_rows(
         aligned_team: list[dict[str, Any] | None] = align_team_to_canonical_slots(raw_team)
     else:
         aligned_team = [valid_team[0] if valid_team else None, None, None, None, None]
+
+    team_cid_counts: dict[int, int] = {}
+    for p in valid_team:
+        pcid = _positive_int(p.get('championId'))
+        if pcid is not None:
+            team_cid_counts[pcid] = team_cid_counts.get(pcid, 0) + 1
 
     # 3-tier 2999 lookup: (enemy_live_team, championId) -> (enemy_live_team, unique canonical_position) -> cross-team unique championId.
     live_by_team_cid: dict[int, dict[str, Any]] = {}
@@ -489,6 +522,8 @@ def build_enemy_stopwatch_rows(
             rows.append({
                 'rowIndex': row_idx,
                 'championId': None,
+                'playerKey': None,
+                'enemyTeam': target_team,
                 'level': None,
                 'abilityHaste': 0,
                 'ultimateHaste': 0,
@@ -502,10 +537,15 @@ def build_enemy_stopwatch_rows(
             continue
 
         cid = _positive_int(player.get('championId'))
+        player_key = _resolve_player_identity_key(player, team_cid_counts)
         player_pos = normalize_lane(player.get('position'))
         live_row = live_by_team_cid.get(cid) if cid is not None else None
         if live_row is None and player_pos is not None:
-            live_row = live_by_team_pos.get(player_pos)
+            cand_live = live_by_team_pos.get(player_pos)
+            if isinstance(cand_live, dict):
+                cand_cid = _live_player_champion_id(cand_live)
+                if cid is None or cand_cid is None or cand_cid == cid:
+                    live_row = cand_live
         if live_row is None and cid is not None:
             live_row = live_by_unique_cid.get(cid)
         if live_row is None and isinstance(player.get('livePlayer'), dict):
@@ -584,6 +624,8 @@ def build_enemy_stopwatch_rows(
         rows.append({
             'rowIndex': row_idx,
             'championId': cid,
+            'playerKey': player_key,
+            'enemyTeam': target_team,
             'level': level,
             'abilityHaste': haste['abilityHaste'],
             'ultimateHaste': haste['ultimateHaste'],
@@ -595,7 +637,12 @@ def build_enemy_stopwatch_rows(
 
 
 class RankedSpellStopwatch:
-    """In-memory pure-local manual countdown state machine for the 5 enemy rows x [D, F, R]."""
+    """In-memory pure-local manual countdown state machine for the 5 enemy rows x [D, F, R].
+
+    Running timers bind to stable identity keys `(match_key, enemy_team, player_identity_key, slot, spell_id)`
+    so lane reordering never transfers a running timer to a different champion.
+    Legacy `(row_idx, slot)` calls remain supported for offline previews and unit tests.
+    """
 
     def __init__(
         self,
@@ -608,14 +655,14 @@ class RankedSpellStopwatch:
         self.adjust_step = max(1.0, float(adjust_step))
         self.click_delay_seconds = max(0.0, float(click_delay_seconds))
         self._match_key: Any = None
-        self._timers: dict[tuple[int, str], dict[str, float]] = {}
-        self._sticky_spells: dict[tuple[int, str], int] = {}
+        self._timers: dict[Any, dict[str, float]] = {}
+        self._sticky_spells: dict[tuple[Any, str], int] = {}
         self._diag_logged: set[tuple[Any, ...]] = set()
         self._anchor_game_time: float | None = None
         self._anchor_mono: float | None = None
 
     @property
-    def sticky_spells(self) -> dict[tuple[int, str], int]:
+    def sticky_spells(self) -> dict[tuple[Any, str], int]:
         return self._sticky_spells
 
     @property
@@ -671,6 +718,16 @@ class RankedSpellStopwatch:
             del self._timers[k]
         return len(expired)
 
+    def timer_key_for(
+        self,
+        *,
+        player_key: str,
+        slot: str,
+        enemy_team: str | None = None,
+        spell_id: int | None = None,
+    ) -> tuple[Any, str, str, str, int]:
+        return make_stopwatch_timer_key(self._match_key, enemy_team, player_key, slot, spell_id)
+
     def handle_click(
         self,
         row_idx: int,
@@ -678,20 +735,35 @@ class RankedSpellStopwatch:
         button: str,
         effective_cd: int | float | None,
         *,
+        player_key: str | None = None,
+        enemy_team: str | None = None,
+        spell_id: int | None = None,
         game_time: float | None = None,
         mono: float | None = None,
     ) -> bool:
-        """Process a left/right click on `(row_idx, slot)`.
+        """Process a left/right click on a stable player identity (or legacy `(row_idx, slot)`).
 
         - Left click idle -> start countdown using `effective_cd`.
         - Left click running -> after 0.4s anti-double-click throttle, subtract 10s (<= 0 resets to idle).
         - Right click running -> immediately clear back to idle.
         """
-        if not (0 <= int(row_idx) < 5) or slot not in SLOTS:
+        if slot not in SLOTS:
             return False
+        if player_key is not None:
+            if not isinstance(player_key, str) or not player_key.strip():
+                return False
+            key: Any = self.timer_key_for(
+                player_key=player_key.strip(),
+                slot=slot,
+                enemy_team=enemy_team,
+                spell_id=spell_id,
+            )
+        else:
+            if not (0 <= int(row_idx) < 5):
+                return False
+            key = (int(row_idx), slot)
         now, mono_now = self._resolve_now(game_time, mono=mono)
         self.prune_expired(game_time=game_time, mono=mono_now)
-        key = (int(row_idx), slot)
         btn = str(button or '').lower()
 
         if btn == 'right':
@@ -733,6 +805,9 @@ class RankedSpellStopwatch:
         remaining: float,
         duration: float,
         *,
+        player_key: str | None = None,
+        enemy_team: str | None = None,
+        spell_id: int | None = None,
         game_time: float = 900.0,
         mono: float = 100.0,
     ) -> None:
@@ -740,21 +815,41 @@ class RankedSpellStopwatch:
         now, mono_now = self._resolve_now(game_time, mono=mono)
         dur = max(1.0, float(duration))
         rem = max(0.1, min(dur, float(remaining)))
-        self._timers[(int(row_idx), slot)] = {
+        key: Any = (
+            self.timer_key_for(player_key=player_key, slot=slot, enemy_team=enemy_team, spell_id=spell_id)
+            if player_key
+            else (int(row_idx), slot)
+        )
+        self._timers[key] = {
             'startedAt': now - (dur - rem),
             'readyAt': now + rem,
             'duration': dur,
             'lastClickMono': mono_now - 1.0,
         }
 
-    def get_remaining(self, row_idx: int, slot: str, *, game_time: float | None = None, mono: float | None = None) -> float:
+    def get_remaining(
+        self,
+        row_idx: int,
+        slot: str,
+        *,
+        player_key: str | None = None,
+        enemy_team: str | None = None,
+        spell_id: int | None = None,
+        game_time: float | None = None,
+        mono: float | None = None,
+    ) -> float:
         now, _ = self._resolve_now(game_time, mono=mono)
-        entry = self._timers.get((int(row_idx), slot))
+        key: Any = (
+            self.timer_key_for(player_key=player_key, slot=slot, enemy_team=enemy_team, spell_id=spell_id)
+            if player_key
+            else (int(row_idx), slot)
+        )
+        entry = self._timers.get(key)
         if entry is None:
             return 0.0
         rem = entry['readyAt'] - now
         if rem <= 0.0:
-            del self._timers[(int(row_idx), slot)]
+            del self._timers[key]
             return 0.0
         return rem
 
@@ -762,15 +857,15 @@ class RankedSpellStopwatch:
         self.prune_expired(game_time=game_time, mono=mono)
         return bool(self._timers)
 
-    def render_tick_signature(self, *, game_time: float | None = None, mono: float | None = None) -> tuple[tuple[int, str, int], ...]:
+    def render_tick_signature(self, *, game_time: float | None = None, mono: float | None = None) -> tuple[tuple[str, int], ...]:
         """Compact 1Hz-granular signature of running timers (integer ceiling seconds)."""
         now, _ = self._resolve_now(game_time, mono=mono)
         self.prune_expired(game_time=game_time, mono=mono)
-        out: list[tuple[int, str, int]] = []
-        for (r, s), entry in sorted(self._timers.items()):
+        out: list[tuple[str, int]] = []
+        for k, entry in sorted(self._timers.items(), key=lambda kv: repr(kv[0])):
             rem = max(0.0, entry['readyAt'] - now)
             if rem > 0.0:
-                out.append((r, s, int(math.ceil(rem))))
+                out.append((repr(k), int(math.ceil(rem))))
         return tuple(out)
 
     def apply_to_rows(
@@ -786,10 +881,26 @@ class RankedSpellStopwatch:
         out: list[dict[str, Any]] = []
         for row in row_specs:
             r_idx = int(row.get('rowIndex', len(out)))
+            player_key = row.get('playerKey')
+            enemy_team = row.get('enemyTeam')
             new_slots: dict[str, dict[str, Any]] = {}
             for slot_name in SLOTS:
                 spec = dict((row.get('slots') or {}).get(slot_name) or {'slot': slot_name, 'clickable': False})
-                entry = self._timers.get((r_idx, slot_name))
+                lookup_key: Any = None
+                entry = None
+                if isinstance(player_key, str) and player_key.strip():
+                    id_key = self.timer_key_for(
+                        player_key=player_key.strip(),
+                        slot=slot_name,
+                        enemy_team=enemy_team,
+                        spell_id=spec.get('spellId'),
+                    )
+                    if id_key in self._timers:
+                        lookup_key = id_key
+                        entry = self._timers[id_key]
+                if entry is None and (r_idx, slot_name) in self._timers:
+                    lookup_key = (r_idx, slot_name)
+                    entry = self._timers[lookup_key]
                 if entry is not None and spec.get('clickable'):
                     rem = max(0.0, entry['readyAt'] - now)
                     if rem > 0.0:
@@ -803,7 +914,7 @@ class RankedSpellStopwatch:
                             'duration': dur,
                         })
                     else:
-                        del self._timers[(r_idx, slot_name)]
+                        del self._timers[lookup_key]
                         spec.update({'running': False, 'remaining': 0.0, 'displaySec': 0, 'progress': 0.0, 'urgent': False})
                 else:
                     spec.update({'running': False, 'remaining': 0.0, 'displaySec': 0, 'progress': 0.0, 'urgent': False})

@@ -117,8 +117,16 @@ internal static class Program {
                 string runningVer = DetectRunningDesktopVersion();
                 bool allowTakeover = takeoverElevated || IsNewerVersion(currentVer, runningVer);
                 if (allowTakeover) {
-                    if (TryTakeOverOlderInstance(mutex, runningVer, currentVer, takeoverElevated)) {
+                    TakeoverOutcome outcome = TryTakeOverOlderInstance(mutex, runningVer, currentVer, takeoverElevated);
+                    if (outcome == TakeoverOutcome.Acquired) {
                         first = true;
+                    } else if (outcome == TakeoverOutcome.BlockedInMatch) {
+                        Log("desktop takeover deferred: existing instance is in active match");
+                        MessageBox.Show(
+                            "检测到当前正处于英雄联盟选人或对局中，为避免中断局内浮层，已暂缓接管。\r\n\r\n" +
+                            "请在本局结束后重新打开新版程序。",
+                            "海克斯助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return 0;
                     } else if (takeoverElevated) {
                         Log("desktop elevated takeover timed out");
                         return 0;
@@ -148,6 +156,7 @@ internal static class Program {
                     RecordRunningInstance();
                     try {
                         Bundle = StandaloneBundle.Ensure();
+                        CacheCleaner.RecordRuntimePairing(Root, CurrentAppVersion(), Bundle);
                         if (automatic && client.WaitOne(0)) return 0;
                         Log("desktop launch: " + (automatic ? "league-client pid=" + client.Pid : "manual") + " | " + Root);
                         using (var window = new AssistantWindow(false)) {
@@ -263,22 +272,132 @@ internal static class Program {
         } catch (Exception) { }
         return null;
     }
-    static bool TryTakeOverOlderInstance(Mutex mutex, string runningVer, string currentVer, bool elevatedTakeover = false) {
+    internal enum TakeoverOutcome {
+        Acquired,
+        BlockedInMatch,
+        TimedOut,
+        Unavailable
+    }
+    internal sealed class TakeoverHandshake {
+        internal string RequestId;
+        internal int RequesterPid;
+        internal long ExpiresUtcTicks;
+        internal string Reason;
+    }
+    internal static bool IsTakeoverRequestValid(TakeoverHandshake req, int currentPid, long nowUtcTicks, Func<int, bool> isAlive) {
+        if (req == null || String.IsNullOrWhiteSpace(req.RequestId)) return false;
+        if (req.RequesterPid <= 0 || req.RequesterPid == currentPid) return false;
+        if (req.ExpiresUtcTicks <= nowUtcTicks) return false;
+        return isAlive != null && isAlive(req.RequesterPid);
+    }
+    static void ClearTakeoverRequest(string expectedRequestId) {
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstanceRegistryKey, true)) {
+                if (key == null) return;
+                string stored = key.GetValue("TakeoverRequestId") as string;
+                if (String.IsNullOrEmpty(expectedRequestId) || String.Equals(stored, expectedRequestId, StringComparison.Ordinal)) {
+                    key.DeleteValue("TakeoverRequestId", false);
+                    key.DeleteValue("TakeoverRequesterPid", false);
+                    key.DeleteValue("TakeoverExpiresUtcTicks", false);
+                    key.DeleteValue("TakeoverReason", false);
+                }
+            }
+        } catch (Exception) { }
+    }
+    internal static TakeoverHandshake ReadTakeoverRequest() {
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstanceRegistryKey)) {
+                if (key == null) return null;
+                string reqId = key.GetValue("TakeoverRequestId") as string;
+                object pidObj = key.GetValue("TakeoverRequesterPid");
+                object expObj = key.GetValue("TakeoverExpiresUtcTicks");
+                long expTicks = 0;
+                if (expObj is long) expTicks = (long)expObj;
+                else if (expObj is string) Int64.TryParse((string)expObj, out expTicks);
+                if (String.IsNullOrWhiteSpace(reqId) || !(pidObj is int)) return null;
+                return new TakeoverHandshake {
+                    RequestId = reqId,
+                    RequesterPid = (int)pidObj,
+                    ExpiresUtcTicks = expTicks,
+                    Reason = key.GetValue("TakeoverReason") as string
+                };
+            }
+        } catch (Exception) { return null; }
+    }
+    internal static void WriteTakeoverReply(string requestId, string status) {
+        if (String.IsNullOrWhiteSpace(requestId)) return;
+        try {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(InstanceRegistryKey)) {
+                key.SetValue("TakeoverReplyId", requestId, RegistryValueKind.String);
+                key.SetValue("TakeoverReplyStatus", status ?? "", RegistryValueKind.String);
+            }
+        } catch (Exception) { }
+    }
+    static string ReadTakeoverReply(string requestId) {
+        if (String.IsNullOrWhiteSpace(requestId)) return null;
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstanceRegistryKey)) {
+                if (key == null) return null;
+                string replyId = key.GetValue("TakeoverReplyId") as string;
+                if (!String.Equals(replyId, requestId, StringComparison.Ordinal)) return null;
+                return key.GetValue("TakeoverReplyStatus") as string;
+            }
+        } catch (Exception) { return null; }
+    }
+    static TakeoverOutcome TryTakeOverOlderInstance(Mutex mutex, string runningVer, string currentVer, bool elevatedTakeover = false) {
         Log((elevatedTakeover ? "desktop elevated takeover: " : "desktop upgrade takeover: ")
             + "current=" + currentVer + " replacing running=" + (runningVer ?? "unknown"));
+        string reqId = Guid.NewGuid().ToString("N");
+        int currentPid = Process.GetCurrentProcess().Id;
+        long expiresTicks = DateTime.UtcNow.AddSeconds(11).Ticks;
+        try {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(InstanceRegistryKey)) {
+                key.SetValue("TakeoverRequestId", reqId, RegistryValueKind.String);
+                key.SetValue("TakeoverRequesterPid", currentPid, RegistryValueKind.DWord);
+                key.SetValue("TakeoverExpiresUtcTicks", expiresTicks.ToString(System.Globalization.CultureInfo.InvariantCulture), RegistryValueKind.String);
+                key.SetValue("TakeoverReason", elevatedTakeover ? "elevated" : "upgrade", RegistryValueKind.String);
+                key.DeleteValue("TakeoverReplyId", false);
+                key.DeleteValue("TakeoverReplyStatus", false);
+            }
+        } catch (Exception ex) {
+            Log("desktop takeover handshake write failed: " + ex.Message);
+        }
         try {
             using (var exitEvent = EventWaitHandle.OpenExisting(UpgradeExitEvent)) exitEvent.Set();
         } catch (WaitHandleCannotBeOpenedException) {
-            return false;
+            ClearTakeoverRequest(reqId);
+            return TakeoverOutcome.Unavailable;
         } catch (UnauthorizedAccessException ex) {
+            ClearTakeoverRequest(reqId);
             Log("desktop takeover signal denied: " + ex.Message);
-            return false;
+            return TakeoverOutcome.Unavailable;
         } catch (Exception ex) {
+            ClearTakeoverRequest(reqId);
             Log("desktop takeover signal failed: " + ex.Message);
-            return false;
+            return TakeoverOutcome.Unavailable;
         }
-        try { return mutex.WaitOne(12000); }
-        catch (AbandonedMutexException) { return true; }
+        DateTime deadline = DateTime.UtcNow.AddSeconds(12);
+        try {
+            while (DateTime.UtcNow < deadline) {
+                try {
+                    if (mutex.WaitOne(150)) {
+                        ClearTakeoverRequest(reqId);
+                        return TakeoverOutcome.Acquired;
+                    }
+                } catch (AbandonedMutexException) {
+                    ClearTakeoverRequest(reqId);
+                    return TakeoverOutcome.Acquired;
+                }
+                string reply = ReadTakeoverReply(reqId);
+                if (String.Equals(reply, "rejected_in_match", StringComparison.Ordinal)) {
+                    ClearTakeoverRequest(reqId);
+                    return TakeoverOutcome.BlockedInMatch;
+                }
+            }
+        } finally {
+            ClearTakeoverRequest(reqId);
+        }
+        return TakeoverOutcome.TimedOut;
     }
     internal static void ConfigureDpi() {
         // .NET Framework otherwise keeps legacy system-DPI behavior for
@@ -476,6 +595,7 @@ internal static class Program {
     [DataMember] public int totalKills14;
     [DataMember] public int totalDeaths14;
     [DataMember] public int timelineGames;
+    [DataMember] public bool hasTimelineKd;
 }
 [DataContract] internal sealed class RankedLedgerRecentMatch {
     [DataMember] public long gameId;
@@ -552,6 +672,41 @@ internal static class CacheCleaner {
         new System.Text.RegularExpressions.Regex(@"^[0-9]+(\.[0-9]+){1,3}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     static readonly System.Text.RegularExpressions.Regex BundleDirPattern =
         new System.Text.RegularExpressions.Regex(@"^r6-[0-9a-fA-F]{8,64}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    static readonly System.Text.RegularExpressions.Regex ReleaseInstallerNamePattern =
+        new System.Text.RegularExpressions.Regex(@"^HextechAssistant-[0-9]+(\.[0-9]+){1,3}\.exe$", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    static readonly System.Text.RegularExpressions.Regex InstallerTempPattern =
+        new System.Text.RegularExpressions.Regex(@"^(海克斯符文助手\.exe|海克斯助手游戏联动\.exe)\.[0-9a-fA-F]{32}\.tmp$", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    const string RuntimePairingRegistryKey = @"Software\LOLHextechAssistant\BundlePairing";
+
+    internal static void RecordRuntimePairing(string appDir, string appVersion, string bundleDir) {
+        try {
+            string normApp = NormalizeDir(appDir);
+            string normBundle = NormalizeDir(bundleDir);
+            if (String.IsNullOrEmpty(normApp) || String.IsNullOrEmpty(normBundle)) return;
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RuntimePairingRegistryKey)) {
+                key.SetValue(normApp, normBundle, RegistryValueKind.String);
+                if (!String.IsNullOrWhiteSpace(appVersion))
+                    key.SetValue("ver:" + appVersion.Trim(), normBundle, RegistryValueKind.String);
+            }
+        } catch (Exception) { }
+    }
+
+    static Dictionary<string, string> ReadRuntimePairings() {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RuntimePairingRegistryKey)) {
+                if (key == null) return map;
+                foreach (string name in key.GetValueNames()) {
+                    string val = key.GetValue(name) as string;
+                    if (!String.IsNullOrWhiteSpace(name) && !String.IsNullOrWhiteSpace(val)) {
+                        string normVal = NormalizeDir(val);
+                        if (!String.IsNullOrEmpty(normVal)) map[name] = normVal;
+                    }
+                }
+            }
+        } catch (Exception) { }
+        return map;
+    }
 
     static string NormalizeDir(string path) {
         if (String.IsNullOrWhiteSpace(path)) return null;
@@ -561,6 +716,15 @@ internal static class CacheCleaner {
     static bool SameDir(string a, string b) {
         return !String.IsNullOrEmpty(a) && !String.IsNullOrEmpty(b) && String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
+    static bool PathsOverlap(string dirA, string dirB) {
+        string a = NormalizeDir(dirA), b = NormalizeDir(dirB);
+        if (String.IsNullOrEmpty(a) || String.IsNullOrEmpty(b)) return false;
+        if (SameDir(a, b)) return true;
+        string aPrefix = a + Path.DirectorySeparatorChar;
+        string bPrefix = b + Path.DirectorySeparatorChar;
+        return b.StartsWith(aPrefix, StringComparison.OrdinalIgnoreCase)
+            || a.StartsWith(bPrefix, StringComparison.OrdinalIgnoreCase);
+    }
     static bool IsDirectSafeChild(string parentFull, DirectoryInfo child) {
         if (String.IsNullOrEmpty(parentFull) || child == null) return false;
         try {
@@ -569,15 +733,175 @@ internal static class CacheCleaner {
             if (String.IsNullOrEmpty(childFull)) return false;
             string expectedPrefix = parentFull + Path.DirectorySeparatorChar;
             if (!childFull.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)) return false;
-            if (String.Equals(child.Name, "run", StringComparison.OrdinalIgnoreCase)) return false;
+            if (String.Equals(child.Name, "run", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(child.Name, "user-data", StringComparison.OrdinalIgnoreCase)) return false;
             return true;
         } catch (Exception) { return false; }
     }
-    static bool ContainsProtectedLedger(string dirPath) {
+    static bool IsProtectedUserDirName(string name) {
+        if (String.IsNullOrWhiteSpace(name)) return true;
+        return String.Equals(name, "user-data", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(name, "run", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(name, "profile", StringComparison.OrdinalIgnoreCase);
+    }
+    static bool IsProtectedUserFileName(string fileName) {
+        if (String.IsNullOrWhiteSpace(fileName)) return true;
+        string lower = fileName.ToLowerInvariant();
+        if (lower.EndsWith(".db", StringComparison.Ordinal)
+            || lower.EndsWith(".db-wal", StringComparison.Ordinal)
+            || lower.EndsWith(".db-shm", StringComparison.Ordinal)
+            || lower.EndsWith(".db-journal", StringComparison.Ordinal)
+            || lower.EndsWith(".sqlite", StringComparison.Ordinal)
+            || lower.EndsWith(".sqlite3", StringComparison.Ordinal))
+            return true;
+        if (lower == "settings.json"
+            || lower == "updater-config.json"
+            || lower == "card-layouts.json"
+            || lower == "ranked_preview.json"
+            || lower == "states.jsonl"
+            || lower == "desktop.log"
+            || lower.Contains("ledger")
+            || lower.Contains("token")
+            || lower.Contains("secret")
+            || lower.Contains("credential"))
+            return true;
+        return false;
+    }
+    static bool IsWhitelistedAppFile(string fileName) {
+        if (String.IsNullOrWhiteSpace(fileName)) return false;
+        return String.Equals(fileName, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(fileName, "海克斯助手游戏联动.exe", StringComparison.OrdinalIgnoreCase)
+            || ReleaseInstallerNamePattern.IsMatch(fileName)
+            || InstallerTempPattern.IsMatch(fileName);
+    }
+    static bool HasAnyProtectedUserContentRecursive(string dirPath, ICollection<string> protectedRoots) {
+        string normDir = NormalizeDir(dirPath);
+        if (String.IsNullOrEmpty(normDir)) return true;
+        if (protectedRoots != null) {
+            foreach (string root in protectedRoots) {
+                if (PathsOverlap(normDir, root)) return true;
+            }
+        }
+        var stack = new Stack<string>();
+        stack.Push(normDir);
         try {
-            return File.Exists(Path.Combine(dirPath, "ranked_ledger.db"))
-                || File.Exists(Path.Combine(dirPath, "ranked-ledger.db"));
-        } catch (Exception) { return true; }
+            while (stack.Count > 0) {
+                string current = stack.Pop();
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+                if (protectedRoots != null) {
+                    foreach (string root in protectedRoots) {
+                        if (PathsOverlap(current, root)) return true;
+                    }
+                }
+                foreach (string file in Directory.GetFiles(current)) {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return true;
+                    if (IsProtectedUserFileName(Path.GetFileName(file))) return true;
+                }
+                foreach (string sub in Directory.GetDirectories(current)) {
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) return true;
+                    if (IsProtectedUserDirName(Path.GetFileName(sub))) return true;
+                    stack.Push(sub);
+                }
+            }
+            return false;
+        } catch (Exception) {
+            // Fail closed on any scan/permission/IO error: never delete when safety cannot be proven.
+            return true;
+        }
+    }
+    static bool IsSafeWhitelistedAppDir(string dirPath, ICollection<string> protectedRoots, out List<string> whitelistedFiles) {
+        whitelistedFiles = new List<string>();
+        if (HasAnyProtectedUserContentRecursive(dirPath, protectedRoots)) return false;
+        try {
+            // Release app/<ver> directories only hold known release executables.
+            // Any subdirectory (such as user-data or custom folders) or unknown file aborts deletion.
+            if (Directory.GetDirectories(dirPath).Length > 0) return false;
+            foreach (string file in Directory.GetFiles(dirPath)) {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return false;
+                string name = Path.GetFileName(file);
+                if (!IsWhitelistedAppFile(name)) return false;
+                whitelistedFiles.Add(file);
+            }
+            return true;
+        } catch (Exception) {
+            whitelistedFiles.Clear();
+            return false;
+        }
+    }
+    [DataContract] sealed class BundleManifestEntry {
+        [DataMember(Name = "path")] public string path;
+    }
+    [DataContract] sealed class BundleManifestDoc {
+        [DataMember(Name = "files")] public BundleManifestEntry[] files;
+    }
+    static HashSet<string> TryReadBundleManifestAllowed(string bundleDir) {
+        string manifestPath = Path.Combine(bundleDir, "manifest.json");
+        if (!File.Exists(manifestPath)) return null;
+        try {
+            using (var stream = new FileStream(manifestPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                var doc = (BundleManifestDoc)new DataContractJsonSerializer(typeof(BundleManifestDoc)).ReadObject(stream);
+                if (doc == null || doc.files == null) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "manifest.json", ".complete" };
+                foreach (var entry in doc.files) {
+                    if (entry != null && !String.IsNullOrWhiteSpace(entry.path)) {
+                        allowed.Add(entry.path.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar));
+                    }
+                }
+                return allowed;
+            }
+        } catch (Exception) {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+    static bool IsSafeBundleDir(string dirPath, ICollection<string> protectedRoots) {
+        if (HasAnyProtectedUserContentRecursive(dirPath, protectedRoots)) return false;
+        try {
+            string normRoot = NormalizeDir(dirPath);
+            if (String.IsNullOrEmpty(normRoot)) return false;
+            HashSet<string> manifestAllowed = TryReadBundleManifestAllowed(normRoot);
+            if (manifestAllowed != null) {
+                if (manifestAllowed.Count == 0) return false;
+                var stack = new Stack<string>();
+                stack.Push(normRoot);
+                while (stack.Count > 0) {
+                    string current = stack.Pop();
+                    foreach (string file in Directory.GetFiles(current)) {
+                        string rel = file.Substring(normRoot.Length).TrimStart(Path.DirectorySeparatorChar);
+                        if (manifestAllowed.Contains(rel)) continue;
+                        string fileName = Path.GetFileName(file);
+                        string parentName = Path.GetFileName(Path.GetDirectoryName(file));
+                        if (String.Equals(parentName, "__pycache__", StringComparison.OrdinalIgnoreCase)
+                            && fileName.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase)) continue;
+                        return false;
+                    }
+                    foreach (string sub in Directory.GetDirectories(current)) {
+                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) return false;
+                        stack.Push(sub);
+                    }
+                }
+            }
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+    static HashSet<string> CollectActiveProcessDirs() {
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try {
+            int mySession = Process.GetCurrentProcess().SessionId;
+            foreach (Process proc in Process.GetProcesses()) {
+                using (proc) {
+                    try {
+                        if (proc.SessionId != mySession) continue;
+                        string img = LeagueAutoStart.ProcessImagePath(proc.Id);
+                        if (String.IsNullOrEmpty(img)) continue;
+                        string parent = NormalizeDir(Path.GetDirectoryName(img));
+                        if (!String.IsNullOrEmpty(parent)) dirs.Add(parent);
+                    } catch (Exception) { }
+                }
+            }
+        } catch (Exception) { }
+        return dirs;
     }
     static long MeasureDirectoryBytes(string dirPath) {
         long total = 0;
@@ -602,14 +926,56 @@ internal static class CacheCleaner {
         }
         return total;
     }
-    static List<string> SelectRemovableAppDirs(string appRoot, string currentAppDir, string currentAppVersion) {
+    static bool DeleteDirectoryNonRecursiveSafe(string dirPath, bool appWhitelistOnly, ICollection<string> protectedRoots) {
+        if (appWhitelistOnly) {
+            List<string> files;
+            if (!IsSafeWhitelistedAppDir(dirPath, protectedRoots, out files)) return false;
+            foreach (string file in files) {
+                File.Delete(file);
+            }
+            if (Directory.GetFiles(dirPath).Length == 0 && Directory.GetDirectories(dirPath).Length == 0) {
+                Directory.Delete(dirPath, false);
+                return true;
+            }
+            return false;
+        }
+        if (!IsSafeBundleDir(dirPath, protectedRoots)) return false;
+        // Bottom-up non-recursive delete after full safety verification.
+        var dirs = new List<string>();
+        var stack = new Stack<string>();
+        stack.Push(dirPath);
+        while (stack.Count > 0) {
+            string cur = stack.Pop();
+            if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0) return false;
+            dirs.Add(cur);
+            foreach (string sub in Directory.GetDirectories(cur)) {
+                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) return false;
+                stack.Push(sub);
+            }
+        }
+        for (int i = dirs.Count - 1; i >= 0; i--) {
+            foreach (string file in Directory.GetFiles(dirs[i])) {
+                File.Delete(file);
+            }
+            Directory.Delete(dirs[i], false);
+        }
+        return true;
+    }
+    static List<string> SelectRemovableAppDirs(
+        string appRoot, string currentAppDir, string currentAppVersion,
+        ICollection<string> protectedRoots, ICollection<string> protectedAppDirs,
+        out List<string> keptAppDirs, out List<string> keptAppVersions) {
         var removable = new List<string>();
+        keptAppDirs = new List<string>();
+        keptAppVersions = new List<string>();
         string rootFull = NormalizeDir(appRoot);
         if (String.IsNullOrEmpty(rootFull) || !Directory.Exists(rootFull)) return removable;
         string curDirFull = NormalizeDir(currentAppDir);
         Version curVer = Program.ParseAppVersion(currentAppVersion);
+        if (!String.IsNullOrEmpty(curDirFull)) keptAppDirs.Add(curDirFull);
+        if (!String.IsNullOrWhiteSpace(currentAppVersion)) keptAppVersions.Add(currentAppVersion.Trim());
 
-        var others = new List<Tuple<Version, DateTime, string>>();
+        var lowerVersions = new List<Tuple<Version, DateTime, string>>();
         try {
             foreach (var dir in new DirectoryInfo(rootFull).GetDirectories()) {
                 if (!IsDirectSafeChild(rootFull, dir)) continue;
@@ -617,25 +983,52 @@ internal static class CacheCleaner {
                 Version parsed;
                 if (!Version.TryParse(dir.Name, out parsed)) continue;
                 string full = NormalizeDir(dir.FullName);
-                if (SameDir(full, curDirFull)) continue;
-                if (curVer != null && parsed == curVer) continue;
-                if (ContainsProtectedLedger(full)) continue;
-                others.Add(Tuple.Create(parsed, dir.LastWriteTimeUtc, full));
+                bool isCurrent = SameDir(full, curDirFull) || (curVer != null && parsed == curVer);
+                bool isLinkedOrActive = false;
+                if (protectedAppDirs != null) {
+                    foreach (string pDir in protectedAppDirs) {
+                        if (PathsOverlap(full, pDir)) { isLinkedOrActive = true; break; }
+                    }
+                }
+                if (isCurrent || isLinkedOrActive) {
+                    keptAppDirs.Add(full);
+                    keptAppVersions.Add(dir.Name);
+                    continue;
+                }
+                // Never delete a version newer than the currently running rollback instance.
+                if (curVer != null && parsed > curVer) {
+                    keptAppDirs.Add(full);
+                    keptAppVersions.Add(dir.Name);
+                    continue;
+                }
+                List<string> unused;
+                if (!IsSafeWhitelistedAppDir(full, protectedRoots, out unused)) {
+                    keptAppDirs.Add(full);
+                    keptAppVersions.Add(dir.Name);
+                    continue;
+                }
+                lowerVersions.Add(Tuple.Create(parsed, dir.LastWriteTimeUtc, full));
             }
         } catch (IOException) { }
           catch (UnauthorizedAccessException) { }
 
-        others.Sort(delegate(Tuple<Version, DateTime, string> a, Tuple<Version, DateTime, string> b) {
+        lowerVersions.Sort(delegate(Tuple<Version, DateTime, string> a, Tuple<Version, DateTime, string> b) {
             int cmp = b.Item1.CompareTo(a.Item1);
             if (cmp != 0) return cmp;
             cmp = b.Item2.CompareTo(a.Item2);
             return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b.Item3, a.Item3);
         });
-        // Keep the most recent 1 rollback version; everything older is eligible for cleanup.
-        for (int i = 1; i < others.Count; i++) removable.Add(others[i].Item3);
+        // Protect the most recent LOWER rollback version; only older safe versions are candidates.
+        if (lowerVersions.Count > 0) {
+            keptAppDirs.Add(lowerVersions[0].Item3);
+            keptAppVersions.Add(Path.GetFileName(lowerVersions[0].Item3));
+        }
+        for (int i = 1; i < lowerVersions.Count; i++) removable.Add(lowerVersions[i].Item3);
         return removable;
     }
-    static List<string> SelectRemovableBundleDirs(string bundlesRoot, string currentBundleDir) {
+    static List<string> SelectRemovableBundleDirs(
+        string bundlesRoot, string currentBundleDir,
+        ICollection<string> protectedRoots, ICollection<string> protectedBundles) {
         var removable = new List<string>();
         string rootFull = NormalizeDir(bundlesRoot);
         if (String.IsNullOrEmpty(rootFull) || !Directory.Exists(rootFull)) return removable;
@@ -648,7 +1041,14 @@ internal static class CacheCleaner {
                 if (!BundleDirPattern.IsMatch(dir.Name)) continue;
                 string full = NormalizeDir(dir.FullName);
                 if (SameDir(full, curDirFull)) continue;
-                if (ContainsProtectedLedger(full)) continue;
+                bool isPairedProtected = false;
+                if (protectedBundles != null) {
+                    foreach (string pb in protectedBundles) {
+                        if (SameDir(full, pb)) { isPairedProtected = true; break; }
+                    }
+                }
+                if (isPairedProtected) continue;
+                if (!IsSafeBundleDir(full, protectedRoots)) continue;
                 others.Add(Tuple.Create(dir.LastWriteTimeUtc, full));
             }
         } catch (IOException) { }
@@ -658,14 +1058,73 @@ internal static class CacheCleaner {
             int cmp = b.Item1.CompareTo(a.Item1);
             return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b.Item2, a.Item2);
         });
-        // Keep current bundle + most recent 1 rollback bundle.
-        for (int i = 1; i < others.Count; i++) removable.Add(others[i].Item2);
+        // Keep current bundle + paired bundles of kept versions + at least 1 recent fallback bundle.
+        int keepFallback = (protectedBundles != null && protectedBundles.Count > 0) ? 0 : 1;
+        for (int i = keepFallback; i < others.Count; i++) removable.Add(others[i].Item2);
         return removable;
     }
-    internal static CacheCleanSummary Inspect(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
+    static void BuildProtectionSets(
+        string[] extraProtectedRoots, string[] extraProtectedAppDirs, string[] extraProtectedBundles,
+        Dictionary<string, string> pairings, List<string> keptAppDirs, List<string> keptAppVersions,
+        out HashSet<string> protectedRoots, out HashSet<string> protectedAppDirs, out HashSet<string> protectedBundles) {
+        protectedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        protectedAppDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        protectedBundles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (extraProtectedRoots != null) {
+            foreach (string r in extraProtectedRoots) {
+                string n = NormalizeDir(r);
+                if (!String.IsNullOrEmpty(n)) protectedRoots.Add(n);
+            }
+        }
+        if (extraProtectedAppDirs != null) {
+            foreach (string d in extraProtectedAppDirs) {
+                string n = NormalizeDir(d);
+                if (!String.IsNullOrEmpty(n)) protectedAppDirs.Add(n);
+            }
+        }
+        if (extraProtectedBundles != null) {
+            foreach (string b in extraProtectedBundles) {
+                string n = NormalizeDir(b);
+                if (!String.IsNullOrEmpty(n)) protectedBundles.Add(n);
+            }
+        }
+        if (pairings != null) {
+            if (keptAppDirs != null) {
+                foreach (string d in keptAppDirs) {
+                    string paired;
+                    if (!String.IsNullOrEmpty(d) && pairings.TryGetValue(d, out paired)) protectedBundles.Add(paired);
+                }
+            }
+            if (keptAppVersions != null) {
+                foreach (string v in keptAppVersions) {
+                    string paired;
+                    if (!String.IsNullOrWhiteSpace(v) && pairings.TryGetValue("ver:" + v.Trim(), out paired)) protectedBundles.Add(paired);
+                }
+            }
+        }
+    }
+    internal static CacheCleanSummary InspectWithContext(
+        string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir,
+        string[] protectedRootsArg, string[] protectedAppDirsArg, string[] protectedBundlesArg,
+        Dictionary<string, string> pairings = null) {
+        var baseRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (protectedRootsArg != null) {
+            foreach (string r in protectedRootsArg) { string n = NormalizeDir(r); if (!String.IsNullOrEmpty(n)) baseRoots.Add(n); }
+        }
+        var baseAppDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (protectedAppDirsArg != null) {
+            foreach (string d in protectedAppDirsArg) { string n = NormalizeDir(d); if (!String.IsNullOrEmpty(n)) baseAppDirs.Add(n); }
+        }
+        List<string> keptAppDirs, keptAppVersions;
+        var appCandidates = SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion, baseRoots, baseAppDirs, out keptAppDirs, out keptAppVersions);
+        HashSet<string> allRoots, allApps, allBundles;
+        BuildProtectionSets(protectedRootsArg, protectedAppDirsArg, protectedBundlesArg, pairings, keptAppDirs, keptAppVersions,
+            out allRoots, out allApps, out allBundles);
+        var bundleCandidates = SelectRemovableBundleDirs(bundlesRoot, currentBundleDir, allRoots, allBundles);
+
         var candidates = new List<string>();
-        candidates.AddRange(SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion));
-        candidates.AddRange(SelectRemovableBundleDirs(bundlesRoot, currentBundleDir));
+        candidates.AddRange(appCandidates);
+        candidates.AddRange(bundleCandidates);
         long totalBytes = 0;
         foreach (string path in candidates) totalBytes += MeasureDirectoryBytes(path);
         return new CacheCleanSummary {
@@ -674,21 +1133,47 @@ internal static class CacheCleaner {
             CandidatePaths = candidates.ToArray()
         };
     }
-    internal static CacheCleanSummary Clean(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
-        var candidates = new List<string>();
-        candidates.AddRange(SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion));
-        candidates.AddRange(SelectRemovableBundleDirs(bundlesRoot, currentBundleDir));
+    internal static CacheCleanSummary CleanWithContext(
+        string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir,
+        string[] protectedRootsArg, string[] protectedAppDirsArg, string[] protectedBundlesArg,
+        Dictionary<string, string> pairings = null) {
+        var baseRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (protectedRootsArg != null) {
+            foreach (string r in protectedRootsArg) { string n = NormalizeDir(r); if (!String.IsNullOrEmpty(n)) baseRoots.Add(n); }
+        }
+        var baseAppDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (protectedAppDirsArg != null) {
+            foreach (string d in protectedAppDirsArg) { string n = NormalizeDir(d); if (!String.IsNullOrEmpty(n)) baseAppDirs.Add(n); }
+        }
+        List<string> keptAppDirs, keptAppVersions;
+        var appCandidates = SelectRemovableAppDirs(appRoot, currentAppDir, currentAppVersion, baseRoots, baseAppDirs, out keptAppDirs, out keptAppVersions);
+        HashSet<string> allRoots, allApps, allBundles;
+        BuildProtectionSets(protectedRootsArg, protectedAppDirsArg, protectedBundlesArg, pairings, keptAppDirs, keptAppVersions,
+            out allRoots, out allApps, out allBundles);
+        var bundleCandidates = SelectRemovableBundleDirs(bundlesRoot, currentBundleDir, allRoots, allBundles);
+
+        var allCandidates = new List<Tuple<string, bool>>();
+        foreach (string p in appCandidates) allCandidates.Add(Tuple.Create(p, true));
+        foreach (string p in bundleCandidates) allCandidates.Add(Tuple.Create(p, false));
+
+        var candidatePaths = new List<string>();
         var removed = new List<string>();
         var skipped = new List<string>();
         long totalReclaimable = 0;
         long freedBytes = 0;
-        foreach (string path in candidates) {
+        foreach (var item in allCandidates) {
+            string path = item.Item1;
+            bool isAppDir = item.Item2;
+            candidatePaths.Add(path);
             long bytesBefore = MeasureDirectoryBytes(path);
             totalReclaimable += bytesBefore;
             try {
-                Directory.Delete(path, true);
-                removed.Add(path);
-                freedBytes += bytesBefore;
+                if (DeleteDirectoryNonRecursiveSafe(path, isAppDir, allRoots)) {
+                    removed.Add(path);
+                    freedBytes += bytesBefore;
+                } else {
+                    skipped.Add(path);
+                }
             } catch (DirectoryNotFoundException) {
                 removed.Add(path);
                 freedBytes += bytesBefore;
@@ -699,33 +1184,64 @@ internal static class CacheCleaner {
             }
         }
         return new CacheCleanSummary {
-            CandidateDirs = candidates.Count,
+            CandidateDirs = candidatePaths.Count,
             RemovedDirs = removed.Count,
             SkippedDirs = skipped.Count,
             ReclaimableBytes = totalReclaimable,
             FreedBytes = freedBytes,
-            CandidatePaths = candidates.ToArray(),
+            CandidatePaths = candidatePaths.ToArray(),
             RemovedPaths = removed.ToArray(),
             SkippedPaths = skipped.ToArray()
         };
     }
-    static void ResolveDefaultRoots(out string appRoot, out string bundlesRoot, out string currentAppDir, out string currentVer, out string currentBundleDir) {
+    internal static CacheCleanSummary Inspect(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
+        string probe = Environment.GetEnvironmentVariable("LOL_PROBE");
+        var roots = String.IsNullOrWhiteSpace(probe) ? new string[0] : new[] { probe };
+        return InspectWithContext(appRoot, bundlesRoot, currentAppDir, currentAppVersion, currentBundleDir, roots, null, null, null);
+    }
+    internal static CacheCleanSummary Clean(string appRoot, string bundlesRoot, string currentAppDir, string currentAppVersion, string currentBundleDir) {
+        string probe = Environment.GetEnvironmentVariable("LOL_PROBE");
+        var roots = String.IsNullOrWhiteSpace(probe) ? new string[0] : new[] { probe };
+        return CleanWithContext(appRoot, bundlesRoot, currentAppDir, currentAppVersion, currentBundleDir, roots, null, null, null);
+    }
+    static void ResolveDefaultRoots(
+        out string appRoot, out string bundlesRoot, out string currentAppDir, out string currentVer, out string currentBundleDir,
+        out string[] protectedRoots, out string[] protectedAppDirs, out Dictionary<string, string> pairings) {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         appRoot = Path.Combine(local, @"LOLHextechAssistant\app");
         bundlesRoot = Path.Combine(local, @"HextechRuneAssistant\bundles");
         currentAppDir = Program.Root;
         currentVer = Program.CurrentAppVersion();
         currentBundleDir = Program.Bundle;
+        var rootsList = new List<string>();
+        if (!String.IsNullOrWhiteSpace(Program.Profile)) rootsList.Add(Program.Profile);
+        string envProbe = Environment.GetEnvironmentVariable("LOL_PROBE");
+        if (!String.IsNullOrWhiteSpace(envProbe)) rootsList.Add(envProbe);
+        protectedRoots = rootsList.ToArray();
+
+        var appsList = new List<string>();
+        foreach (string linkDir in LeagueAutoStart.ProtectedLinkAppDirs()) appsList.Add(linkDir);
+        foreach (string procDir in CollectActiveProcessDirs()) appsList.Add(procDir);
+        protectedAppDirs = appsList.ToArray();
+        pairings = ReadRuntimePairings();
     }
     internal static CacheCleanSummary InspectDefault() {
         string appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir;
-        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir);
-        return Inspect(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir);
+        string[] protectedRoots, protectedAppDirs;
+        Dictionary<string, string> pairings;
+        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir,
+            out protectedRoots, out protectedAppDirs, out pairings);
+        return InspectWithContext(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir,
+            protectedRoots, protectedAppDirs, null, pairings);
     }
     internal static CacheCleanSummary CleanDefault() {
         string appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir;
-        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir);
-        return Clean(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir);
+        string[] protectedRoots, protectedAppDirs;
+        Dictionary<string, string> pairings;
+        ResolveDefaultRoots(out appRoot, out bundlesRoot, out currentAppDir, out currentVer, out currentBundleDir,
+            out protectedRoots, out protectedAppDirs, out pairings);
+        return CleanWithContext(appRoot, bundlesRoot, currentAppDir, currentVer, currentBundleDir,
+            protectedRoots, protectedAppDirs, null, pairings);
     }
     internal static string FormatMegabytes(long bytes) {
         double mb = Math.Max(0.0, bytes / (1024.0 * 1024.0));
@@ -800,6 +1316,7 @@ internal sealed class AssistantWindow : Form {
     CheckResult environment;
     bool updatingData;
     bool checkingVersion, manualVersionCheck;
+    int updaterConfigGeneration;
     Version pendingRelease;
     AssistantUpdate.ReleaseInfo latestPrivateRelease;
     AssistantUpdate.DownloadResult stagedPrivateUpdate;
@@ -950,10 +1467,20 @@ internal sealed class AssistantWindow : Form {
         pulse = new System.Windows.Forms.Timer { Interval = ActivePulseMs };
         pulse.Tick += delegate {
             if (!closing && Program.UpgradeExitRequest != null && Program.UpgradeExitRequest.WaitOne(0)) {
-                Program.Log("desktop exit: newer version requested takeover");
-                exitRequested = true;
-                Close();
-                return;
+                var req = Program.ReadTakeoverRequest();
+                int myPid = Process.GetCurrentProcess().Id;
+                if (!Program.IsTakeoverRequestValid(req, myPid, DateTime.UtcNow.Ticks, Program.Alive)) {
+                    Program.Log("desktop takeover ignored: stale, expired, or requester not alive");
+                } else if (IsMatchActiveForUpdate()) {
+                    Program.WriteTakeoverReply(req.RequestId, "rejected_in_match");
+                    Program.Log("desktop takeover deferred: active match protection triggered for req=" + req.RequestId);
+                } else {
+                    Program.WriteTakeoverReply(req.RequestId, "accepted");
+                    Program.Log("desktop exit: newer/elevated version requested takeover req=" + req.RequestId);
+                    exitRequested = true;
+                    Close();
+                    return;
+                }
             }
             if (!closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
             if (Program.ShowRequest != null && Program.ShowRequest.WaitOne(0)) RestoreWindow();
@@ -1032,8 +1559,13 @@ internal sealed class AssistantWindow : Form {
         skin.SetUpdaterConfigState(cfg.EffectiveRepo, hasToken, clearTokenBox);
         bool inMatch = IsMatchActiveForUpdate();
         updaterInMatchState = inMatch;
-        bool hasStaged = stagedPrivateUpdate != null && stagedPrivateUpdate.Succeeded;
-        bool hasAvailable = latestPrivateRelease != null && latestPrivateRelease.Version != null;
+        if (stagedPrivateUpdate != null && !AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, latestPrivateRelease)) {
+            stagedPrivateUpdate = null;
+        }
+        bool hasStaged = AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, latestPrivateRelease);
+        bool hasAvailable = hasToken && latestPrivateRelease != null && latestPrivateRelease.Version != null
+            && (String.IsNullOrWhiteSpace(latestPrivateRelease.Repo)
+                || String.Equals(latestPrivateRelease.Repo, cfg.EffectiveRepo, StringComparison.OrdinalIgnoreCase));
         string msg = lastUpdaterMessage;
         bool isErr = lastUpdaterIsError;
         bool hi = lastUpdaterHighlight;
@@ -1064,8 +1596,13 @@ internal sealed class AssistantWindow : Form {
         string newToken = skin.UpdaterTokenBox.Password;
         try {
             var saved = AssistantUpdate.SaveConfig(repo, newToken, true, true);
+            updaterConfigGeneration++;
+            stagedPrivateUpdate = null;
+            latestPrivateRelease = null;
+            pendingRelease = null;
+            skin.ShowVersionResult(new AssistantUpdate.Result(""), false, false);
             bool hasToken = saved.HasProtectedToken && !String.IsNullOrWhiteSpace(saved.ReadToken());
-            lastUpdaterMessage = hasToken ? "配置已加密保存，点击「检查更新」验证连接。" : "仓库地址已保存，请填入私有口令后检查更新。";
+            lastUpdaterMessage = hasToken ? "配置已加密保存，请重新点击「检查更新」验证连接。" : "仓库地址已保存，请填入私有口令后检查更新。";
             lastUpdaterIsError = false;
             lastUpdaterHighlight = hasToken;
             Program.Log("assistant updater config saved: repo=" + saved.EffectiveRepo + " hasToken=" + hasToken);
@@ -1087,6 +1624,8 @@ internal sealed class AssistantWindow : Form {
         if (preview || closing || downloadingUpdate) return;
         try {
             AssistantUpdate.ClearToken();
+            updaterConfigGeneration++;
+            stagedPrivateUpdate = null;
             latestPrivateRelease = null;
             pendingRelease = null;
             lastUpdaterMessage = "已清除本机保存的私有口令。";
@@ -1124,25 +1663,42 @@ internal sealed class AssistantWindow : Form {
         }
         if (checkingVersion) return;
         checkingVersion = true;
+        int capturedGen = updaterConfigGeneration;
         string label = skin.VersionLabel;
         bool isManual = manualVersionCheck;
-        var result = await Task.Run(() => AssistantUpdate.Inspect(label, isManual));
-        checkingVersion = false;
+        AssistantUpdate.Result result = null;
+        try {
+            result = await Task.Run(() => AssistantUpdate.Inspect(label, isManual));
+        } catch (Exception ex) {
+            Program.Log("assistant update inspect error: " + ex.Message);
+            result = new AssistantUpdate.Result(AssistantUpdate.Failure(ex, false), isError: true);
+        } finally {
+            checkingVersion = false;
+        }
         if (closing || exitRequested || IsDisposed) return;
+        if (capturedGen != updaterConfigGeneration) {
+            manualVersionCheck = false;
+            RefreshUpdaterPanelState();
+            return;
+        }
         if (result.SkippedNoToken && !manualVersionCheck) {
             manualVersionCheck = false;
             RefreshUpdaterPanelState();
             return;
         }
         Program.Log("assistant update " + (manualVersionCheck ? "manual" : "startup") + " " + label + " | " + result.Message);
+        var cfg = AssistantUpdate.LoadConfig();
+        bool hasToken = cfg.HasProtectedToken && !String.IsNullOrWhiteSpace(cfg.ReadToken());
         if (result.Available != null && result.Release != null) {
             latestPrivateRelease = result.Release;
-            if (stagedPrivateUpdate != null && stagedPrivateUpdate.Version != result.Available)
+            if (stagedPrivateUpdate != null && !AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, result.Release))
                 stagedPrivateUpdate = null;
         } else if (!result.IsError && !result.NeedsToken) {
             latestPrivateRelease = null;
+            if (stagedPrivateUpdate != null && !AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, null))
+                stagedPrivateUpdate = null;
         }
-        bool stagedReady = stagedPrivateUpdate != null && stagedPrivateUpdate.Succeeded
+        bool stagedReady = AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, result.Release)
             && result.Available != null && stagedPrivateUpdate.Version == result.Available;
         skin.ShowVersionResult(result, manualVersionCheck, stagedReady);
         lastUpdaterMessage = result.Message;
@@ -1167,39 +1723,63 @@ internal sealed class AssistantWindow : Form {
             RefreshUpdaterPanelState();
             return;
         }
-        downloadingUpdate = true;
-        lastUpdaterMessage = "正在下载并校验新版 " + latestPrivateRelease.Version + "…";
-        lastUpdaterIsError = false;
-        lastUpdaterHighlight = false;
-        RefreshUpdaterPanelState();
-        skin.SetUpdaterProgress(0, latestPrivateRelease.ExeAsset != null ? latestPrivateRelease.ExeAsset.Size : 0);
+        int capturedGen = updaterConfigGeneration;
         var release = latestPrivateRelease;
-        Action<long, long> onProgress = delegate(long readBytes, long totalBytes) {
-            if (closing || IsDisposed) return;
-            try {
-                BeginInvoke((MethodInvoker)delegate {
-                    if (!closing && !IsDisposed && downloadingUpdate)
-                        skin.SetUpdaterProgress(readBytes, totalBytes);
-                });
-            } catch (InvalidOperationException) { }
-        };
-        var dl = await Task.Run(() => AssistantUpdate.DownloadAndVerify(release, token, null, onProgress));
-        downloadingUpdate = false;
-        if (closing || exitRequested || IsDisposed) return;
-        Program.Log("assistant update download " + release.Version + " | ok=" + dl.Succeeded + " | " + dl.Message);
-        if (dl.Succeeded) {
-            stagedPrivateUpdate = dl;
-            skin.ShowVersionResult(new AssistantUpdate.Result(dl.Message, dl.Version, release), false, true);
-        } else {
-            lastUpdaterMessage = dl.Message;
-            lastUpdaterIsError = true;
+        downloadingUpdate = true;
+        try {
+            lastUpdaterMessage = "正在下载并校验新版 " + release.Version + "…";
+            lastUpdaterIsError = false;
             lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
+            skin.SetUpdaterProgress(0, release.ExeAsset != null ? release.ExeAsset.Size : 0);
+            Action<long, long> onProgress = delegate(long readBytes, long totalBytes) {
+                if (closing || IsDisposed) return;
+                try {
+                    BeginInvoke((MethodInvoker)delegate {
+                        if (!closing && !IsDisposed && downloadingUpdate)
+                            skin.SetUpdaterProgress(readBytes, totalBytes);
+                    });
+                } catch (InvalidOperationException) { }
+            };
+            var dl = await Task.Run(() => AssistantUpdate.DownloadAndVerify(release, token, null, onProgress));
+            if (closing || exitRequested || IsDisposed) return;
+            if (capturedGen != updaterConfigGeneration) {
+                Program.Log("assistant update download discarded due to config change");
+                return;
+            }
+            Program.Log("assistant update download " + release.Version + " | ok=" + dl.Succeeded + " | " + dl.Message);
+            if (dl.Succeeded) {
+                stagedPrivateUpdate = dl;
+                skin.ShowVersionResult(new AssistantUpdate.Result(dl.Message, dl.Version, release), false, true);
+            } else {
+                lastUpdaterMessage = dl.Message;
+                lastUpdaterIsError = true;
+                lastUpdaterHighlight = false;
+            }
+        } catch (Exception ex) {
+            Program.Log("assistant update download exception: " + ex.Message);
+            if (!closing && !IsDisposed) {
+                lastUpdaterMessage = AssistantUpdate.Failure(ex, true);
+                lastUpdaterIsError = true;
+                lastUpdaterHighlight = false;
+            }
+        } finally {
+            downloadingUpdate = false;
+            if (!closing && !IsDisposed) RefreshUpdaterPanelState();
         }
-        RefreshUpdaterPanelState();
     }
     void ApplyStagedUpdateAndRestart() {
         if (preview || closing || exitRequested || downloadingUpdate) return;
-        if (stagedPrivateUpdate == null || !stagedPrivateUpdate.Succeeded) return;
+        var cfg = AssistantUpdate.LoadConfig();
+        bool hasToken = cfg.HasProtectedToken && !String.IsNullOrWhiteSpace(cfg.ReadToken());
+        if (!AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, latestPrivateRelease)) {
+            stagedPrivateUpdate = null;
+            lastUpdaterMessage = "更新来源已变更，请重新检查并下载更新。";
+            lastUpdaterIsError = true;
+            lastUpdaterHighlight = false;
+            RefreshUpdaterPanelState();
+            return;
+        }
         if (IsMatchActiveForUpdate()) {
             RefreshUpdaterPanelState();
             return;
@@ -2186,8 +2766,12 @@ internal sealed class AssistantWindow : Form {
         }
         }
     }
-    void RequestElevatedRestart() {
+    async void RequestElevatedRestart() {
         if (preview || closing || isAdmin || elevatingRestart) return;
+        if (IsMatchActiveForUpdate()) {
+            skin.SetWeGameElevationFeedback("检测到正在选人或对局中，为避免中断浮层，请本局结束后再切换管理员权限。", false);
+            return;
+        }
         elevatingRestart = true;
         skin.SetElevatedRestartBusy(true);
         try {
@@ -2198,6 +2782,12 @@ internal sealed class AssistantWindow : Form {
             Process.Start(info);
             Program.Log("desktop elevated restart requested by user");
             skin.SetWeGameElevationFeedback("正在以管理员权限重启，请稍候…", false);
+            await Task.Delay(15000);
+            if (!closing && !IsDisposed && elevatingRestart) {
+                elevatingRestart = false;
+                skin.SetElevatedRestartBusy(false);
+                skin.SetWeGameElevationFeedback("管理员接管超时，当前实例继续运行，可稍后重试。", true);
+            }
         } catch (Win32Exception ex) {
             elevatingRestart = false;
             skin.SetElevatedRestartBusy(false);
@@ -2478,11 +3068,13 @@ internal sealed class AssistantWindow : Form {
         string args = (syncRecent ? "--ranked-ledger-dashboard --sync --report " : "--ranked-ledger-dashboard --report ")
             + Program.Quote(report);
         int timeoutMs = syncRecent ? 60000 : 15000;
+        bool timedOut = false;
+        string timeoutError = null;
         try {
             Directory.CreateDirectory(Program.Output);
             var dash = await Task.Run(delegate {
                 using (var process = job.Start(Program.PythonCommand("desktop_backend.py", args))) {
-                    if (!process.WaitForExit(timeoutMs)) { process.Kill(); throw new TimeoutException("对线账本同步超时，请稍后重试"); }
+                    if (!process.WaitForExit(timeoutMs)) { process.Kill(); throw new TimeoutException("对线账本同步超时，已展示本地记录"); }
                     return Program.ReadJson<RankedLedgerDashboard>(report);
                 }
             });
@@ -2497,16 +3089,44 @@ internal sealed class AssistantWindow : Form {
             if (!closing && !IsDisposed) {
                 skin.ShowRankedLedgerDashboard(dash, dash != null && !dash.ready ? dash.error : null);
             }
+        } catch (TimeoutException error) {
+            Program.Log("ranked ledger dashboard timeout: " + error.Message);
+            timedOut = true;
+            timeoutError = error.Message;
         } catch (Exception error) {
             Program.Log("ranked ledger dashboard: " + error.Message);
             if (!closing && !IsDisposed) skin.ShowRankedLedgerDashboard(null, error.Message);
         } finally {
             try { File.Delete(report); } catch (Exception) { }
-            rankedLedgerBusy = false;
-            if (!closing && !IsDisposed) {
-                skin.RankedLedgerRefresh.Content = "刷新";
-                skin.RankedLedgerRefresh.IsEnabled = true;
+        }
+        if (timedOut) {
+            RankedLedgerDashboard fallback = null;
+            if (syncRecent && !closing && !IsDisposed) {
+                string localReport = Path.Combine(Program.Output, "ranked-ledger-local-" + Guid.NewGuid().ToString("N") + ".json");
+                try {
+                    fallback = await Task.Run(delegate {
+                        using (var p = job.Start(Program.PythonCommand("desktop_backend.py", "--ranked-ledger-dashboard --report " + Program.Quote(localReport)))) {
+                            if (p.WaitForExit(10000) && File.Exists(localReport))
+                                return Program.ReadJson<RankedLedgerDashboard>(localReport);
+                            return null;
+                        }
+                    });
+                } catch (Exception) { }
+                finally { try { File.Delete(localReport); } catch (Exception) { } }
             }
+            if (!closing && !IsDisposed) {
+                if (fallback != null && fallback.ready) {
+                    fallback.syncResult = new RankedLedgerSyncResult { synced = false, reason = "partial_timeout", errorCode = "desktop_timeout" };
+                    skin.ShowRankedLedgerDashboard(fallback, null);
+                } else {
+                    skin.ShowRankedLedgerDashboard(null, timeoutError);
+                }
+            }
+        }
+        rankedLedgerBusy = false;
+        if (!closing && !IsDisposed) {
+            skin.RankedLedgerRefresh.Content = "刷新";
+            skin.RankedLedgerRefresh.IsEnabled = true;
         }
     }
     internal static string FormatRankedSyncSummary(RankedSyncStatus sync, string fallbackPatch) {

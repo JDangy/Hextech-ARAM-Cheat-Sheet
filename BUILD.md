@@ -22,6 +22,7 @@
 3. 从仓库根目录运行以下 PowerShell 命令。带版本号的附件和历史固定文件名均可使用。
 
 ```powershell
+$version = '0.1.122'
 $files = @(Get-ChildItem -LiteralPath .\seed -File | Where-Object { $_.Name -match '^HextechAssistant(?:-[0-9]{1,4}(?:\.[0-9]{1,4}){2})?\.exe$' })
 if ($files.Count -ne 1) { throw "请在 seed 目录保留一份发行包" }
 $seed = $files[0]
@@ -29,10 +30,10 @@ $pattern = '^[A-Fa-f0-9]{64}\s+\*?' + [regex]::Escape($seed.Name) + '$'
 $lines = @(Get-Content -LiteralPath .\seed\SHA256SUMS.txt | Where-Object { $_ -match $pattern })
 if ($lines.Count -ne 1) { throw "未找到与文件名匹配的唯一 EXE 校验值" }
 $digest = ($lines[0] -split '\s+')[0]
-python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --check
+python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --version $version --check
 ```
 
-结果写入 `build/HextechAssistant-0.1.88.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.1.88`，使用 `--version` 指定本地测试版本后，输出文件名也会随之变化。
+结果写入 `build/HextechAssistant-0.1.122.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。构建必须显式传入 `--version`（不再静默回落到 `0.1.88`），`--check` 会同时核对输出 EXE 的 `ProductVersion`、`ProductName` 与清单一致性。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查冷启动和缓存复用，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。常规编译可以省略此选项。
 

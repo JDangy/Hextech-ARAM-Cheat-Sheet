@@ -860,16 +860,63 @@ def _active_probe_dir() -> Path:
     return Path(env_probe) if env_probe else PROBE
 
 
-def _manifest_sig(directory: Path) -> tuple[int, int, int]:
+def active_ranked_data_dir(probe_dir: Path | None = None) -> Path | None:
+    """Resolve the atomically published active versioned ranked-data directory, if valid.
+
+    Reads `PROBE/ranked-data/active.json` (single pointer) and verifies that the referenced
+    versioned directory exists and contains all required files before readers use it.
+    """
+    probe = Path(probe_dir) if probe_dir is not None else _active_probe_dir()
+    base = probe / 'ranked-data'
+    pointer_path = base / 'active.json'
     try:
-        st = (directory / 'manifest.json').stat()
-        return (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        return (0, 0, 0)
+        if not pointer_path.is_file():
+            return None
+        doc = json.loads(pointer_path.read_text(encoding='utf-8'))
+        if not isinstance(doc, dict):
+            return None
+        ver = doc.get('version')
+        if not isinstance(ver, str) or not ver.strip():
+            return None
+        ver = ver.strip()
+        if '/' in ver or '\\' in ver or '..' in ver or ver in ('.', '..'):
+            return None
+        target = base / 'versions' / ver
+        if not target.is_dir():
+            return None
+        files_meta = doc.get('files')
+        if isinstance(files_meta, dict) and files_meta:
+            for fname in files_meta:
+                if not isinstance(fname, str) or '/' in fname or '\\' in fname or '..' in fname:
+                    return None
+                if not (target / fname).is_file():
+                    return None
+        else:
+            for req in ('ranked-counters-dual.json', 'ranked-runes-dual.json', 'ranked-insights-dual.json'):
+                if not (target / req).is_file():
+                    return None
+        return target
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _manifest_sig(directory: Path) -> tuple[int, int, int]:
+    for name in ('manifest.json', 'active.json'):
+        try:
+            st = (directory / name).stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            continue
+    return (0, 0, 0)
 
 
 def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
-    """Candidate paths for offline ranked counter snapshots, ordered by priority."""
+    """Candidate paths for offline ranked counter snapshots, ordered by exact source first across all dirs.
+
+    Searches the exact requested source (`qq101`/`opgg`/`dual`) across every candidate directory
+    before falling back to other sources, preventing a hot-updated `dual` file from shadowing
+    a real single-source file.
+    """
     preferred = source if source in VALID_SOURCES else DEFAULT_SOURCE
     fallbacks = [s for s in VALID_SOURCES if s != preferred]
     ordered_sources = [preferred, *fallbacks]
@@ -878,7 +925,11 @@ def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
     if override:
         paths.append(Path(override))
     probe = _active_probe_dir()
-    dirs = [
+    active_ver_dir = active_ranked_data_dir(probe)
+    raw_dirs: list[Path] = []
+    if active_ver_dir is not None:
+        raw_dirs.append(active_ver_dir)
+    raw_dirs.extend([
         probe / 'ranked-data',
         probe / 'ranked-counters',
         HERE.parent / 'data',
@@ -886,19 +937,24 @@ def snapshot_search_paths(source: str = DEFAULT_SOURCE) -> list[Path]:
         ROOT / 'mvp' / 'data',
         ROOT / 'mvp-src' / 'data',
         ROOT / 'data',
-    ]
+    ])
+    unique_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
-    for directory in dirs:
+    for directory in raw_dirs:
         if directory in seen_dirs:
             continue
         seen_dirs.add(directory)
-        for src in ordered_sources:
+        unique_dirs.append(directory)
+
+    for src in ordered_sources:
+        for directory in unique_dirs:
             paths.append(directory / f'ranked-counters-{src}.json')
+    for directory in unique_dirs:
         paths.append(directory / 'ranked-counters.json')
     return paths
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=8)
 def _load_file(
     path_str: str,
     mtime_ns: int,
@@ -915,25 +971,39 @@ def clear_snapshot_cache() -> None:
 
 
 def load_counter_snapshot(source: str = DEFAULT_SOURCE, path: str | Path | None = None) -> dict[str, Any]:
-    """Load the best matching local offline counter snapshot, returning an empty shell if none exists."""
-    candidates = [Path(path)] if path is not None else snapshot_search_paths(source)
+    """Load the best matching local offline counter snapshot, returning an empty shell if none exists.
+
+    Honestly annotates `requestedSource` and `sourceFallback` if the requested single source
+    is unavailable on disk and fell back to another snapshot (never fabricates winrate numbers).
+    """
+    preferred = source if source in VALID_SOURCES else DEFAULT_SOURCE
+    candidates = [Path(path)] if path is not None else snapshot_search_paths(preferred)
     for candidate in candidates:
         try:
             stat = candidate.stat()
         except OSError:
             continue
         try:
-            return _load_file(
+            snap = _load_file(
                 str(candidate),
                 stat.st_mtime_ns,
                 stat.st_size,
                 stat.st_ino,
                 _manifest_sig(candidate.parent),
             )
+            actual = str(snap.get('source') or preferred)
+            if actual != preferred:
+                out = dict(snap)
+                out['requestedSource'] = preferred
+                out['sourceFallback'] = True
+                return out
+            return snap
         except (OSError, ValueError, TypeError):
             continue
     return {
         'schemaVersion': SCHEMA_VERSION,
-        'source': source if source in VALID_SOURCES else DEFAULT_SOURCE,
+        'source': preferred,
+        'requestedSource': preferred,
+        'sourceFallback': False,
         'champions': {},
     }

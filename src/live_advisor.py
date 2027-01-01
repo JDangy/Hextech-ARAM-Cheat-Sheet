@@ -409,6 +409,54 @@ class ObservedOffers:
                     headliner=row.get('headliner'), choiceReason=row.get('choiceReason'))
 
 
+class CompleteLineReader:
+    """Binary complete-line JSONL cursor mirroring `overlay_policy.JsonTail`.
+
+    Never consumes an unterminated trailing line until `\\n` is written, and counts & skips
+    corrupt complete lines instead of letting `json.loads` crash the advisor process.
+    """
+
+    def __init__(self, path, *, start_at_end=False):
+        self.path = path
+        self.pos = os.path.getsize(path) if (start_at_end and os.path.exists(path)) else 0
+        self.bad_lines = 0
+
+    def read_records(self, *, allow_unterminated_eof=False):
+        records = []
+        try:
+            size = os.path.getsize(self.path)
+            if size < self.pos:
+                self.pos = 0
+            if size == self.pos:
+                return records
+            with open(self.path, 'rb') as stream:
+                stream.seek(self.pos)
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.endswith(b'\n'):
+                        if not allow_unterminated_eof:
+                            break
+                        self.pos = stream.tell()
+                    else:
+                        self.pos = stream.tell()
+                    if not line.strip():
+                        continue
+                    try:
+                        value = json.loads(line.decode('utf-8'))
+                        if isinstance(value, dict):
+                            records.append(value)
+                        else:
+                            self.bad_lines += 1
+                    except (ValueError, UnicodeError):
+                        self.bad_lines += 1
+                        continue
+        except OSError:
+            return records
+        return records
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--replay', action='store_true')
@@ -426,76 +474,82 @@ def main():
         with open(ADVICE, 'a', encoding='utf-8') as g:
             g.write(json.dumps(obj, ensure_ascii=False) + '\n')
 
-    with closing(worker), open(LOG, encoding='utf-8') as f:
-        if not a.replay:
-            f.seek(0, os.SEEK_END)
-            print('实时顾问已启动, 等待弹窗...', flush=True)
+    reader = CompleteLineReader(LOG, start_at_end=not a.replay)
+    if not a.replay:
+        print('实时顾问已启动, 等待弹窗...', flush=True)
+
+    with closing(worker):
         while not os.path.exists(STOP):
             METRICS.flush()
-            line = f.readline()
-            if not line:
+            prev_bad = reader.bad_lines
+            rows = reader.read_records(allow_unterminated_eof=bool(a.replay))
+            if reader.bad_lines > prev_bad:
+                METRICS.count('advisor_bad_json_line', reader.bad_lines - prev_bad)
+            if not rows:
                 if a.replay:
                     break
                 if worker.process is not None and time.monotonic() >= active_offer_until:
                     worker.close()
                 time.sleep(.025 if time.monotonic() < active_offer_until else .1)
                 continue
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if row.get('event') == 'choice_observation':
-                native = True
-                if not a.replay and time.time() - row['t'] > 3:
+            for row in rows:
+                if os.path.exists(STOP):
+                    break
+                if row.get('event') == 'choice_observation':
+                    native = True
+                    if not a.replay and time.time() - row['t'] > 3:
+                        continue
+                    active_offer_until = time.monotonic()+3. if row.get('state') == OPEN else 0.
+                    snapshot = resolve()[3]
+                    try:
+                        result = observations.feed(row, (revision(), period_revision(snapshot.get('patch'))))
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        METRICS.count('observed_offer_query_failed')
+                        result = None
+                    if result:
+                        write(result)
                     continue
-                active_offer_until = time.monotonic()+3. if row.get('state') == OPEN else 0.
-                snapshot = resolve()[3]
-                try:
-                    result = observations.feed(row, (revision(), period_revision(snapshot.get('patch'))))
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    METRICS.count('observed_offer_query_failed')
-                    result = None
-                if result:
-                    write(result)
-                continue
-            if row.get('event') == 'headliner':
-                write(dict(row,ts=time.time()))
-                continue
-            if row.get('event') == 'game_end':
-                observations.reset()
-                active_offer_until = 0.
-                write({'event': 'game_end', 'ts': time.time()})
-                adv.reset()
-                publisher=ChoicePublisher()
-                continue
-            if native or not a.replay:
-                continue
-            # Export the existing detector's state, including a cheap liveness
-            # heartbeat. Publish visual replacement before calculating statistics.
-            native_open = row.get('page_visible') is True
-            if native_open:
-                notice = publisher.observe(OPEN,row,time.time())
-                if notice:
-                    write(notice)
-                    # The exact read can overtake a prior partial vote for the
-                    # same names. Publish fresh statistics after the cutoff.
-                    if row.get('fast_complete') and notice['offerChangedAt'] is not None:
-                        captured = row.get('captured_at', row.get('t', 0))
-                        if notice['offerChangedAt'] == captured:
-                            adv.last_key = None
-            res = adv.feed(row)
-            if not native_open:
-                notice = publisher.observe(adv.sm.state,row,time.time())
-                if notice: write(notice)
-            if res:
-                res['headliner']=row.get('headliner')
-                res['choiceReason']=row.get('choiceReason')
-                print(show(res), flush=True)
-                res['panel'] = build_panel(res)
-                res['marks'] = build_marks(res)
-                write(res)
-            if adv.closed:
-                adv.closed = False
-                write({'event': 'close', 'ts': time.time()})
+                if row.get('event') == 'headliner':
+                    write(dict(row,ts=time.time()))
+                    continue
+                if row.get('event') == 'game_end':
+                    observations.reset()
+                    active_offer_until = 0.
+                    write({'event': 'game_end', 'ts': time.time()})
+                    adv.reset()
+                    publisher=ChoicePublisher()
+                    continue
+                if native or not a.replay:
+                    continue
+                # Export the existing detector's state, including a cheap liveness
+                # heartbeat. Publish visual replacement before calculating statistics.
+                native_open = row.get('page_visible') is True
+                if native_open:
+                    notice = publisher.observe(OPEN,row,time.time())
+                    if notice:
+                        write(notice)
+                        # The exact read can overtake a prior partial vote for the
+                        # same names. Publish fresh statistics after the cutoff.
+                        if row.get('fast_complete') and notice['offerChangedAt'] is not None:
+                            captured = row.get('captured_at', row.get('t', 0))
+                            if notice['offerChangedAt'] == captured:
+                                adv.last_key = None
+                res = adv.feed(row)
+                if not native_open:
+                    notice = publisher.observe(adv.sm.state,row,time.time())
+                    if notice: write(notice)
+                if res:
+                    res['headliner']=row.get('headliner')
+                    res['choiceReason']=row.get('choiceReason')
+                    print(show(res), flush=True)
+                    res['panel'] = build_panel(res)
+                    res['marks'] = build_marks(res)
+                    write(res)
+                if adv.closed:
+                    adv.closed = False
+                    write({'event': 'close', 'ts': time.time()})
+            if a.replay:
+                break
 
 
 if __name__ == '__main__':

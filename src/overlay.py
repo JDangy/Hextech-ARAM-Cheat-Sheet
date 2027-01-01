@@ -241,9 +241,22 @@ RANKED_PANEL_ATTRS = (
 )
 
 
+_NON_SR_VETO_MODES = frozenset((
+    'KIWI', 'ARAM', 'CHERRY', 'ARENA', 'TFT', 'ONEFORALL', 'URF', 'ULTBOOK', 'BRAWL', 'STRAWBERRY',
+))
+
+
 def _is_ranked_event(ev):
-    """True strictly for Ranked Solo/Duo (420) or Ranked Flex (440)."""
+    """True strictly for Ranked Solo/Duo (420) or Ranked Flex (440).
+
+    Explicit non-SR gameMode (`KIWI`/`ARAM`/`CHERRY`...) or `mapId != 11` vetoes any stale
+    carried-over root or nested `queueId=420/440` or `draft.bp.isRanked` flag.
+    """
     if not isinstance(ev, dict):
+        return False
+    mode_u = str(ev.get('gameMode') or '').strip().upper()
+    map_id = ev.get('mapId')
+    if mode_u in _NON_SR_VETO_MODES or (type(map_id) is int and map_id != 11):
         return False
     if ev.get('queueId') in (420, 440):
         return True
@@ -378,7 +391,10 @@ def _ranked_tab_probe_allowed(
     """Allow the lightweight 120x36 ScoreboardProbe in Ranked / test mode (gated by UIPI fallback in live loop)."""
     eligible = bool(
         target and target[2] == 'game' and focused and mode_allowed and fresh and not suppressed
-        and getattr(settings, 'ranked_stats_enabled', True)
+        and (
+            getattr(settings, 'ranked_stats_enabled', True)
+            or getattr(settings, 'ranked_spell_stopwatch_enabled', False)
+        )
         and _is_ranked_mode_active(state, settings)
         and state.get('state') in ('in_game', 'death')
     )
@@ -944,6 +960,9 @@ class Shower:
         scout_svc = getattr(self, 'ranked_jungler_scout', None)
         if scout_svc is not None:
             scout_svc.reset()
+        ledger_svc = getattr(self, 'ranked_ledger', None)
+        if ledger_svc is not None and hasattr(ledger_svc, 'mark_identity_stale'):
+            ledger_svc.mark_identity_stale()
         scout_win = getattr(self, 'ranked_loading_scout_window', None)
         if scout_win is not None and scout_win.desired:
             scout_win.hide()
@@ -957,8 +976,11 @@ class Shower:
             from ranked_ledger import RankedLedgerService
             from ranked_stats import LocalRankedClient
             # Isolate background ledger sync from real-time stats semaphore & backoff state,
-            # while enabling CN SGP pure-ranked SUMMARY backfill with seamless LCU fallback.
-            client = LocalRankedClient(max_workers=1, sgp_enabled=True)
+            # while dynamically respecting the user's `ranked_sgp_enabled` preference on every batch.
+            client = LocalRankedClient(
+                max_workers=1,
+                sgp_enabled=lambda: bool(getattr(self.settings, 'ranked_sgp_enabled', True)),
+            )
             svc = self.ranked_ledger = RankedLedgerService(client=client)
         return svc
 
@@ -2209,6 +2231,7 @@ class Shower:
         from ranked_insights import resolve_authoritative_match_lanes
 
         hero_id = state.get('heroId') if isinstance(state, dict) else None
+        my_team = state.get('myTeam') if isinstance(state, dict) else None
         bp_lanes = getattr(self, 'ranked_bp_final_lanes', None)
         if isinstance(bp_lanes, dict) and hero_id and bp_lanes.get('myChampionId') not in (None, hero_id):
             bp_lanes = None
@@ -2221,6 +2244,7 @@ class Shower:
             match_snapshot=match_snap,
             loading_roster=loading_roster,
             bp_lanes=bp_lanes,
+            my_team=my_team,
         )
 
     def refresh_ranked_loading(self, owner, ev, *, force=False):
@@ -2413,22 +2437,81 @@ class Shower:
             diag_seen=sw.diag_seen,
         )
 
+        # Layout identity signature: bump layout_gen whenever row identities or ordering change
+        # so delayed clicks from a prior layout are safely discarded instead of hitting the wrong champion.
+        layout_identity_sig = tuple(
+            (r.get('rowIndex'), r.get('playerKey'), r.get('championId'))
+            for r in enemy_rows
+        )
+        cur_layout_gen = int(getattr(self, '_ranked_tab_timers_layout_gen', 0) or 0)
+        if cur_layout_gen <= 0 or getattr(self, '_ranked_tab_timers_layout_sig', None) != layout_identity_sig:
+            cur_layout_gen += 1
+            self._ranked_tab_timers_layout_gen = cur_layout_gen
+            self._ranked_tab_timers_layout_sig = layout_identity_sig
+
+        # Index current clickable slots by stable playerKey so clicks bind to identity, not row index.
+        row_by_player_key = {
+            r['playerKey']: r
+            for r in enemy_rows
+            if isinstance(r, dict) and isinstance(r.get('playerKey'), str) and r['playerKey']
+        }
+
         # Drain left/right click events from the non-activating companion window.
         panel = getattr(self, 'ranked_tab_timers_panel', None)
         clicked = False
         if panel is not None and panel.visible:
             for btn, action in panel.take_click_events():
-                if not isinstance(action, str) or not action.startswith('timer:'):
+                if not isinstance(action, str):
                     continue
-                parts = action.split(':')
-                if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in SLOTS:
-                    continue
-                r_idx, slot_name = int(parts[1]), parts[2]
-                if 0 <= r_idx < len(enemy_rows):
-                    spec = (enemy_rows[r_idx].get('slots') or {}).get(slot_name) or {}
-                    if spec.get('clickable'):
-                        if sw.handle_click(r_idx, slot_name, btn, spec.get('effectiveCd'), game_time=gt, mono=mono_now):
+                if action.startswith('timer-id:'):
+                    parts = action.split(':', 4)
+                    if len(parts) != 5 or not parts[1].isdigit() or parts[2] not in SLOTS or not parts[3].isdigit():
+                        continue
+                    ev_gen, slot_name, ev_spell_id, ev_pkey = int(parts[1]), parts[2], int(parts[3]), parts[4]
+                    # Reject clicks emitted under a stale layout generation or ambiguous player identity.
+                    if ev_gen != cur_layout_gen or not ev_pkey:
+                        continue
+                    row_match = row_by_player_key.get(ev_pkey)
+                    if not isinstance(row_match, dict):
+                        continue
+                    spec = (row_match.get('slots') or {}).get(slot_name) or {}
+                    cur_spell_id = int(spec.get('spellId') or 0) if slot_name in ('D', 'F') else 0
+                    if spec.get('clickable') and cur_spell_id == ev_spell_id:
+                        if sw.handle_click(
+                            int(row_match.get('rowIndex', 0)),
+                            slot_name,
+                            btn,
+                            spec.get('effectiveCd'),
+                            player_key=ev_pkey,
+                            enemy_team=row_match.get('enemyTeam'),
+                            spell_id=spec.get('spellId'),
+                            game_time=gt,
+                            mono=mono_now,
+                        ):
                             clicked = True
+                elif action.startswith('timer:'):
+                    # Legacy format fallback (only when unambiguous identity is present).
+                    parts = action.split(':')
+                    if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in SLOTS:
+                        continue
+                    r_idx, slot_name = int(parts[1]), parts[2]
+                    if 0 <= r_idx < len(enemy_rows):
+                        row_match = enemy_rows[r_idx]
+                        pkey = row_match.get('playerKey')
+                        spec = (row_match.get('slots') or {}).get(slot_name) or {}
+                        if spec.get('clickable') and isinstance(pkey, str) and pkey:
+                            if sw.handle_click(
+                                r_idx,
+                                slot_name,
+                                btn,
+                                spec.get('effectiveCd'),
+                                player_key=pkey,
+                                enemy_team=row_match.get('enemyTeam'),
+                                spell_id=spec.get('spellId'),
+                                game_time=gt,
+                                mono=mono_now,
+                            ):
+                                clicked = True
 
         # Track subtle warm-gold hover ring over clickable buttons.
         hover_action = None
@@ -2451,6 +2534,7 @@ class Shower:
         rows_sig = tuple(
             (
                 r.get('championId'),
+                r.get('playerKey'),
                 tuple(
                     (
                         s_name,
@@ -2466,7 +2550,7 @@ class Shower:
         from ranked_data_updater import cache_revision as ranked_data_revision
 
         tick_sig = sw.render_tick_signature(game_time=gt, mono=mono_now)
-        key = (owner.target_hwnd, tuple(rect), dock_side, rows_sig, tick_sig, hover_action, ranked_data_revision())
+        key = (owner.target_hwnd, tuple(rect), dock_side, cur_layout_gen, rows_sig, tick_sig, hover_action, ranked_data_revision())
         tab_panel = getattr(self, 'ranked_tab_panel', None)
         if not clicked and key == getattr(self, 'ranked_tab_timers_key', None) and panel is not None and panel.visible:
             if tab_panel is not None and tab_panel.visible and getattr(tab_panel, 'hwnd', None):
@@ -2480,6 +2564,7 @@ class Shower:
             rect[3] - rect[1],
             dock_side=dock_side,
             hover_action=hover_action,
+            layout_gen=cur_layout_gen,
         )
         if rendered is None:
             self.hide_ranked_tab_timers()
@@ -2509,15 +2594,21 @@ class Shower:
         st = state.get('state')
         if st not in ('loading', 'waiting', 'in_game', 'death'):
             return False
-        if not (getattr(self.settings, 'ranked_stats_enabled', True)
-                or getattr(self.settings, 'ranked_matchup_card_enabled', True)):
+        stats_on = bool(getattr(self.settings, 'ranked_stats_enabled', True))
+        matchup_on = bool(getattr(self.settings, 'ranked_matchup_card_enabled', True))
+        sw_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
+        if not (stats_on or matchup_on or sw_on):
             return False
         svc = self._ranked_stats_service()
+        # Stopwatch-only mode: poll ONLY local 2999 live roster; NEVER trigger 10-player history HTTP!
+        if not stats_on and not matchup_on:
+            if st in ('in_game', 'death'):
+                svc.request_live_item_gold(min_interval=3.0)
+            return True
         hwnd = getattr(owner, 'target_hwnd', None) if owner is not None else None
         sig = (hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
         snap = svc.request_match(sig, self_champion_id=state.get('heroId'))
         if st in ('in_game', 'death'):
-            sw_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
             svc.request_live_item_gold(min_interval=3.0 if sw_on else 10.0)
         if isinstance(snap, dict) and snap.get('phase') == 'match':
             from ranked_insights import apply_authoritative_lanes_to_teams
@@ -2539,8 +2630,11 @@ class Shower:
         )
         from ranked_stats_views import order_team_players_by_lane, render_tab_ranked_board
 
+        stats_on = bool(getattr(self.settings, 'ranked_stats_enabled', True))
+        stopwatch_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
+
         if (not focused or not tab_held or not fresh
-                or not getattr(self.settings, 'ranked_stats_enabled', True)
+                or not (stats_on or stopwatch_on)
                 or not _is_ranked_mode_active(state, getattr(self, 'settings', None))
                 or state.get('state') not in ('in_game', 'death')):
             self.hide_ranked_tab()
@@ -2550,6 +2644,30 @@ class Shower:
             self.hide_ranked_tab()
             return
         svc = self._ranked_stats_service()
+        # Stopwatch-only mode (`ranked_stats_enabled=False` & `ranked_spell_stopwatch_enabled=True`):
+        # render & allow clicks on the manual stopwatch using ONLY local 2999 live roster (zero 10-player HTTP!).
+        if not stats_on:
+            tab_panel = getattr(self, 'ranked_tab_panel', None)
+            if tab_panel is not None and tab_panel.desired:
+                tab_panel.hide()
+            self.ranked_tab_key = None
+            svc.request_live_item_gold(min_interval=1.5)
+            live_pl = svc.current_live_playerlist()
+            if not isinstance(live_pl, list) or not live_pl:
+                self.hide_ranked_tab_timers()
+                return
+            team_one, team_two = supplement_teams_from_live_playerlist(
+                [], [], live_pl, self_champion_id=state.get('heroId'),
+            )
+            resolved = self._resolve_match_lanes(state, None, live_pl)
+            team_one, team_two = apply_authoritative_lanes_to_teams(team_one, team_two, resolved)
+            t1_lmap = resolved.get('teamOneLanesByChamp') if isinstance(resolved, dict) else None
+            t2_lmap = resolved.get('teamTwoLanesByChamp') if isinstance(resolved, dict) else None
+            team_one = order_team_players_by_lane(team_one, lane_map=t1_lmap)
+            team_two = order_team_players_by_lane(team_two, lane_map=t2_lmap)
+            self._refresh_ranked_tab_timers(owner, state, team_one, team_two, resolved, live_pl, rect)
+            return
+
         sig = (owner.target_hwnd, state.get('queueId'), state.get('heroId'), state.get('gameMode'), state.get('isCustomGame'))
         snapshot = svc.request_match(sig, self_champion_id=state.get('heroId'))
         item_gold = svc.request_live_item_gold(min_interval=1.5)
@@ -2579,7 +2697,7 @@ class Shower:
         stats_sig = tuple(
             tuple((
                 (
-                    p.get('championId'), p.get('position'), p.get('status'), p.get('tierLabel'),
+                    p.get('championId'), p.get('position'), bool(p.get('isSelf')), p.get('status'), p.get('tierLabel'),
                     resolve_display_winrate(p), p.get('kda'), p.get('champGames'), p.get('champWinRate'),
                     p.get('streakTag'), p.get('premadeGroupId'), p.get('premadeLabel'), p.get('archetypeTag'),
                     p.get('tiltTag'), p.get('coreTag'), p.get('dataSource'),
@@ -2598,12 +2716,11 @@ class Shower:
             )
             if isinstance(item_gold, dict) else None
         )
-        stopwatch_on = bool(getattr(self.settings, 'ranked_spell_stopwatch_enabled', False))
-        key = (owner.target_hwnd, tuple(rect), state.get('queueId'), stats_sig, gold_sig, stopwatch_on, ranked_data_revision())
+        eff_qid = state.get('queueId') if state.get('queueId') is not None else snapshot.get('queueId')
+        key = (owner.target_hwnd, tuple(rect), eff_qid, stats_sig, gold_sig, stopwatch_on, ranked_data_revision())
         panel = getattr(self, 'ranked_tab_panel', None)
         was_visible = bool(panel is not None and panel.visible)
         if key != getattr(self, 'ranked_tab_key', None) or panel is None or not panel.visible:
-            eff_qid = state.get('queueId') if state.get('queueId') is not None else snapshot.get('queueId')
             cached = getattr(self, '_ranked_tab_render_cache', None)
             if isinstance(cached, tuple) and len(cached) == 4 and cached[0] == key and cached[1] == sig:
                 image, anchor = cached[2], cached[3]

@@ -566,7 +566,15 @@ def rune_snapshot_search_paths() -> list[Path]:
     if override:
         paths.append(Path(override))
     probe = _active_probe_dir()
-    dirs = [
+    dirs: list[Path] = []
+    try:
+        from ranked_counter_data import active_ranked_data_dir
+        active_ver_dir = active_ranked_data_dir(probe)
+        if active_ver_dir is not None:
+            dirs.append(active_ver_dir)
+    except Exception:
+        pass
+    dirs.extend([
         probe / 'ranked-data',
         probe / 'ranked-runes',
         HERE.parent / 'data',
@@ -574,7 +582,7 @@ def rune_snapshot_search_paths() -> list[Path]:
         ROOT / 'mvp' / 'data',
         ROOT / 'mvp-src' / 'data',
         ROOT / 'data',
-    ]
+    ])
     seen: set[Path] = set()
     for directory in dirs:
         if directory in seen:

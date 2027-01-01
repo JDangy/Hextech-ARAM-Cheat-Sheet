@@ -148,6 +148,46 @@ internal static partial class LeagueAutoStart {
         using (var key=Registry.CurrentUser.OpenSubKey(PreferenceKey))
             return key==null ? null : key.GetValue(LinkTarget) as string;
     }
+    internal static string[] ProtectedLinkAppDirs() {
+        var dirs = new System.Collections.Generic.List<string>();
+        Action<string> addParent = delegate(string filePath) {
+            if (String.IsNullOrWhiteSpace(filePath) || !Path.IsPathRooted(filePath)) return;
+            try {
+                string parent = Path.GetDirectoryName(Path.GetFullPath(filePath));
+                if (!String.IsNullOrWhiteSpace(parent)) dirs.Add(parent);
+            } catch (Exception) { }
+        };
+        try { addParent(LinkPath()); } catch (Exception) { }
+        try {
+            dynamic folder = Scheduler().GetFolder("\\");
+            dynamic task = LoginTask(folder);
+            if (task != null) {
+                dynamic d = task.Definition;
+                if ((int)d.Actions.Count >= 1 && (int)d.Actions[1].Type == 0)
+                    addParent((string)d.Actions[1].Path);
+            }
+        } catch (Exception) { }
+        try {
+            dynamic shell = null;
+            foreach (string folder in new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+            }) {
+                if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;
+                foreach (string name in new[] { ShortcutName + ".lnk", PreviousShortcutName + ".lnk", "海克斯符文助手.lnk" }) {
+                    string lnkPath = Path.Combine(folder, name);
+                    if (!File.Exists(lnkPath)) continue;
+                    try {
+                        if ((File.GetAttributes(lnkPath) & FileAttributes.ReparsePoint) != 0) continue;
+                        if (shell == null) shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+                        dynamic link = shell.CreateShortcut(lnkPath);
+                        addParent((string)link.TargetPath);
+                    } catch (Exception) { }
+                }
+            }
+        } catch (Exception) { }
+        return dirs.ToArray();
+    }
     internal static Version LinkedVersion() {
         string path=LinkPath();
         if (String.IsNullOrEmpty(path) || !Path.IsPathRooted(path)) return null;

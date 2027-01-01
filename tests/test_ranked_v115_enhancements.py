@@ -153,7 +153,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $appRoot 'custom-folder') |
 foreach ($v in @('0.1.115', '0.1.114', '0.1.113', '0.1.112')) {
     $d = Join-Path $appRoot $v
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $d 'payload.bin'), (New-Object byte[] 131072))
+    [System.IO.File]::WriteAllBytes((Join-Path $d '海克斯符文助手.exe'), (New-Object byte[] 131072))
 }
 
 # Bundle dirs: current, rollback (newer mtime), old (older mtime -> delete), foreign folder (ignore)
@@ -175,7 +175,7 @@ if ($ins.CandidateDirs -ne 3) { throw "Expected 3 candidate dirs (0.1.113, 0.1.1
 if ($ins.ReclaimableBytes -ne (131072 + 131072 + 262144)) { throw "Unexpected reclaimable bytes: $($ins.ReclaimableBytes)" }
 
 # Hold an exclusive file handle inside 0.1.112 to verify silent skip on IOException
-$lockStream = [System.IO.File]::Open((Join-Path $appRoot '0.1.112\payload.bin'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+$lockStream = [System.IO.File]::Open((Join-Path $appRoot '0.1.112\海克斯符文助手.exe'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
 try {
     $res = $clean.Invoke($null, [object[]]@([string]$appRoot, [string]$bundlesRoot, [string]$curAppDir, [string]'0.1.115', [string]$bCur))
 } finally {

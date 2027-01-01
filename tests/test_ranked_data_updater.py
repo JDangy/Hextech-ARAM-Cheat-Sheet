@@ -254,6 +254,9 @@ def _write_existing_hot_bundle(
 ) -> None:
     data_dir = probe / 'ranked-data'
     data_dir.mkdir(parents=True, exist_ok=True)
+    active_ptr = data_dir / 'active.json'
+    if active_ptr.exists():
+        active_ptr.unlink()
     ids = list(range(1, champ_count + 1))
     counters = {
         'schemaVersion': 1,
@@ -422,18 +425,23 @@ class RankedDataUpdaterTests(unittest.TestCase):
             self.assertIn('999.png', hero_dl_urls[0])
             self.assertTrue((probe / 'ranked-assets' / 'hero' / '999.png').is_file())
 
-            # All 3 snapshots + manifest committed atomically & checkpoint cache cleaned up!
+            # All 5 snapshots (dual + single-source qq101 + single-source opgg + runes + insights)
+            # committed atomically via versioned dir + single active.json pointer!
             data_dir = probe / 'ranked-data'
             mf = json.loads((data_dir / 'manifest.json').read_text(encoding='utf-8'))
             self.assertEqual(mf['patch'], '16.25')
-            self.assertEqual(len(mf['sha256']), 3)
+            self.assertEqual(len(mf['sha256']), 5)
+            self.assertIn('ranked-counters-qq101.json', mf['sha256'])
+            self.assertIn('ranked-counters-opgg.json', mf['sha256'])
             self.assertEqual(len(mf['history']), 1)
             self.assertEqual(mf['counts']['addedPerkIcons'], 1)
             self.assertEqual(mf['counts']['addedHeroIcons'], 1)
             self.assertEqual(list((probe / 'ranked-sync-cache').iterdir()), [])
+            active_dir = rcd.active_ranked_data_dir(probe)
+            self.assertIsNotNone(active_dir)
 
             # Insights snapshot contains botSynergies (with shrunkDelta) + full 5-lane allySynergies + itemPrices + curves + soloKills
-            ins = json.loads((data_dir / 'ranked-insights-dual.json').read_text(encoding='utf-8'))
+            ins = json.loads((active_dir / 'ranked-insights-dual.json').read_text(encoding='utf-8'))
             self.assertIn('222:201', ins['botSynergies'])
             self.assertIn('shrunkDelta', ins['botSynergies']['222:201'])
             self.assertIn('allySynergies', ins)
@@ -506,7 +514,9 @@ class RankedDataUpdaterTests(unittest.TestCase):
             # Excluding the 1 lightweight probe request for 122, no cached non-122 champDetail should be re-fetched!
             for cid in cached_cids - {122}:
                 self.assertNotIn(rdu.QQ101_DETAIL_URL.format(id=cid), resumed_calls)
-            live_c_after = json.loads((probe / 'ranked-data' / 'ranked-counters-dual.json').read_text(encoding='utf-8'))
+            active_after = rcd.active_ranked_data_dir(probe)
+            self.assertIsNotNone(active_after)
+            live_c_after = json.loads((active_after / 'ranked-counters-dual.json').read_text(encoding='utf-8'))
             self.assertEqual(live_c_after['patch'], '16.25')
 
     def test_strict_validation_gate_rejects_bad_bundles_and_preserves_old_snapshots(self):

@@ -229,12 +229,13 @@ class _HttpsKeepAliveOpener:
             return False
         return True
 
-    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    def _checkout(self, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool, int]:
         key = (host, port)
         now = time.monotonic()
         stale: list[http.client.HTTPConnection] = []
         chosen: http.client.HTTPConnection | None = None
         with self._pool_lock:
+            gen = getattr(self, '_pool_gen', 0)
             bucket = self._pools.get(key)
             while bucket:
                 conn, last_used = bucket.pop()
@@ -257,28 +258,57 @@ class _HttpsKeepAliveOpener:
                     chosen.sock.settimeout(timeout)
                 except OSError:
                     pass
-            return chosen, True
+            return chosen, True, gen
         if self._connection_factory is not None:
-            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False
+            return self._connection_factory(host, port, timeout=timeout, context=self._ssl_context), False, gen
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context), False, gen
 
-    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    def _checkin(self, host: str, port: int, conn: http.client.HTTPConnection, checkout_gen: int | None = None) -> None:
         key = (host, port)
         now = time.monotonic()
         evicted: http.client.HTTPConnection | None = None
+        reject = False
         with self._pool_lock:
-            bucket = self._pools.setdefault(key, [])
-            if len(bucket) >= self._max_per_host:
-                evicted = bucket.pop(0)[0]
-            bucket.append((conn, now))
+            cur_gen = getattr(self, '_pool_gen', 0)
+            if getattr(self, '_closed', False) or (checkout_gen is not None and checkout_gen != cur_gen):
+                reject = True
+            else:
+                bucket = self._pools.setdefault(key, [])
+                if len(bucket) >= self._max_per_host:
+                    evicted = bucket.pop(0)[0]
+                bucket.append((conn, now))
+        if reject:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
         if evicted is not None:
             try:
                 evicted.close()
             except Exception:
                 pass
 
+    def evict_other_ports(self, keep_port: int | None = None) -> int:
+        """Close and remove cached loopback buckets for stale ports after LCU credential rotation."""
+        stale: list[http.client.HTTPConnection] = []
+        with self._pool_lock:
+            self._pool_gen = getattr(self, '_pool_gen', 0) + 1
+            for key in list(self._pools.keys()):
+                if keep_port is None or key[1] != keep_port:
+                    bucket = self._pools.pop(key, [])
+                    stale.extend(c for c, _ in bucket)
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return len(stale)
+
     def close(self) -> None:
         with self._pool_lock:
+            self._closed = True
+            self._pool_gen = getattr(self, '_pool_gen', 0) + 1
             all_conns = [c for bucket in self._pools.values() for c, _ in bucket]
             self._pools.clear()
         for conn in all_conns:
@@ -309,8 +339,15 @@ class _HttpsKeepAliveOpener:
         if 'connection' not in lower_keys:
             req_headers['Connection'] = 'keep-alive'
 
+        total_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + total_timeout
+
         for attempt in range(2):
-            conn, reused = self._checkout(host, port, timeout)
+            rem = deadline - time.monotonic()
+            if attempt > 0 and rem <= 0.05:
+                raise TimeoutError('Shared retry deadline exceeded')
+            eff_timeout = max(0.05, rem)
+            conn, reused, checkout_gen = self._checkout(host, port, eff_timeout)
             try:
                 conn.request(method, target, headers=req_headers)
                 resp = conn.getresponse()
@@ -325,11 +362,16 @@ class _HttpsKeepAliveOpener:
                 except Exception:
                     pass
                 if reused and attempt == 0:
+                    if (deadline - time.monotonic()) <= 0.05:
+                        raise
                     with self._pool_lock:
                         self.reconnect_retries += 1
                     continue
                 if self._fallback_opener is not None and isinstance(exc, _KEEPALIVE_FALLBACK_ERRORS):
-                    fb_resp = self._fallback_opener.open(req, timeout=timeout)
+                    rem_fb = deadline - time.monotonic()
+                    if rem_fb <= 0.05:
+                        raise
+                    fb_resp = self._fallback_opener.open(req, timeout=max(0.05, rem_fb))
                     with self._pool_lock:
                         self.fallback_recoveries += 1
                     return fb_resp
@@ -348,7 +390,7 @@ class _HttpsKeepAliveOpener:
                 and getattr(conn, 'sock', None) is not None
                 and resp.isclosed()
             ):
-                self._checkin(host, port, conn)
+                self._checkin(host, port, conn, checkout_gen)
             else:
                 try:
                     conn.close()
@@ -356,10 +398,12 @@ class _HttpsKeepAliveOpener:
                     pass
 
             if status == 400 and self._fallback_opener is not None and req_headers.get('Connection', '').lower() == 'keep-alive':
-                fb_resp = self._fallback_opener.open(req, timeout=timeout)
-                with self._pool_lock:
-                    self.fallback_recoveries += 1
-                return fb_resp
+                rem_fb = deadline - time.monotonic()
+                if rem_fb > 0.05:
+                    fb_resp = self._fallback_opener.open(req, timeout=max(0.05, rem_fb))
+                    with self._pool_lock:
+                        self.fallback_recoveries += 1
+                    return fb_resp
             if status >= 300:
                 raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(body))
             return _BufferedHttpResponse(status=status, body=body, headers=resp_headers, url=url, reason=reason)
@@ -836,6 +880,7 @@ class SgpClient:
 
         self._lock = threading.Lock()
         self._rate_lock = threading.Lock()
+        self._platform_probe_lock = threading.Lock()
         self._semaphore = threading.Semaphore(self.max_workers)
         self._last_request_at: float = float('-inf')
         self._backoff_until: float = 0.0
@@ -845,6 +890,9 @@ class SgpClient:
         self._cached_creds: tuple[str, str] | None = None
         self._cached_platform: str | None = None
         self._platform_checked: bool = False
+        self._platform_retry_at: float = 0.0
+        self._platform_failures: int = 0
+        self._platform_last_transient: bool = False
         self._cached_token: str | None = None
         self._token_expires_at: float = 0.0
         # Short in-memory raw SUMMARY cache so JunglerScoutService reuses page-0 without duplicate requests.
@@ -862,18 +910,26 @@ class SgpClient:
                 pass
             return self._port_token_fn()
         import game_states
-        if game_states.is_lcu_blocked_elevated():
-            return None
         return game_states.lcu_port_token(force=False)
 
     def _sync_credentials_locked(self, creds: tuple[str, str] | None) -> None:
         if creds != self._cached_creds:
+            old_creds = self._cached_creds
             self._cached_creds = creds
             self._cached_platform = None
             self._platform_checked = False
+            self._platform_retry_at = 0.0
+            self._platform_failures = 0
+            self._platform_last_transient = False
             self._cached_token = None
             self._token_expires_at = 0.0
             self._summary_cache.clear()
+            if old_creds is not None and hasattr(self._lcu_opener, 'evict_other_ports'):
+                keep_port = int(creds[0]) if (creds and str(creds[0]).isdigit()) else None
+                try:
+                    self._lcu_opener.evict_other_ports(keep_port=keep_port)
+                except Exception:
+                    pass
 
     def invalidate_token(self) -> None:
         with self._lock:
@@ -885,6 +941,9 @@ class SgpClient:
             self._cached_creds = None
             self._cached_platform = None
             self._platform_checked = False
+            self._platform_retry_at = 0.0
+            self._platform_failures = 0
+            self._platform_last_transient = False
             self._cached_token = None
             self._token_expires_at = 0.0
             self._backoff_until = 0.0
@@ -929,34 +988,83 @@ class SgpClient:
         except (OSError, http.client.HTTPException, ValueError, TypeError):
             return 0, None
 
+    def platform_probe_was_transient(self) -> bool:
+        with self._lock:
+            return bool(self._platform_last_transient)
+
     def discover_platform(self, creds: tuple[str, str] | None = None) -> str | None:
-        """Read-only LCU region lookup (`/lol-chat/v1/me` -> `/lol-rso-auth/v1/authorization` -> `/lol-login/v1/session`)."""
+        """Read-only LCU region lookup (`/lol-chat/v1/me` -> `/lol-rso-auth/v1/authorization` -> `/lol-login/v1/session`).
+
+        Only permanently caches valid supported region mappings. Transient timeouts/errors
+        use short bounded backoff and never poison the session; explicitly unknown regions
+        re-check after a bounded TTL; concurrent probes coalesce and late failures never
+        overwrite a valid cached mapping.
+        """
         c = creds if creds is not None else self._get_lcu_credentials()
         if not c:
             return None
+        now = self._clock()
         with self._lock:
             self._sync_credentials_locked(c)
-            if self._platform_checked:
+            if self._platform_checked and self._cached_platform is not None:
+                return self._cached_platform
+            if now < self._platform_retry_at:
                 return self._cached_platform
 
-        discovered: str | None = None
-        for path, field in (
-            ('/lol-chat/v1/me', 'platformId'),
-            ('/lol-rso-auth/v1/authorization', 'currentPlatformId'),
-            ('/lol-login/v1/session', 'rsoPlatformId'),
-        ):
-            status, payload = self._lcu_get_json(path, c)
-            if status == 200 and isinstance(payload, dict):
-                norm = normalize_sgp_platform(payload.get(field))
-                if norm is not None:
-                    discovered = norm
-                    break
+        with self._platform_probe_lock:
+            now = self._clock()
+            with self._lock:
+                self._sync_credentials_locked(c)
+                if self._platform_checked and self._cached_platform is not None:
+                    return self._cached_platform
+                if now < self._platform_retry_at:
+                    return self._cached_platform
 
-        with self._lock:
-            if self._cached_creds == c:
-                self._cached_platform = discovered
-                self._platform_checked = True
-        return discovered
+            discovered: str | None = None
+            saw_transient = False
+            saw_explicit_unknown = False
+            for path, field in (
+                ('/lol-chat/v1/me', 'platformId'),
+                ('/lol-rso-auth/v1/authorization', 'currentPlatformId'),
+                ('/lol-login/v1/session', 'rsoPlatformId'),
+            ):
+                status, payload = self._lcu_get_json(path, c)
+                if status == 200 and isinstance(payload, dict):
+                    raw_val = payload.get(field)
+                    norm = normalize_sgp_platform(raw_val)
+                    if norm is not None:
+                        discovered = norm
+                        break
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        saw_explicit_unknown = True
+                elif status == 0 or status == 429 or status >= 500:
+                    saw_transient = True
+
+            done_now = self._clock()
+            with self._lock:
+                if self._cached_creds == c:
+                    if discovered is not None:
+                        self._cached_platform = discovered
+                        self._platform_checked = True
+                        self._platform_retry_at = float('inf')
+                        self._platform_failures = 0
+                        self._platform_last_transient = False
+                    elif self._cached_platform is not None:
+                        return self._cached_platform
+                    elif saw_explicit_unknown and not saw_transient:
+                        self._cached_platform = None
+                        self._platform_checked = False
+                        self._platform_failures = 0
+                        self._platform_last_transient = False
+                        self._platform_retry_at = done_now + 300.0
+                    else:
+                        self._cached_platform = None
+                        self._platform_checked = False
+                        self._platform_failures += 1
+                        self._platform_last_transient = True
+                        backoff = min(30.0, 2.0 * (2 ** min(4, self._platform_failures - 1)))
+                        self._platform_retry_at = done_now + backoff
+                return self._cached_platform
 
     def get_access_token(
         self,
@@ -988,17 +1096,24 @@ class SgpClient:
                     self._token_expires_at = 0.0
         return tok_str
 
-    def _pace_request(self) -> None:
-        """Enforce >= min_interval (120ms) spacing between consecutive SGP HTTP requests without holding locks while sleeping."""
+    def _pace_request(self, cancel_event: threading.Event | None = None) -> bool:
+        """Enforce >= min_interval (120ms) spacing between consecutive SGP HTTP requests.
+        Returns False if cancelled while waiting.
+        """
         if self.min_interval <= 0:
-            return
+            return not (cancel_event is not None and cancel_event.is_set())
         with self._rate_lock:
             now = self._clock()
             target = max(now, self._last_request_at + self.min_interval)
             wait = target - now
             self._last_request_at = target
         if wait > 0:
-            self._sleep(wait)
+            if cancel_event is not None:
+                if cancel_event.wait(wait):
+                    return False
+            else:
+                self._sleep(wait)
+        return not (cancel_event is not None and cancel_event.is_set())
 
     def get_cached_ranked_summary(
         self,
@@ -1052,9 +1167,16 @@ class SgpClient:
         creds: tuple[str, str],
         *,
         timeout: float,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
-        """Execute one authenticated read-only SGP GET with 401 single refresh retry and 429 backoff."""
+        """Execute one authenticated read-only SGP GET with 401 single refresh retry and 429 backoff.
+
+        Acquires concurrency permit BEFORE checking backoff/cancellation and computing pacing
+        dispatch time so queued threads never bypass a newly-triggered 429 backoff window.
+        """
         for attempt in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                return 0, None
             if self.in_backoff():
                 return 429, None
             access_token = self.get_access_token(creds, force_refresh=(attempt == 1))
@@ -1069,8 +1191,15 @@ class SgpClient:
                 },
                 method='GET',
             )
-            self._pace_request()
             with self._semaphore:
+                if cancel_event is not None and cancel_event.is_set():
+                    return 0, None
+                if self.in_backoff():
+                    return 429, None
+                if not self._pace_request(cancel_event):
+                    return 0, None
+                if self.in_backoff():
+                    return 429, None
                 try:
                     with self._sgp_opener.open(req, timeout=timeout) as resp:
                         status = int(getattr(resp, 'status', 200) or 200)
@@ -1100,6 +1229,7 @@ class SgpClient:
         queue_id: int | None = None,
         count: int = DEFAULT_SGP_COUNT,
         start_index: int = 0,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
         """Query CN SGP pure-ranked `SUMMARY` (up to 25 games per page, startIndex in [0, 50]).
 
@@ -1110,6 +1240,8 @@ class SgpClient:
           - other HTTP status (`401`/`403`/`404`/`5xx`): non-200 response for immediate LCU fallback
         """
         if not isinstance(puuid, str) or not puuid.strip():
+            return 0, None
+        if cancel_event is not None and cancel_event.is_set():
             return 0, None
         if self.in_backoff():
             return 429, None
@@ -1132,7 +1264,9 @@ class SgpClient:
         )
         validate_sgp_remote_url(url, method='GET')
 
-        status, data = self._sgp_get_json_with_auth(url, creds, timeout=self.timeout)
+        status, data = self._sgp_get_json_with_auth(
+            url, creds, timeout=self.timeout, cancel_event=cancel_event,
+        )
         if status == 200 and isinstance(data, dict):
             self._put_cached_summary(puuid, tag, start_idx, cnt, data)
         return status, data
@@ -1142,6 +1276,7 @@ class SgpClient:
         match_id: str,
         *,
         timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
         """Strictly read-only CN SGP `DETAILS` timeline fetch for single-target enemy jungler scout.
 
@@ -1153,6 +1288,8 @@ class SgpClient:
             return 0, None
         cleaned_mid = match_id.strip()
         if not cleaned_mid or not _VALID_MATCH_ID_RE.fullmatch(cleaned_mid):
+            return 0, None
+        if cancel_event is not None and cancel_event.is_set():
             return 0, None
         if self.in_backoff():
             return 429, None
@@ -1168,4 +1305,4 @@ class SgpClient:
         url = f'{sgp_host}/match-history-query/v1/products/lol/{cleaned_mid}/DETAILS'
         validate_sgp_details_url(url, method='GET')
         req_timeout = self.details_timeout if timeout is None else max(0.5, float(timeout))
-        return self._sgp_get_json_with_auth(url, creds, timeout=req_timeout)
+        return self._sgp_get_json_with_auth(url, creds, timeout=req_timeout, cancel_event=cancel_event)

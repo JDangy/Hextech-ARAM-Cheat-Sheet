@@ -666,6 +666,11 @@ def lcu_blocked_reason():
     return _pt_cache.get('lcu_blocked_reason')
 
 
+def lcu_probe_status():
+    """Return detailed LCU probe state (`'ok'`, `'client_starting'`, `'elevated_lockfile_empty'`, `'probe_error'`, or `None`)."""
+    return _pt_cache.get('lcu_probe_status')
+
+
 def is_lcu_blocked_elevated(now=None):
     """True when elevated WeGame/0-byte lockfile backoff is active and WMI is in 60s cooldown."""
     if _pt_cache.get('lcu_blocked_reason') != 'elevated_lockfile_empty':
@@ -692,9 +697,11 @@ def _lcu_client_presence(now, *, force=False):
             _pt_cache['ux_log_at'] = 0.0
             _pt_cache['wmi_empty_streak'] = 0
             _pt_cache['lcu_blocked_reason'] = None
+            _pt_cache['lcu_probe_status'] = None
         elif not ids and not _pt_cache.get('league_client_pids'):
             _pt_cache['wmi_empty_streak'] = 0
             _pt_cache['lcu_blocked_reason'] = None
+            _pt_cache['lcu_probe_status'] = None
         _pt_cache['process_last_ids'] = ids
     return ids
 
@@ -710,6 +717,7 @@ def lcu_port_token(force=False):
         has_client = bool(clients) or bool(_pt_cache.get('league_client_pids'))
         if not has_client:
             _pt_cache['lcu_blocked_reason'] = None
+            _pt_cache['lcu_probe_status'] = None
             _pt_cache['wmi_empty_streak'] = 0
         retry_after = LCU_RUNNING_NEG_TTL if has_client else NEG_TTL
         if not force and now - _pt_cache['neg_at'] < retry_after:
@@ -717,6 +725,7 @@ def lcu_port_token(force=False):
 
         discovered, lockfile_bytes = _inspect_lockfile_candidates(clients)
         wmi_ran_empty = False
+        wmi_probe_error = False
         if discovered is None:
             wmi_cooldown = (
                 LCU_ELEVATED_WMI_COOLDOWN
@@ -734,33 +743,34 @@ def lcu_port_token(force=False):
                         capture_output=True, text=True, timeout=5,
                         creationflags=_NO_WINDOW).stdout or ''
                 except Exception:
-                    _pt_cache['neg_at'] = now
-                    if force:
-                        _pt_cache['pt'] = None
-                        _pt_cache['at'] = 0.0
-                        return None
-                    return _pt_cache['pt']
-                m = re.search(r'--app-port=(\d+)', out)
-                n = re.search(r'--remoting-auth-token=([\w-]+)', out)
-                if m and n:
-                    discovered = (m.group(1), n.group(1))
-                else:
-                    wmi_ran_empty = True
+                    # PowerShell/WMI failure must NOT skip low-cost UX log recovery.
+                    wmi_probe_error = True
+                    out = ''
+                if not wmi_probe_error:
+                    m = re.search(r'--app-port=(\d+)', out)
+                    n = re.search(r'--remoting-auth-token=([\w-]+)', out)
+                    if m and n:
+                        discovered = (m.group(1), n.group(1))
+                    else:
+                        wmi_ran_empty = True
 
         if discovered is None and has_client:
-            ux_ready = force or wmi_ran_empty or (now - _pt_cache.get('ux_log_at', float('-inf')) >= LCU_UX_LOG_COOLDOWN)
+            ux_ready = force or wmi_ran_empty or wmi_probe_error or (now - _pt_cache.get('ux_log_at', float('-inf')) >= LCU_UX_LOG_COOLDOWN)
             if ux_ready:
                 _pt_cache['ux_log_at'] = now
                 discovered = _lcu_port_token_from_ux_log(clients)
 
         if not discovered:
-            if has_client and wmi_ran_empty:
+            if wmi_probe_error:
+                _pt_cache['lcu_probe_status'] = 'probe_error'
+            elif has_client and wmi_ran_empty:
                 streak = int(_pt_cache.get('wmi_empty_streak') or 0) + 1
                 _pt_cache['wmi_empty_streak'] = streak
                 # Wait for 2 consecutive empty WMI probes (initial + 10s retry) before declaring
                 # elevated_lockfile_empty and escalating to 60s backoff, avoiding false positives during client boot.
                 if streak >= 2:
                     _pt_cache['lcu_blocked_reason'] = 'elevated_lockfile_empty'
+                    _pt_cache['lcu_probe_status'] = 'elevated_lockfile_empty'
                     log_key = (
                         tuple(sorted(clients or ())),
                         tuple(sorted(_pt_cache.get('league_client_pids') or ())),
@@ -774,12 +784,17 @@ def lcu_port_token(force=False):
                             f'(WMI 探测已退避至 {int(LCU_ELEVATED_WMI_COOLDOWN)}s，改用本地日志与 2999 兜底)',
                             flush=True,
                         )
+                else:
+                    _pt_cache['lcu_probe_status'] = 'client_starting'
+            elif has_client and _pt_cache.get('lcu_probe_status') is None:
+                _pt_cache['lcu_probe_status'] = 'client_starting'
             _pt_cache['neg_at'] = now
             if force:
                 _pt_cache['pt'] = None
                 _pt_cache['at'] = 0.0
             return None
         _pt_cache['lcu_blocked_reason'] = None
+        _pt_cache['lcu_probe_status'] = 'ok'
         _pt_cache['wmi_empty_streak'] = 0
         if discovered != _pt_cache['pt']:
             _forget_draft()
@@ -1573,6 +1588,8 @@ def sample_of(raw):
     if type(raw_map) is not int or raw_map <= 0:
         raw_map = game.get('mapId')
     map_id = raw_map if type(raw_map) is int and raw_map > 0 else None
+    my_team_raw = str(me.get('team') or '').upper()
+    my_team = my_team_raw if my_team_raw in ('ORDER', 'CHAOS') else None
     sample = {
         't': game.get('gameTime'),
         'gameMode': game.get('gameMode'),
@@ -1580,6 +1597,7 @@ def sample_of(raw):
         'hero': champ_zh,                 # 中文名；解析不到为 None（unknown）
         'heroId': champ_id,
         'heroEn': champ_en,
+        'myTeam': my_team,
         'level': level,
         'isDead': bool(is_dead),
         'respawn': respawn,
@@ -1639,6 +1657,8 @@ class StateMachine:
                 and self.state in (OFFLINE,CHAMP_SELECT,LOADING,WAITING)):
             payload={'state':WAITING,'t':clock,'hero':s.get('hero'),'heroId':s.get('heroId'),
                      'level':s.get('level'),'gameMode':s.get('gameMode')}
+            if s.get('myTeam') in ('ORDER', 'CHAOS'):
+                payload['myTeam'] = s['myTeam']
             if type(s.get('mapId')) is int and s['mapId'] > 0:
                 payload['mapId'] = s['mapId']
             if self.draft:payload['draft']=self.draft
@@ -1682,6 +1702,8 @@ class StateMachine:
         want = DEATH if self._dead_hits >= CONFIRM else IN_GAME
         payload = {'state': want, 't': s.get('t'), 'hero': s.get('hero'), 'heroId': s.get('heroId'),
                    'level': s.get('level'), 'gameMode': s.get('gameMode')}
+        if s.get('myTeam') in ('ORDER', 'CHAOS'):
+            payload['myTeam'] = s['myTeam']
         if type(s.get('mapId')) is int and s['mapId'] > 0:
             payload['mapId'] = s['mapId']
         if self.draft:
@@ -1931,14 +1953,26 @@ def resolve_session_metadata_for_state(
                 merged[k] = v
         prev_mode = str(base.get('gameMode') or '').strip().upper()
         inc_mode = str(incoming.get('gameMode') or '').strip().upper()
+        inc_map = incoming.get('mapId')
         eff_map = merged.get('mapId')
         eff_qid = merged.get('queueId')
-        non_sr = (
+        explicit_non_sr = (
             inc_mode in _DISALLOWED_TEST_MODES_GS
+            or (type(inc_map) is int and inc_map != 11)
+        )
+        non_sr = (
+            explicit_non_sr
             or (type(eff_map) is int and eff_map != 11)
             or (type(eff_qid) is int and eff_qid > 0 and eff_qid != 3140)
         )
-        if non_sr:
+        if explicit_non_sr:
+            # Explicit KIWI/ARAM/CHERRY or non-SR map cuts off stale ranked carryover (420/440).
+            merged['isRankedTest'] = False
+            if incoming.get('queueId') is None and merged.get('queueId') in (420, 440):
+                merged['queueId'] = None
+            if incoming.get('isCustomGame') is None:
+                merged['isCustomGame'] = None
+        elif non_sr:
             merged['isRankedTest'] = False
         else:
             if prev_mode == 'PRACTICETOOL' and inc_mode == 'CLASSIC':
@@ -2009,6 +2043,23 @@ def _apply_session_metadata(payload, meta):
         raw_out_mode in _DISALLOWED_TEST_MODES_GS
         or (type(raw_out_map) is int and raw_out_map != 11)
     )
+    if is_non_sr:
+        # Never carry over stale SR ranked queue (420/440) or nested ranked draft signals into KIWI/ARAM/CHERRY.
+        if out.get('queueId') in (420, 440):
+            out.pop('queueId', None)
+        out.pop('isRankedTest', None)
+        if isinstance(out.get('draft'), dict):
+            cleaned_draft = dict(out['draft'])
+            if cleaned_draft.get('queueId') in (420, 440):
+                cleaned_draft.pop('queueId', None)
+            if isinstance(cleaned_draft.get('bp'), dict):
+                cleaned_bp = dict(cleaned_draft['bp'])
+                cleaned_bp['isRanked'] = False
+                cleaned_bp.pop('isRankedTest', None)
+                cleaned_draft['bp'] = cleaned_bp
+            cleaned_draft.pop('isRankedTest', None)
+            out['draft'] = cleaned_draft
+        return out
     if meta.get('queueId') is not None and 'queueId' not in out:
         out['queueId'] = meta['queueId']
     if isinstance(meta.get('isCustomGame'), bool) and 'isCustomGame' not in out:

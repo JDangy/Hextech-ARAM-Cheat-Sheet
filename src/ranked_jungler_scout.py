@@ -877,6 +877,9 @@ class JunglerScoutService:
         details_interval: float = DEFAULT_DETAILS_INTERVAL_SEC,
         lru_maxsize: int = DEFAULT_DETAILS_LRU_MAX,
         wave_checkpoints: tuple[int, ...] = WAVE_CHECKPOINTS,
+        retry_delays: tuple[float, ...] = (4.0, 10.0, 20.0),
+        neg_cache_ttl: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
         log_fn: Callable[[str], None] | None = None,
     ):
         self._sgp_client_fn = sgp_client_fn if callable(sgp_client_fn) else (lambda: sgp_client_fn)
@@ -884,6 +887,9 @@ class JunglerScoutService:
         self.details_interval = max(0.0, float(details_interval))
         self.lru_maxsize = max(16, int(lru_maxsize))
         self.wave_checkpoints = tuple(sorted({max(1, int(w)) for w in wave_checkpoints}))
+        self._retry_delays = tuple(max(0.0, float(d)) for d in retry_delays)
+        self._neg_cache_ttl = max(1.0, float(neg_cache_ttl))
+        self._clock = clock
         self.log_fn = log_fn
 
         self._lock = threading.Lock()
@@ -893,8 +899,11 @@ class JunglerScoutService:
         self._generation: int = 0
         self._cancel_event: threading.Event | None = None
         self._worker: threading.Thread | None = None
-        # (match_id, puuid_norm) -> parsed_dict_or_None (LRU 256)
-        self._details_lru: OrderedDict[tuple[str, str], dict[str, Any] | None] = OrderedDict()
+        self._retry_key: Any = None
+        self._retry_count: int = 0
+        self._next_retry_at: float = 0.0
+        # (match_id, puuid_norm) -> (expires_at_or_none, parsed_dict_or_None) (LRU 256)
+        self._details_lru: OrderedDict[tuple[str, str], tuple[float | None, dict[str, Any] | None]] = OrderedDict()
 
     def _is_enabled(self) -> bool:
         try:
@@ -910,16 +919,33 @@ class JunglerScoutService:
 
     def _lru_get(self, match_id: str, puuid_norm: str) -> tuple[bool, dict[str, Any] | None]:
         key = (match_id, puuid_norm)
+        now = self._clock()
         with self._lock:
             if key not in self._details_lru:
                 return False, None
+            entry = self._details_lru[key]
+            if isinstance(entry, tuple) and len(entry) == 2:
+                exp, val = entry
+                if exp is not None and exp <= now:
+                    self._details_lru.pop(key, None)
+                    return False, None
+            else:
+                val = entry
             self._details_lru.move_to_end(key)
-            return True, self._details_lru[key]
+            return True, val
 
-    def _lru_put(self, match_id: str, puuid_norm: str, value: dict[str, Any] | None) -> None:
+    def _lru_put(
+        self,
+        match_id: str,
+        puuid_norm: str,
+        value: dict[str, Any] | None,
+        *,
+        ttl: float | None = None,
+    ) -> None:
         key = (match_id, puuid_norm)
+        exp = (self._clock() + float(ttl)) if ttl is not None else None
         with self._lock:
-            self._details_lru[key] = value
+            self._details_lru[key] = (exp, value)
             self._details_lru.move_to_end(key)
             while len(self._details_lru) > self.lru_maxsize:
                 self._details_lru.popitem(last=False)
@@ -938,6 +964,9 @@ class JunglerScoutService:
             self._active_key = None
             self._snapshot = None
             self._worker = None
+            self._retry_key = None
+            self._retry_count = 0
+            self._next_retry_at = 0.0
 
     def close(self) -> None:
         self.reset()
@@ -1019,10 +1048,21 @@ class JunglerScoutService:
 
         puuid = target['puuid']
         key = (match_sig, _norm_puuid(puuid), target['championId'], target['enemyTeamSide'], queue_id)
+        now = self._clock()
+        sgp_in_backoff = bool(getattr(sgp_cli, 'in_backoff', lambda: False)())
 
         with self._lock:
             if self._active_key == key:
                 return self._snapshot
+            if self._retry_key == key:
+                if self._retry_count > len(self._retry_delays):
+                    return self._snapshot
+                if now < self._next_retry_at or sgp_in_backoff:
+                    return self._snapshot
+            else:
+                self._retry_key = key
+                self._retry_count = 0
+                self._next_retry_at = 0.0
             # Cancel any previous worker before starting the new target
             self._generation += 1
             gen = self._generation
@@ -1035,13 +1075,33 @@ class JunglerScoutService:
 
             worker = threading.Thread(
                 target=self._run_scout_worker,
-                args=(gen, cancel_ev, sgp_cli, target, queue_id),
+                args=(gen, cancel_ev, sgp_cli, target, queue_id, key),
                 name='ranked-jungler-scout',
                 daemon=True,
             )
             self._worker = worker
             worker.start()
             return self._snapshot
+
+    def _schedule_first_round_retry(self, gen: int, key: Any, reason: str, enemy_side: str) -> None:
+        """Release _active_key after a transient first-round failure so bounded retries can recover."""
+        now = self._clock()
+        with self._lock:
+            if gen != self._generation:
+                return
+            attempt = self._retry_count
+            if attempt < len(self._retry_delays):
+                delay = self._retry_delays[attempt]
+                self._retry_key = key
+                self._retry_count = attempt + 1
+                self._next_retry_at = now + delay
+                self._active_key = None
+            else:
+                self._retry_count = len(self._retry_delays) + 1
+        self._emit_summary_log(
+            status='retry_pending' if attempt < len(self._retry_delays) else 'unavailable',
+            details_ok=0, target_total=0, cache_hits=0, errors=1, side=enemy_side, reason=reason,
+        )
 
     def _run_scout_worker(
         self,
@@ -1050,6 +1110,7 @@ class JunglerScoutService:
         sgp_cli: Any,
         target: dict[str, Any],
         queue_id: int | None,
+        key: Any = None,
     ) -> None:
         puuid = target['puuid']
         puuid_norm = _norm_puuid(puuid)
@@ -1062,12 +1123,15 @@ class JunglerScoutService:
             if cancel_ev.is_set() or not self._is_enabled():
                 return
 
-            # Platform gate: silently skip unsupported regions with zero SUMMARY/DETAILS calls.
+            # Platform gate: silently skip unsupported regions, but allow bounded retry on transient probe failure.
             platform = None
             discover_fn = getattr(sgp_cli, 'discover_platform', None)
             if callable(discover_fn):
                 platform = discover_fn()
                 if not platform or not sgp_host_for_platform(platform):
+                    was_transient_fn = getattr(sgp_cli, 'platform_probe_was_transient', None)
+                    if callable(was_transient_fn) and was_transient_fn():
+                        self._schedule_first_round_retry(gen, key, 'platform_transient', enemy_side)
                     return
 
             # Step 1: Collect up to 30 valid pure-ranked jungle games (reusing page-0 cache first!).
@@ -1082,6 +1146,13 @@ class JunglerScoutService:
                     puuid, queue_id=queue_id, count=DEFAULT_SGP_COUNT, start_index=0,
                 )
                 if st1 != 200 or not isinstance(page1_raw, dict):
+                    if st1 in (0, 429) or st1 >= 500:
+                        self._schedule_first_round_retry(gen, key, f'summary_http_{st1}', enemy_side)
+                    elif st1 in (401, 403):
+                        self._emit_summary_log(
+                            status='auth_error', details_ok=0, target_total=0,
+                            cache_hits=0, errors=1, side=enemy_side, reason=f'summary_http_{st1}',
+                        )
                     return
 
             jg_page1, raw_count1 = extract_ranked_jungle_games(
@@ -1209,6 +1280,12 @@ class JunglerScoutService:
                         total_errors += 1
                         truncated_reason = 'http_429'
                         break
+                    if st in (401, 403):
+                        # Auth/permission failure: abort the whole DETAILS batch immediately;
+                        # never treat 403 as missing per-match timeline or poison negative cache.
+                        total_errors += 1
+                        truncated_reason = f'http_{st}'
+                        break
                     if st == 200 and isinstance(raw_det, dict):
                         consecutive_errors = 0
                         parsed = parse_game_details_timeline(
@@ -1227,11 +1304,17 @@ class JunglerScoutService:
                         if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                             truncated_reason = f'net_err_{consecutive_errors}'
                             break
-                    else:
-                        # Non-retryable 4xx (e.g. 404 expired detail): cache None to avoid re-fetching
+                    elif st == 404:
+                        # Explicit single-match 404: bounded short negative cache so we don't re-fetch immediately.
                         total_errors += 1
                         consecutive_errors = 0
-                        self._lru_put(mid, puuid_norm, None)
+                        self._lru_put(mid, puuid_norm, None, ttl=self._neg_cache_ttl)
+                    else:
+                        total_errors += 1
+                        consecutive_errors += 1
+                        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                            truncated_reason = f'http_{st}'
+                            break
 
                 if truncated_reason is not None:
                     self._publish(gen, {
