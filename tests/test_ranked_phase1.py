@@ -239,7 +239,7 @@ class RankedZeroCaptureHardGuaranteeTests(unittest.TestCase):
         self.assertIn('def should_hibernate_watch(', src)
         ns: dict = {}
         start = src.index('def should_hibernate_watch(')
-        end = src.index('\n\ndef live():', start)
+        end = src.index('\n\ndef live(', start)
         exec(src[start:end], ns)
         fn = ns['should_hibernate_watch']
         self.assertTrue(fn({'gameMode': 'CLASSIC', 'gt': 300, 'lv': 7}))

@@ -7,7 +7,7 @@ from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageEnhance, ImageFil
 from banner_disc import platter
 import game_playbook as gp
 import panel_tactical as ui
-from single_line import fit_label
+from single_line import fit_label, label_clusters
 from route_progress import credit_label
 
 
@@ -60,8 +60,7 @@ def offer_paint(offer_ids, count):
     return next(iter(tiers)) if len(tiers) == 1 and None not in tiers else 'neutral'
 
 
-@lru_cache(maxsize=8)
-def _ground(width, paint, height=138):
+def _make_ground(width, paint, height=138):
     metal, shade, base = _PALETTE[paint]
     strip = Image.new('RGBA', (1, 2))
     strip.putpixel((0, 0), ImageColor.getrgb(shade))
@@ -82,6 +81,89 @@ def _ground(width, paint, height=138):
     return strip
 
 
+# Full-size banners reuse the original surface. The veil caches only its reduced border.
+_ground = lru_cache(maxsize=8)(_make_ground)
+
+
+@lru_cache(maxsize=512)
+def _halves(text, size):
+    """Take the shortest two-line width, preserving punctuation and skill suffixes."""
+    chars = label_clusters(text)
+    options = []
+    for i in range(1, len(chars)):
+        a, b = ''.join(chars[:i]).rstrip(), ''.join(chars[i:]).lstrip()
+        if not a or not b:
+            continue
+        w1, w2 = gp._label_width(a, size, 2), gp._label_width(b, size, 2)
+        bad = b[0] in '，。！：、？）】' or a[-1] in '（【'
+        options.append(((bad, max(w1, w2), abs(w1-w2), -w1), (a, b)))
+    return min(options)[1] if options else (text,)
+
+
+@lru_cache(maxsize=256)
+def _rune_rows(labels, span, vertical):
+    """Lay out intact names before painting. Share one size across each wing."""
+    count = len(labels)
+    if vertical:
+        step = span * [0, 1, .36, .32, .25][count]
+        room = step - 5
+        for font in range(18, 13, -1):
+            if all(gp._label_width(t, font, 2) <= room for t in labels):
+                return font, tuple((t,) for t in labels), ()
+        # Vertical cells have 38px below the disc. Keep both lines inside the rail.
+        for font in (15, 14, 13, 12):
+            lines = tuple((t,) if gp._label_width(t, font, 2) <= room else
+                          _halves(t, font) for t in labels)
+            if all(gp._label_width(s, font, 2) <= room for pair in lines for s in pair):
+                break
+        return font, lines, ()
+
+    split = (count + 1)//2
+    nominal = 15 if split == 4 and span < 500 else 17
+    best = None
+    for font in range(nominal, 12, -1):
+        lines = [(t,) for t in labels]
+        widths = [gp._label_width(t, font, 2) for t in labels]
+        rows = []
+        for start, end in ((0, split), (split, count)):
+            n = end - start
+            icon = 29 if n == 4 else 34
+            gap = (10 if span < 500 else 22) if n == 4 else (34 if n == 2 else 18)
+            min_gap = 10 if n == 4 else 16
+            room = span - n*(icon+6)
+            left = room - sum(widths[start:end])
+            if left < min_gap*(n-1):
+                # Fold the fewest names possible, starting with the largest savings.
+                alternatives = []
+                for i in range(start, end):
+                    pair = _halves(labels[i], font)
+                    w = max(gp._label_width(s, font, 2) for s in pair)
+                    if w < widths[i]:
+                        alternatives.append((w-widths[i], i, w, pair))
+                for _, i, w, pair in sorted(alternatives):
+                    left += widths[i]-w
+                    lines[i], widths[i] = pair, w
+                    if left >= min_gap*(n-1):
+                        break
+            if left < min_gap*(n-1):
+                break
+            rows.append((start, icon, min(gap, left/(n-1)), tuple(widths[start:end])))
+        if len(rows) == 2:
+            score = (sum(len(pair)-1 for pair in lines), -font)
+            if best is None or score < best[0]:
+                best = score, (font, tuple(lines), tuple(rows))
+            if not score[0]:
+                break
+    if best:
+        return best[1]
+    # Defensive path for custom text wider than two lines even at minimum size.
+    rows = []
+    for start, end in ((0, split), (split, count)):
+        n = end - start
+        rows.append((start, 29, 10, ((span-10*(n-1))/n-35,)*n))
+    return 13, tuple(_halves(t, 13) for t in labels), tuple(rows)
+
+
 class _Banner:
     """Draw at 2x reference resolution, then resample the complete composition once."""
     scale = 2
@@ -90,13 +172,14 @@ class _Banner:
     def s(x):
         return round(2*x)
 
-    def __init__(self, width, paint, *, surface=None, bottom=174, show_lights=True):
-        if surface is None:
+    def __init__(self, width, paint, *, surface=None, blank_height=None, bottom=174, show_lights=True):
+        if surface is None and blank_height is None:
             surface = _ground(width, paint)
-        self.height = surface.height / 2
+        self.height = surface.height / 2 if surface is not None else blank_height
         self.top = bottom - self.height
         self.image = Image.new('RGBA', (2*width, self.s(bottom)))
-        self.image.paste(surface, (0, self.s(self.top)))
+        if surface is not None:
+            self.image.paste(surface, (0, self.s(self.top)))
         self.draw = ImageDraw.Draw(self.image)
         self.paint = paint
         self.metal = _PALETTE[paint][0]
@@ -173,41 +256,38 @@ class _Banner:
 
         self.label(center, row(59), '核心符文' if core else '备选符文', 17, '#d2c399', span)
         n = len(items)
-        names = {3078:'鼓声暴起', 1336:'升级无尽'}
+        catalog = gp.route_snapshot().get('augments', {})
         labels = []
         for rune in items:
-            name = names.get(rune['id'], rune['name'])
+            # Use the current data revision, retaining the saved full name for old IDs.
+            name = (catalog.get(str(rune['id'])) or {}).get('name') or rune['name']
             skill = rune.get('skill')
             if not skill and rune.get('spellIcon') == 'scene-assets/draven-r.png' and rune.get('spellName') == '冷血追命':
                 skill = 'R'
             if skill in ('Q','W','E','R'):
                 name += ' ' + skill
             labels.append(name)
+        font, lines, rows = _rune_rows(tuple(labels), span, core or n <= 3)
+        def draw_name(i, x, y, room, ink):
+            for j, line in enumerate(lines[i]):
+                # Allow for both strokes and the half-pixel rounding of the centered anchor.
+                dy = (j - (len(lines[i])-1)/2)*(font+3)
+                self.label(x, y+dy, line, font, ink, room, min_size=font)
         if core or n <= 3:
             size = [0, 56, 51, 46, 46][n]
             step = span * [0, 1, .36, .32, .25][n]
             for i, rune in enumerate(items):
                 x = center + (i-(n-1)/2)*step
                 ink = self.rune(rune, x, row(104), size, hits, held)
-                self.label(x, row(121+size/2), labels[i], 18, ink, step-5, rune['id'])
+                cy = row(121+size/2) if len(lines[i]) == 1 else (row(104)+size/2+self.top+self.height)/2
+                draw_name(i, x, cy, step-5, ink)
             return
-        split = (n+1)//2
-        for start, end, y in [(0, split, row(96)), (split, n, row(141))]:
-            count = end-start
-            size, font, gap = (34, 17, 34 if count==2 else 18)
-            if count == 4:
-                size, font, gap = (29, 15, 10) if span < 500 else (29, 17, 22)
-            widths = [gp._label_width(name, font, 2) for name in labels[start:end]]
-            budget = span - count*(size+6) - (count-1)*gap
-            for j in sorted(range(count), key=widths.__getitem__):
-                widths[j] = min(widths[j], budget/count)
-                budget -= widths[j]
-                count -= 1
-            total = sum(widths)+(end-start)*(size+6+gap)-gap
+        for (start, size, gap, widths), y in zip(rows, (row(96), row(141))):
+            total = sum(widths)+len(widths)*(size+6+gap)-gap
             x = center-total/2
             for i, room in enumerate(widths, start):
                 ink = self.rune(items[i], x+size/2, y, size, hits, held)
-                self.label(x+size+6+room/2, y, labels[i], font, ink, room, items[i]['id'])
+                draw_name(i, x+size+6+room/2, y, room, ink)
                 x += room+size+6+gap
 
 
@@ -218,9 +298,9 @@ def deal_span(count):
     return (1432, 220) if count == 3 else (1800, 238)
 
 
-@lru_cache(maxsize=8)
-def _veil_layers(count, paint):
-    """Cache geometry and the non-capture fallback only. Coordinates are at 1080p."""
+@lru_cache(maxsize=2)
+def _veil_geometry(count):
+    """Share the read-only 1080p masks across all paints of the same width."""
     width, _ = deal_span(count)
     y, x = np.ogrid[PICK_BOTTOM-PICK_BODY:PICK_BOTTOM, :width]
     half = 554 if count == 3 else 738
@@ -230,17 +310,6 @@ def _veil_layers(count, paint):
     rim = np.interp(y, [84, 139, PICK_BOTTOM], [0, .25, .68])
     mix = Image.fromarray(np.rint(rim * 255).astype('uint8')).resize(mask.size)
 
-    # A quiet colour wash remains available if a capture is unsafe or unavailable.
-    colors = np.array([(51, 66, 83), (16, 32, 45), (46, 57, 78)])
-    glow = {'gold': (144, 103, 66), 'silver': (72, 127, 143),
-            'prismatic': (103, 91, 145), 'neutral': (67, 100, 115)}[paint]
-    dx = (x - width/2 + (184 if count == 3 else 0)) % 368 - 184
-    light = np.maximum(0, 1 - np.hypot(dx, y-217) / 147)
-    fallback = np.empty((PICK_BODY, width, 3), dtype='uint8')
-    for i, tint in enumerate(glow):
-        base = np.interp(y, [62, 135, PICK_BOTTOM], colors[:, i])
-        fallback[:, :, i] = base + (tint-base) * light
-
     # Darken the type independently of the feathered edges and the scene colour.
     u = np.minimum(x, width-1-x) * 100 / (width-1)
     alpha = np.interp(u, [0, 6, 18, 30, 39, 46, 50], [0, .45, .62, .60, .50, .43, .40])
@@ -248,20 +317,63 @@ def _veil_layers(count, paint):
     axis = np.exp(-((x-width/2)/95)**4 - ((y-139)/40)**4)
     wash += (.70 - wash) * axis
     wash = Image.fromarray(np.rint(wash * 255).astype('uint8'))
-    border = _ground(width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
-    return mask, mix, Image.fromarray(fallback), wash, border
+    return mask, mix, wash
 
 
-def _reflected_light(samples, mix, fallback):
+@lru_cache(maxsize=4)
+def _veil_fallback(paint):
+    # Both 1432- and 1800-wide deals start at the same phase modulo 368.
+    # Cache one period and paint it only if the two scene strips are unavailable.
+    width = 368
+    y, x = np.ogrid[PICK_BOTTOM-PICK_BODY:PICK_BOTTOM, :width]
+    # A quiet colour wash remains available if a capture is unsafe or unavailable.
+    colors = np.array([(51, 66, 83), (16, 32, 45), (46, 57, 78)])
+    glow = {'gold': (144, 103, 66), 'silver': (72, 127, 143),
+            'prismatic': (103, 91, 145), 'neutral': (67, 100, 115)}[paint]
+    dx = (x - deal_span(4)[0]/2) % 368 - 184
+    light = np.maximum(0, 1 - np.hypot(dx, y-217) / 147)
+    fallback = np.empty((PICK_BODY, width, 3), dtype='uint8')
+    for i, tint in enumerate(glow):
+        base = np.interp(y, [62, 135, PICK_BOTTOM], colors[:, i])
+        fallback[:, :, i] = base + (tint-base) * light
+    return Image.fromarray(fallback).convert('RGBA')
+
+
+@lru_cache(maxsize=8)
+def _veil_layers(count, paint):
+    mask, mix, wash = _veil_geometry(count)
+    border = _make_ground(mask.width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
+    # The 280-column edge ramp shrinks to 140 after BOX resampling.
+    # Retain those ends, the two rules and one exact interior column.
+    # Interior RGB is constant across each row, even for prismatic.
+    w, h = border.size
+    edges = (border.crop((0, 0, 140, h)), border.crop((w-140, 0, w, h)),
+             border.crop((140, 0, 141, h)), border.crop((140, 0, w-140, 2)),
+             border.crop((140, h-2, w-140, h)))
+    return mask, mix, _veil_fallback(paint), wash, edges
+
+
+def _restore_border(edges, size):
+    left, right, column, top, bottom = edges
+    w, h = size
+    tint = column.resize(size, Image.Resampling.NEAREST)
+    tint.paste(left)
+    tint.paste(right, (w-right.width, 0))
+    tint.paste(top, (left.width, 0))
+    tint.paste(bottom, (left.width, h-bottom.height))
+    return tint
+
+
+def _reflected_light(samples, mix):
     if not samples or len(samples) != 2 or not all(isinstance(s, Image.Image) for s in samples):
-        return fallback
+        return None
     # Only the two narrow bands outside the tip row enter the reflection.
     width = mix.width // 2
     upper, lower = samples
     upper = upper.convert('RGB').resize((width, 39), Image.Resampling.BILINEAR)
     lower = lower.convert('RGB').resize((width, 90), Image.Resampling.BILINEAR)
     if upper.getbbox() is None or lower.getbbox() is None:
-        return fallback
+        return None
     scene = Image.new('RGB', lower.size)
     scene.paste(upper)
     scene.paste(upper.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (0, 39))
@@ -281,10 +393,17 @@ def _reflected_light(samples, mix, fallback):
 
 def _ambient_body(count, paint, samples, ink):
     mask, mix, fallback, wash, border = _veil_layers(count, paint)
-    body = _reflected_light(samples, mix, fallback).convert('RGBA')
+    light = _reflected_light(samples, mix)
+    if light is None:
+        body = Image.new('RGBA', mask.size)
+        for left in range(0, mask.width, fallback.width):
+            body.paste(fallback, (left, 0))
+    else:
+        body = light.convert('RGBA')
+    del light
     body.putalpha(mask)
     top = 2 * (PICK_BOTTOM-PICK_BODY)
-    field = ink.crop((0, top, ink.width, ink.height)).getchannel('A')
+    field = ink.getchannel('A').crop((0, top, ink.width, ink.height))
     field = field.resize((mask.width//2, 66), Image.Resampling.BOX)
     cover = field.filter(ImageFilter.GaussianBlur(6.5)).point(lambda a: min(255, a*255/68))
     alpha = Image.composite(Image.new('L', mask.size, 179), wash,
@@ -295,10 +414,9 @@ def _ambient_body(count, paint, samples, ink):
         x = np.arange(mask.width)
         u = np.minimum(x, mask.width-1-x) * 100 / (mask.width-1)
         alpha.paste(Image.fromarray(np.interp(u, stops, values)[None, :].astype('uint8')), (0, row))
-    tint = border.copy()
+    tint = _restore_border(border, mask.size)
     tint.putalpha(alpha)
-    body.alpha_composite(tint)
-    return body
+    return Image.alpha_composite(body, tint)
 
 
 def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_matches,
@@ -326,7 +444,7 @@ def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_
         raise ValueError('Unsupported paint')
     held = progress.held if progress else frozenset()
     hits = {m.rune_id for m in slot_matches if m and any(i==index for i,_ in m.routes)}
-    card = _Banner(span, paint, surface=Image.new('RGBA', (2*span, 2*PICK_BODY)),
+    card = _Banner(span, paint, blank_height=PICK_BODY,
                    bottom=PICK_BOTTOM, show_lights=show_lights)
     x = span/2
     wing = x-center/2-(159 if count==3 else 185)
@@ -351,5 +469,9 @@ def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_
     body = _ambient_body(count, paint, ambient_samples, card.image)
     result = Image.new('RGBA', card.image.size)
     result.paste(body.resize((span*2, PICK_BODY*2), Image.Resampling.BILINEAR), (0, card.s(card.top)))
-    result.alpha_composite(card.image)
-    return result.resize((round(span*z), round(PICK_BOTTOM*z)), Image.Resampling.LANCZOS), spots
+    # A full-canvas composite needs no destination crop or copy-back.
+    result = Image.alpha_composite(result, card.image)
+    size = round(span*z), round(PICK_BOTTOM*z)
+    if result.size != size:
+        result = result.resize(size, Image.Resampling.LANCZOS)
+    return result, spots

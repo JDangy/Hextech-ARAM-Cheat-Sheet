@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 sys.path.append(str(Path(__file__).resolve().parent / 'src'))
 import game_playbook as gp
@@ -25,6 +25,36 @@ class ClientBanners(unittest.TestCase):
                        summary='中期没有关键装备时不要先手。')
         self.single=dict(self.full,id='single',runes=runes[:1],backup=[],items=gear[:1],itemAlternatives=[])
         self.progress=Progress([self.full,self.single])
+
+    def test_tab_poppy_arrow_hits_follow_the_painted_pixels(self):
+        route = dict(self.full, heroId=78, hero='波比', title='波比豪猪贴身流')
+        single = Progress([route])
+        multiple = Progress([route, dict(route, id='second', title='波比大法师撞墙')])
+        for w, h in [(3840, 2160), (1920, 1080), (1600, 1200), (1280, 720), (800, 600)]:
+            with self.subTest(size=(w, h)):
+                _, x, y, width, limit, columns = tab.tab_banner_area(w, h)
+                args = (0, width, limit, columns, h / 1080)
+                base, empty = tab.render_tab_banner(single, *args)
+                image, spots = tab.render_tab_banner(multiple, *args)
+                self.assertFalse(empty)
+                self.assertEqual(set(spots), {'tab-prev', 'tab-next'})
+                # Isolate the arrows from the identical single-route artwork.
+                # Ignore faint resampling halos at fractional scales.
+                ink = ImageChops.difference(image, base).getchannel('R').point(lambda v: 255 if v > 40 else 0)
+                mid = width // 2
+                for name, start, end, click in [('tab-prev', 0, mid, 1618), ('tab-next', mid, width, 2222)]:
+                    bounds = ink.crop((start, 0, end, limit)).getbbox()
+                    self.assertIsNotNone(bounds)
+                    a, b, c, d = bounds
+                    left, top, right, bottom = spots[name]
+                    self.assertTrue(start <= left <= start + a < start + c <= right <= end)
+                    self.assertTrue(0 <= top <= b < d <= bottom <= limit)
+                    self.assertAlmostEqual((left + right) / 2, start + (a + c) / 2, delta=2)
+                    self.assertAlmostEqual((top + bottom) / 2, (b + d) / 2, delta=2)
+                    if w == 3840:
+                        point = (click - x, 192 - y)
+                        self.assertEqual(image.getpixel(point), (205, 190, 145, 255))
+                        self.assertTrue(left <= point[0] < right and top <= point[1] < bottom)
 
     def test_tab_lines_have_identical_origins_with_or_without_optional_groups(self):
         positions=[]
@@ -112,7 +142,8 @@ class ClientBanners(unittest.TestCase):
         for title in (None,'','   ','标题\n换行','太长'*10,{}):
             route=dict(self.single,title=title)
             with patch.object(tab,'_text',wraps=tab._text) as draw, patch.object(tab.ui,'draw_credit') as credit:
-                image,_=tab.render_tab_banner(Progress([route]),0,1408,235,(),1)
+                image,spots=tab.render_tab_banner(Progress([route,self.full]),0,1408,235,(),1)
+            self.assertFalse(spots)
             self.assertIsNotNone(image.getbbox())
             self.assertIn('测试符文1',[c.args[3] for c in draw.call_args_list])
             credit.assert_not_called()
@@ -124,7 +155,8 @@ class ClientBanners(unittest.TestCase):
         self.progress.routes[0]=route
         self.progress.routes[1]=None
         with patch.object(tab,'_text',wraps=tab._text) as draw:
-            image,_=tab.render_tab_banner(self.progress,0,1408,235,(),1)
+            image,spots=tab.render_tab_banner(self.progress,0,1408,235,(),1)
+        self.assertFalse(spots)
         self.assertIsNotNone(image.getbbox())
         texts=[c.args[3] for c in draw.call_args_list]
         self.assertIn('鼓声暴起',texts)

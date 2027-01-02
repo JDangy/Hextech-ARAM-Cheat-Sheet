@@ -33,26 +33,199 @@ def muted_frame_edge(rgb):
     if rgb.size == 0:
         return False
     r, g, b = [rgb[:, :, i] for i in range(3)]
+    low = rgb.min(axis=2)
+    return _muted_rail(r,g,b,low,rgb.max(axis=2)-low)
+
+
+def _muted_rail(r,g,b,low,spread):
     # Require a muted pink/silver color and a long vertical run. A few bright
     # pixels or a broad patch of color on a gameplay frame are insufficient.
-    muted = ((rgb.min(axis=2) >= 68) & (r >= 96) & (r >= g * np.float32(.96))
-             & (b >= g * np.float32(.85)) & (rgb.max(axis=2) - rgb.min(axis=2) <= 80))
-    return np.count_nonzero(muted.mean(axis=0) >= .73) >= max(2, round(rgb.shape[1] * .16))
+    muted = ((low >= 68) & (r >= 96) & (r >= g * np.float32(.96))
+             & (b >= g * np.float32(.85)) & (spread <= 80))
+    return np.count_nonzero(muted.mean(axis=0) >= .73) >= max(2, round(r.shape[1] * .16))
 
 
-def locate(image,footprints=None,expected_count=None,footer_heights=None):
-    original=image.size
-    im=image.convert('RGB');im.thumbnail((1280,720))
-    a=np.asarray(im);h,w=a.shape[:2]
+def _frame_mask(a):
+    # Bound float temporaries on the full-thumbnail fallback. Only pointwise
+    # colors are split. Morphology and contours still see an unbroken image.
+    if a.shape[0] * a.shape[1] <= 65536:
+        return _frame_colors(a)
+    mask = np.empty(a.shape[:2], dtype=np.bool_)
+    rows = max(1, 65536 // a.shape[1])
+    for y in range(0, len(a), rows):
+        mask[y:y+rows] = _frame_colors(a[y:y+rows])
+    return mask
+
+
+def _frame_colors(a):
     r,g,b=[a[:,:,i] for i in range(3)]
-    mask=((r>145)&(g>115)&(b>65)&(r>b*np.float32(1.18))&(g>b*np.float32(1.08))&(r>g*np.float32(.98))) | ((a.min(axis=2)>130)&((a.max(axis=2)-a.min(axis=2))<100))
-    gold=mask.astype(np.uint8)*255
-    gold=cv2.morphologyEx(gold,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    # Three fixed color planes. Avoid three per-pixel reductions of a full
+    # thumbnail when a standard rail is missing.
+    lo = np.minimum(np.minimum(r,g),b)
+    hi = np.maximum(np.maximum(r,g),b)
+    return ((r>145)&(g>115)&(b>65)&(r>b*np.float32(1.18))&(g>b*np.float32(1.08))&(r>g*np.float32(.98))) | ((lo>130)&((hi-lo)<100))
+
+
+def _rail_regions(box):
+    x,y,bw,bh=box
+    for lo,hi in RAIL_SPANS:
+        yield x+1,y+round(bh*lo),x+round(bw*.09),y+round(bh*hi)
+
+
+def _is_rail(pixels,edge=None):
+    if edge is None:edge=_frame_mask(pixels)
+    return edge.size and (float(edge.mean())>=.10 or muted_frame_edge(pixels))
+
+
+def _verified_rail(a,box,mask=None):
+    x,_,bw,_=box
+    if x<0 or x+bw>a.shape[1]:return False
+    for left,top,right,bottom in _rail_regions(box):
+        edge=None if mask is None else mask[top:bottom,left:right]
+        if _is_rail(a[top:bottom,left:right],edge):
+            return True
+    return False
+
+
+def _has_horizontal_detail(pixels):
+    """A flat capture or full-width horizontal stripes cannot show card edges."""
+    return pixels.shape[1]>1 and cv2.norm(pixels[:,1:],pixels[:,:-1],cv2.NORM_INF)>0
+
+
+def _detail_range(width, frames):
+    x, _, w, _ = frames[0]
+    right = frames[-1][0] + frames[-1][2]
+    return max(0, x-w//4), min(width, right+w//4)
+
+
+def _standard_scale(width, height):
+    scale = width / 1280
+    # At 4x and above Pillow also performs integer reduction in thumbnail().
+    if scale in (1.25, 1.5, 2, 2.5, 3) and height == 720*scale:
+        return scale
+    return None
+
+
+class OutsideCardSample(ValueError):
+    """A new layout or tooltip needs pixels outside the one-shot crop."""
+
+
+class CardSample:
+    """One native BGRX read. Keep coordinates in the game's full viewport."""
+    mode = 'RGB'
+
+    def __init__(self, size, origin, pixels):
+        self.size = size
+        self.width, self.height = size
+        self.left, self.top = origin
+        self.pixels = pixels
+
+    def _bounds(self, box):
+        x, y, right, bottom = box
+        x, right = x-self.left, right-self.left
+        y, bottom = y-self.top, bottom-self.top
+        if x < 0 or y < 0 or right > self.pixels.shape[1] or bottom > self.pixels.shape[0]:
+            raise OutsideCardSample(box)
+        return x, y, right, bottom
+
+    def bright_footer(self, box):
+        """Read the native row pitch directly. X is padding, never a color."""
+        x, y, right, bottom = self._bounds(box)
+        pixels = self.pixels[y:bottom, x:right]
+        dark = cv2.inRange(pixels, (0, 0, 0, 0), (70, 70, 70, 255))
+        return np.logical_not(dark, out=dark)
+
+    def crop(self, box):
+        x, y, right, bottom = self._bounds(box)
+        # Decode BGRX straight from the requested row and keep the source pitch.
+        # A reversed NumPy channel view would materialize a second packed copy.
+        source = memoryview(self.pixels).cast('B')
+        pitch = self.pixels.strides[0]
+        offset = y*pitch + x*4
+        return Image.frombytes('RGB', (right-x, bottom-y), source[offset:], 'raw', 'BGRX', pitch)
+
+
+def capture_card_sample(capture, rect, count):
+    """Read rails, tooltip lines and optional live footers together, never mix ticks."""
+    l, t, r, b = rect
+    size = r-l, b-t
+    scale = _standard_scale(*size)
+    if scale is None or count not in SUPPORTED_COUNTS:
+        return None
+    boxes = viewport_frames(1280, 720, count)
+    frames = [tuple(round(v*scale) for v in box) for box in boxes]
+    left, right = _detail_range(size[0], frames)
+    top = int(next(_rail_regions(boxes[0]))[1]*scale) - 8
+    # All live footer checks stop at the card edge, above the reroll buttons.
+    bottom = frames[0][1] + frames[0][3]
+    w, h = right-left, bottom-top
+    shot = capture.grab(dict(left=l+left, top=t+top, width=w, height=h))
+    raw = getattr(shot, 'raw', None)
+    if not isinstance(raw, (bytes, bytearray, memoryview)) or tuple(shot.size) != (w, h):
+        return None
+    if memoryview(raw).nbytes != w*h*4:
+        return None
+    return CardSample(size, (left, top), np.frombuffer(raw, np.uint8).reshape(h, w, 4))
+
+
+def _scaled_standard(image,count):
+    """Sample the same rails as the full RGB thumbnail, without a whole-frame copy."""
+    scale=_standard_scale(image.width, image.height)
+    if image.mode!='RGB' or scale is None:
+        return None
+    boxes=viewport_frames(1280,720,count)
+    detail=False
+    for box in boxes:
+        for region in _rail_regions(box):
+            left,top,right,bottom=region
+            source = image
+            bounds = tuple(v*scale for v in region)
+            if isinstance(image, CardSample):
+                # Bicubic needs two source radii on each side. Eight native
+                # pixels include rounding and the largest supported 3x scale.
+                x, y, end_x, end_y = map(int, bounds)
+                x -= 8
+                y -= 8
+                source = image.crop((x, y, end_x+8, end_y+8))
+                bounds = tuple(v-d for v,d in zip(bounds,(x,y,x,y)))
+            strip=source.resize((right-left,bottom-top),Image.Resampling.BICUBIC,box=bounds)
+            pixels=np.asarray(strip)
+            if _is_rail(pixels):
+                detail=detail or _has_horizontal_detail(pixels)
+                break
+        else:
+            return None
+    # A bright flash can flatten every sampled edge. Check the rest of the
+    # thumbnail on the ordinary path before rejecting a real glowing row.
+    if detail:
+        return [tuple(round(v*scale) for v in box) for box in boxes]
+    return None
+
+
+def _locate_boxes(a,expected_count,fixed_footers):
+    h,w=a.shape[:2]
+    # With a known count and fixed footers both contour outcomes prefer these
+    # exact boxes when every rail verifies. Test just those pixels first.
+    if fixed_footers and expected_count in SUPPORTED_COUNTS:
+        standard=viewport_frames(w,h,expected_count)
+        if all(_verified_rail(a,box) for box in standard):
+            return standard
+
+    mask=_frame_mask(a)
+    # Closing preserves binary 0/1 and findContours accepts any nonzero value.
+    gold=cv2.morphologyEx(mask.view(np.uint8),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
     contours,_=cv2.findContours(gold,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
     boxes=[]
     for contour in contours:
         x,y,bw,bh=cv2.boundingRect(contour)
-        if .1*w<bw<.23*w and .32*h<bh<.73*h and .35<bw/bh<.9:
+        # Width fractions alone reject real off-grid rails on 5:4 and
+        # 32:9. Only admit an extra contour when it has native proportions
+        # and a verified vertical rail. The row alignment checks still apply.
+        if not (.32*h<bh<.73*h and .35<bw/bh<.9):
+            continue
+        if .1*w<bw<.23*w or ((w < 1.4*h or w > 2.8*h)
+                and .26*h<bw<.33*h and .43*h<bh<.55*h
+                and _verified_rail(a,(x,y,bw,bh),mask)):
             boxes.append((x,y,bw,bh))
     # Ambiguous frames do not earn placement over native game content.
     boxes.sort()
@@ -62,29 +235,18 @@ def locate(image,footprints=None,expected_count=None,footer_heights=None):
              and np.ptp(np.diff([box[0] for box in boxes]))<.025*w
              and abs((boxes[0][0]+boxes[-1][0]+boxes[-1][2])/2-w/2)<.04*w)
 
-    def verified(box):
-        x,y,bw,bh=box
-        if x<0 or x+bw>w:return False
-        columns=slice(x+1,x+round(bw*.09))
-        for lo,hi in RAIL_SPANS:
-            rows=slice(y+round(bh*lo),y+round(bh*hi))
-            edge=mask[rows,columns]
-            if edge.size and (float(edge.mean())>=.10 or muted_frame_edge(a[rows,columns])):
-                return True
-        return False
-
     if not aligned:
         # Animated prismatic glows sometimes connect the three contours. The
         # viewport geometry is only a proposal; real frame-edge pixels must agree.
         for count in counts:
             boxes=viewport_frames(w,h,count)
-            if all(verified(box) for box in boxes):break
+            if all(_verified_rail(a,box,mask) for box in boxes):break
         else:return None
-    elif footer_heights is not None:
+    elif fixed_footers:
         # A hover glow can enlarge one contour by tens of pixels. Prefer the
         # common viewport geometry when its rails independently verify.
         standard = viewport_frames(w,h,len(boxes))
-        if all(verified(expected) for expected in standard):
+        if all(_verified_rail(a,expected,mask) for expected in standard):
             boxes=standard
         else:
             # Aligned contours describe a single card row even when the
@@ -93,6 +255,51 @@ def locate(image,footprints=None,expected_count=None,footer_heights=None):
             width = round(float(np.median([box[2] for box in boxes])))
             height = round(float(np.median([box[3] for box in boxes])))
             boxes = [(x + round((bw - width) / 2), top, width, height) for x, _, bw, _ in boxes]
+    return boxes
+
+
+def _rgb_thumbnail(image):
+    """Keep the original Pillow filter and RGBX behavior on the full fallback."""
+    pixels = image.pixels
+    if image.width > 1280 or image.height > 720:
+        # Map BGRX without copying. RGBX filters each byte independently.
+        im = Image.frombuffer('RGBX', image.size, pixels, 'raw', 'RGBX', 0, 1)
+        scale = _standard_scale(image.width, image.height)
+        if scale is not None:
+            # Exactly representable scales below Pillow's reduction threshold.
+            # Each box addresses the whole source so bicubic taps cross seams.
+            # Bound the horizontal pass instead of allocating 1280 x H x 4.
+            rgb = np.empty((720, 1280, 3), np.uint8)
+            for y in range(0, 720, 60):
+                box = (0, y*scale, image.width, (y+60)*scale)
+                strip = im.resize((1280, 60), Image.Resampling.BICUBIC, box=box)
+                cv2.cvtColor(np.asarray(strip), cv2.COLOR_BGRA2RGB, dst=rgb[y:y+60])
+            return rgb
+        im.thumbnail((1280, 720))
+        pixels = np.asarray(im)
+        del im
+    return cv2.cvtColor(pixels, cv2.COLOR_BGRA2RGB)
+
+
+def locate(image,footprints=None,expected_count=None,footer_heights=None):
+    original=image.size
+    if footer_heights is not None and expected_count in SUPPORTED_COUNTS:
+        frames=_scaled_standard(image,expected_count)
+        if frames is not None:
+            return place_footers(frames,original,footer_heights)
+    if isinstance(image, CardSample):
+        if image.left or image.top or image.pixels.shape[:2] != (image.height, image.width):
+            # Unverified partial samples must fall back to the entire viewport.
+            return None
+        a = _rgb_thumbnail(image)
+    else:
+        im=image.convert('RGB');im.thumbnail((1280,720))
+        a=np.asarray(im)
+    h,w=a.shape[:2]
+    boxes=_locate_boxes(a,expected_count,footer_heights is not None)
+    if boxes is None:return None
+    if not _has_horizontal_detail(a[h//3:h//3+1]) and not _has_horizontal_detail(a):
+        return None
     sx,sy=original[0]/w,original[1]/h
     frames=[(round(x*sx),round(y*sy),round(bw*sx),round(bh*sy)) for x,y,bw,bh in boxes]
     if footer_heights is not None:
@@ -170,130 +377,512 @@ def place_footers(frames, frame_size, heights):
             'footerHeights': list(heights), 'evidence': 'offline-footer-heights'}
 
 
-def fit_live_footers(frame, layout, rows, style):
-    """Fit an unreviewed card in the captured empty space beneath its native copy."""
+def _bright_footer_pixels(native):
+    """Mark any channel above 70. Repeated candidate bands need a 0/1 mask."""
+    if native.dtype==np.uint8 and native.shape[2]==3:
+        return (cv2.inRange(native,(0,0,0),(70,70,70))==0).astype(np.uint8)
+    return (native.max(axis=2)>70).astype(np.uint8)
+
+
+def _live_art(row, style, height, rank_above, width, pixels, tight=False, *, symbol_size=None):
     from card_presets import render
+    art = render(row, style, compact=height == 90, rank_above=rank_above, symbol_size=symbol_size)
+    result = art.resize((width, pixels), Image.Resampling.LANCZOS)
+    result.info.update(art.info)
+    if not tight:
+        return result
 
-    ink_cache = {}
-
-    def artwork(row, size, width, pixels):
-        key = (id(row), size, width, pixels)
-        if key not in ink_cache:
-            art = render(row, style, compact=size == 90, rank_above=True)
-            ink = np.asarray(art.getchannel('A').resize((width, pixels), Image.Resampling.LANCZOS)) > 4
-            ink_cache[key] = ink, np.flatnonzero(ink.any(axis=1))
-        return ink_cache[key]
-
-    def fits(row, box, size, *, visible_only=False, trim_bottom=False):
-        left, top, right, bottom = box
-        width, pixels = right - left, bottom - top
-        pad = max(1, round(width / 160))
-        if left < 0 or top < pad or right > frame.width or bottom + pad > frame.height:
-            return False
-        native = np.asarray(frame.crop((left, top-pad, right, bottom+pad)))
-        bright = (native.max(axis=2) > 70).astype(np.uint8)
-        inset = round(width * .16)
-        if not (visible_only or trim_bottom) and bright[:-pad, inset:width-inset].any():
-            return False
-        ink, occupied_rows = artwork(row, size, width, pixels)
-        if not occupied_rows.size:
-            return False
-        # Keep the entire visible row clear, including the spaces between its
-        # numbers. Transparent padding outside the rendered artwork does not
-        # occupy the native card and must not reject an otherwise usable gap.
-        start = int(occupied_rows[0]) if visible_only else 0
-        end = int(occupied_rows[-1]) + 2*pad + 1 if visible_only or trim_bottom else pad + pixels
-        if bright[start:end, inset:width-inset].any():
-            return False
-        # Keep transparent corners clear of native art and bevels.
-        bright = cv2.dilate(bright, np.ones((2*pad+1, 2*pad+1), np.uint8))[pad:-pad]
-        return not np.any(bright & ink)
-
-    def below_copy(row, box):
-        # A long last line (often the gold reward) can cross the top of the
-        # compact lane. Only follow that line a short distance down the card.
-        # Do not chase isolated effects or a badge further down the lane.
-        left, top, right, bottom = box
-        width, height = right - left, bottom - top
-        pad = max(1, round(width / 160))
-        inset = width // 4
-        strip = frame.crop((left+inset, top-pad, right-inset, top+height//3))
-        occupied = np.asarray(strip).max(axis=(1, 2)) > 70
-        if not occupied[:pad].any() or not occupied[pad:].any() or occupied[-1]:
-            return None
-        clear_top = top - pad + int(np.flatnonzero(occupied)[-1]) + 1
-        for scale in (1, .92, .84, .80):
-            w, h = round(width*scale), round(height*scale)
-            _, ink_rows = artwork(row, 90, w, h)
-            if not ink_rows.size:
+    # Only for the measured 90 px name_wings preset. Keep all five fields,
+    # the two side columns and the center icon. Snap each side reading to
+    # whole device pixels so its antialiasing can't spill into the badge.
+    cut = round(width*225/art.width)
+    if tight == 'sides' and style == 'signOnly':
+        # Before downsampling, a valid cut goes through a real blank gutter.
+        # A long translated name or a different font can fill these gutters.
+        alpha = np.asarray(art.getchannel('A'))
+        result.info['compact_gutters'] = not (
+            alpha[:,224:226].any() or alpha[:,-226:-224].any() or
+            alpha[32:34,225:-225].any() or alpha[56:58,225:-225].any())
+    for start, end, x in ((0, cut, 0), (width-cut, width, art.width-225)):
+        result.paste((0, 0, 0, 0), (start, 0, end, pixels))
+        top = 4*pixels//art.height
+        for a, b in ((0,48),(48,90)):
+            part = art.crop((x, a, x+225, b))
+            bounds = part.getbbox()
+            if not bounds:
                 continue
-            y = clear_top + max(1, round(w/160)) - int(ink_rows[0])
-            x = left + (width-w)//2
-            candidate = (x, y, x+w, y+h)
-            if fits(row, candidate, 90, visible_only=True):
-                return candidate
+            glyphs = part.crop(bounds)
+            dims = (max(1, round(glyphs.width*width/art.width)),
+                    max(1, glyphs.height*pixels//art.height))
+            result.paste(glyphs.resize(dims, Image.Resampling.LANCZOS),
+                         (round((x+bounds[0])*width/art.width), top))
+            top += dims[1] + int(pixels >= art.height)
+    # On an exceptionally short center lane (e.g. illuminated bevel),
+    # close the transparent gaps between center rows, without scaling.
+    if tight == 'center':
+        middle = result.crop((cut, 0, width-cut, pixels))
+        result.paste((0, 0, 0, 0), (cut, 0, width-cut, pixels))
+        cursor = None
+        for a, b in ((0,33), (33,57), (57,90)):
+            part = middle.crop((0, round(a*pixels/90), middle.width, round(b*pixels/90)))
+            box = part.getchannel('A').point(lambda v: 255 if v>4 else 0).getbbox()
+            if not box:
+                continue
+            if cursor is None:
+                cursor = box[1]
+            result.paste(part.crop(box), (cut + box[0], cursor))
+            cursor += box[3]-box[1] + int(a == 0)
+    return result
+
+
+def _fit_symbol(row, size, pack, w, pixels, band_y, below, guard):
+    """Try a larger icon only AFTER the original card and all text are placed."""
+    from card_presets import footer_symbol_size
+
+    compact = size == 90
+    base = 28 if compact else 48
+    if pack == 'center':
+        # This last-resort pack closes the gaps between center rows based
+        # on ink height. A different icon could displace the name and rate.
+        return base
+    preferred = footer_symbol_size(row['id'], compact)
+    if preferred == base:
+        return base
+    # Fast path for empty space around the whole icon, including resampling.
+    sy = pixels / size
+    cy = 17 if compact else 48
+    half = preferred / 2
+    x0 = max(0, int(w * (.5 - half/644)) - 4)
+    y0 = band_y + int((cy - half) * sy) - 4
+    y1 = band_y + int((cy + half) * sy) + 5
+    if y0 >= below and y1 <= len(guard) and not guard[y0:y1, x0:w-x0].any():
+        return preferred
+    # A label or last line is close. Test the real alpha at the fixed origin,
+    # never move text or demote the card to make room for a larger icon.
+    for candidate in (preferred, (base + preferred) // 4 * 2):
+        if candidate <= base:
+            break
+        art = _live_art(row, 'signOnly', size, True, w, pixels, pack, symbol_size=candidate)
+        ink = (np.asarray(art.getchannel('A')) > 4).astype(np.uint8)
+        x, y, width, height = cv2.boundingRect(ink)
+        top = band_y + y
+        if (height and top >= below and top + height <= len(guard)
+                and not np.any(guard[top:top+height, x:x+width] & ink[y:y+height, x:x+width])):
+            return candidate
+    return base
+
+
+def _compact_parts(art, guard, below, bottom, copy_rows, pad):
+    """Only after whole-band placement fails, move intact compact glyph groups."""
+    if not art.info.get('compact_gutters'):
+        return None
+    w, pixels = art.size
+    cut = round(w * 225 / 644)
+    alpha = np.asarray(art.getchannel('A'))
+    ink = (alpha > 4).astype(np.uint8)
+    if ink[:,cut-1:cut+1].any() or ink[:,w-cut-1:w-cut+1].any():
         return None
 
+    def part(x, y, right, end):
+        dx, dy, width, height = cv2.boundingRect(ink[y:end, x:right])
+        return (x + dx, y + dy, width, height)
+
+    left = part(0, 0, cut, pixels)
+    middle = part(cut, 0, w-cut, pixels)
+    right = part(w-cut, 0, w, pixels)
+    if not all(p[2] for p in (left, middle, right)):
+        return None
+
+    # Only the topmost ink in the center may need a one-pixel adjustment.
+    # Align the three columns at their visible tops instead of their canvas.
+    if all(below + h <= bottom and not guard[below:below+h, x:x+width].any()
+           for x, _, width, h in (left, middle, right)):
+        return below, [(p, p[0], 0) for p in (left, right, middle)]
+
+    # Never insert statistics into paragraph gaps or a solid native panel.
+    # The final task/reward line must be distinct from the preceding line.
+    breaks = np.flatnonzero(np.diff(copy_rows) > 1)
+    if not breaks.size:
+        return None
+    previous = int(copy_rows[breaks[-1]]) + 1 + pad
+    last = int(copy_rows[breaks[-1]+1])
+    # Existing annotations can resemble two short stacked lines in the
+    # center. Require a real line spanning the gaps towards both wings.
+    penultimate = int(copy_rows[breaks[-2]+1]) if breaks.size > 1 else int(copy_rows[0])
+    def spans_body(start, end):
+        return (guard[start:end, round(.34*w):round(.39*w)].any() and
+                guard[start:end, round(.61*w):round(.66*w)].any())
+
+    wide = spans_body(last,below-pad)
+    if not wide and not spans_body(penultimate,previous-pad):
+        return None
+    a, b = round(33*pixels/90), round(57*pixels/90)
+    # Resampling can merge antialiased fringes even across that blank
+    # gutter. Never cut through connected solid ink on the device grid.
+    for y in (a, b):
+        if not 0 < y < pixels:
+            return None
+        above, under = alpha[y-1:y+1,cut:w-cut] >= 128
+        if (above & under).any() or (above[1:] & under[:-1]).any() or (above[:-1] & under[1:]).any():
+            return None
+    cells = [part(cut, y, w-cut, end) for y, end in ((0,a), (a,b), (b,pixels))]
+    if not all(p[2] for p in cells):
+        return None
+    gap = max(1, round(w/200))
+    margin = round(w*.16)
+
+    def lane(y, size, h, ideal, lo=margin, hi=w-margin):
+        if y < 0 or y+h > bottom or size > hi-lo:
+            return None
+        # Rectangular clearance protects the gaps between letters as well.
+        busy = guard[y:y+h, lo:hi].any(axis=0)
+        sums = np.cumsum(np.r_[0, busy], dtype=np.int32)
+        xs = np.flatnonzero(sums[size:] == sums[:-size]) + lo
+        return int(xs[np.argmin(abs(xs-ideal))]) if xs.size else None
+
+    # A narrow final reward leaves two flanks open beside it. Only use
+    # those flanks together and keep both readings below the previous line.
+    side_h = max(left[3], right[3])
+    icon, name, rate = cells
+    top = max(previous, below+max(icon[3],name[3])-pixels)
+    if not wide and top <= last <= top+side_h and top+side_h <= below-gap:
+        lx = lane(top, left[2], side_h, left[0], margin, round(.41*w))
+        rx = lane(top, right[2], side_h, right[0], round(.59*w), w-margin)
+        if lx is not None and rx is not None:
+            title = icon[2]+gap+name[2]
+            span = title+gap+rate[2]
+            x = lane(below, title, max(icon[3],name[3]), (w-span)//2)
+            if x is not None:
+                # On the sloped lower corner the portrait may need to sit
+                # slightly higher. Check its entire rectangle on each row.
+                start = min(below, top+pixels-rate[3])
+                for y in range(start, max(top+side_h+gap, below-2*pad)-1, -1):
+                    u = lane(y,rate[2],rate[3],x+title+gap,x+title+gap)
+                    if u is not None:
+                        return top, [(left,lx,0), (right,rx,0), (icon,x,below-top),
+                                     (name,x+icon[2]+gap,below-top), (rate,u,y-top)]
+
+    # For a broad reward put the original icon and name between the two
+    # wings, and the hero and rate immediately below, inside the bevel.
+    if not wide:
+        return None
+    span = left[2]+icon[2]+name[2]+right[2]+3*gap
+    line = max(side_h,icon[3],name[3])
+    x = lane(below,span,line,(w-span)//2)
+    if x is None:
+        return None
+    y = below+max(icon[3],name[3])+1
+    lo,hi = x+left[2]+gap, x+span-right[2]-gap
+    # If the rate extends under a wing, move it below both columns.
+    if hi-lo < rate[2]:
+        y = below+line+gap
+        lo,hi = margin,w-margin
+    u = lane(y,rate[2],rate[3],x+(span-rate[2])//2,lo,hi)
+    if u is None or y+rate[3] > below+pixels:
+        return None
+    return below, [(left,x,0), (right,x+span-right[2],0), (icon,x+left[2]+gap,0),
+                   (name,x+left[2]+icon[2]+2*gap,0), (rate,u,y-below)]
+
+
+def _place_compact_parts(art, parts):
+    result = Image.new('RGBA', art.size)
+    result.info.update(art.info)
+    for (x, y, w, h), left, top in parts:
+        result.paste(art.crop((x, y, x+w, y+h)), (left, top))
+    # The center column, or its final portrait/rate piece, owns the anchor.
+    if 'rate_anchor' in art.info:
+        (x, y, _, _), left, top = parts[-1]
+        result.info['rate_anchor'] += (left-x)/art.width
+        if 'rate_anchor_y' in art.info:
+            result.info['rate_anchor_y'] += (top-y)/art.height
+    return result
+
+
+def _clear_offset(lane, ink, lo, hi, anchor):
+    """Exact binary overlap, nearest Y first. Ties prefer the upper band."""
+    h = len(ink)
+    first = max(lo, min(anchor, hi))
+    if not (lane[first:first+h] & ink).any():
+        return first
+    if lo == hi:
+        return None
+    # A blocked anchor needs only vertical shifts of the same bit footprint.
+    # Pack each row separately so its final padding bits agree at every offset.
+    packed = np.packbits(lane[lo:hi+h], axis=1)
+    mask = np.packbits(ink, axis=1)
+    scratch = np.empty_like(mask)
+    for step in range(1, max(first-lo, hi-first)+1):
+        for y in (first-step, first+step):
+            if lo <= y <= hi and not np.bitwise_and(
+                    packed[y-lo:y-lo+h], mask, out=scratch).any():
+                return y
+    return None
+
+
+def _isolated_footer_pixel(bright, center, copy_rows, anchor, pad):
+    """A lone sample can obstruct ink, but cannot establish a line of copy."""
+    if not copy_rows.size or (copy_rows.size > 1 and copy_rows[-2] + pad >= anchor):
+        return False
+    y = int(copy_rows[-1])
+    columns = np.flatnonzero(center[y])
+    if columns.size != 1:
+        return False
+    x = round(bright.shape[1]*.42) + int(columns[0])
+    # Inspect the uncropped neighbourhood, including the row just below the
+    # statistics band and columns outside the central strip. Keep all pixels
+    # in the normal dilated collision mask, even if this test succeeds.
+    return np.count_nonzero(bright[max(0,y-pad):y+pad+1, max(0,x-pad):x+pad+1]) == 1
+
+
+def _footer_witness(bright, x, start, band, shared_y):
+    """Remember only a narrow bright run, never a reference to the captured frame."""
+    w = bright.shape[1]
+    # Prefer the scanline already read by detail_lane. Otherwise watch the
+    # last line of copy, or the sides if only the outer columns are occupied.
+    for margin in (.42, .12):
+        left = round(w * margin)
+        region = bright[band[1]-start:band[3]-start, left:w-left]
+        occupied = region.any(axis=1)
+        hits = np.flatnonzero(occupied)
+        if not hits.size:
+            continue
+        shared = shared_y - band[1]
+        last = int(hits[-1])
+        # An earlier line of body text may stay bright after a lower badge
+        # disappears. Only share the scanline inside the same occupied run.
+        row = shared if 0 <= shared <= last and occupied[shared:last+1].all() else last
+        cols = np.flatnonzero(region[row])
+        first = int(cols[0])
+        width = min(128, int(cols[-1])+1-first)
+        count = int(np.count_nonzero(region[row,first:first+width]))
+        return x+left+first, band[1]+row, width, count
+
+
+def _footer_art(layout, index, row, key, rank_above):
+    x, y, right, bottom = layout['bands'][index]
+    art = _live_art(row, key, layout['footerHeights'][index], rank_above, right-x, bottom-y,
+                    layout.get('tightSides', {}).get(index),
+                    symbol_size=layout.get('footerSymbols', {}).get(index))
+    if key == 'signOnly' and index in layout.get('footerParts', {}):
+        art = _place_compact_parts(art, layout['footerParts'][index])
+    return art
+
+
+def _exclude_own_footer(bright, frame, layout, index, row, style, start):
+    # The compact ink was already placed on verified clear pixels. Remove
+    # only matching composited ink, never blank the entire compact band.
+    box = layout['bands'][index]
+    art = np.asarray(_footer_art(layout, index, row, style, True))
+    mask = bright[box[1]-start:box[3]-start]
+    yy, xx = np.nonzero((art[:,:,3] > 4) & (mask != 0))
+    if not yy.size:
+        return
+    actual = np.asarray(frame.crop(box))[yy,xx,:3].astype(np.int16)
+    rgba = art[yy,xx].astype(np.int32)
+    alpha = rgba[:,3:]
+    lower = (rgba[:,:3]*alpha)//255
+    upper = lower + (70*(255-alpha))//255
+    # Allow minor compositing differences at antialiased edges.
+    matches = ((actual >= lower-12) & (actual <= upper+12)).all(axis=1)
+    mask[yy[matches],xx[matches]] = 0
+
+
+def fit_live_footers(frame, layout, rows, style, *, revisit=False, visible=False):
+    """Fit each footprint independently. A side badge is not a horizontal rule."""
     frames = layout['frames']
     heights = list(layout['footerHeights'])
     bands = list(layout['bands'] or [None]*len(frames))
-    pending = []
-    for index, (row, height) in enumerate(zip(rows, heights, strict=True)):
-        if height is not None or row['id'] is None:
+    tight = dict(layout.get('tightSides', {}))
+    symbols = dict(layout.get('footerSymbols', {}))
+    parts = dict(layout.get('footerParts', {}))
+    missing = False
+    witnesses = []
+    # Retain only numeric geometry and the reason the full-size row failed.
+    # Rechecks must clear obsolete decisions for any remeasured slot.
+    blocked = dict(layout.get('_fullSizeBlocked', {}))
+
+    for index, (row, rect, height) in enumerate(zip(rows, frames, heights, strict=True)):
+        promoting = revisit and height == 90 and index+1 in blocked
+        if (height is not None and not promoting) or row['id'] is None:
             continue
-        rect = [frames[index]]
-        for size in (180, 90):
-            box = place_footers(rect, frame.size, [size])['bands'][0]
-            if fits(row, box, size):
-                heights[index] = size
-                bands[index] = box
-                break
-        if heights[index] is None:
-            pending.append(index)
-    if pending and not layout['bands']:
-        # Seasonal badges and native mascots can occupy the usual footer line.
-        # Try a shared compact line above them before showing an incomplete row.
-        compact = place_footers(frames, frame.size, [90 if row['id'] is not None else None for row in rows])
-        for fraction in (.035, .025, .028, .055, .075):
-            shift = max(1, round(min(rect[3] for rect in frames) * fraction))
-            shared = [(box[0], box[1]-shift, box[2], box[3]-shift) if box else None for box in compact['bands']]
-            if all(box is None or fits(row, box, 90, visible_only=fraction in (.025, .028))
-                   for row, box in zip(rows, shared, strict=True)):
-                return dict(compact, bands=shared, evidence='verified-card-interiors', needsFooterProbe=False)
-    # Already displayed rows can be present in the captured image on retries.
-    # Preserve their verified coordinates and only fit the remaining slots.
-    for index in pending:
-        # Native bevels can glow in the transparent bottom margin.
-        # Keep guarding the whole top margin against native body text.
-        for size in (180, 90):
-            box = place_footers([frames[index]], frame.size, [size])['bands'][0]
-            if fits(rows[index], box, size, trim_bottom=True):
-                heights[index], bands[index] = size, box
-                break
+        x, y, w, h = rect
+        blocked.pop(index+1, None)
+        pad = max(1, round(w/160))
+        first = place_footers([rect], frame.size, [180])['bands'][0]
+        # One crop from the same capture covers every candidate, including
+        # modest downward shifts. Never read into the controls below the card.
+        shift = round(h*.075)
+        start = first[1] - shift - pad
+        end = y + h
+        if x < 0 or start < 0 or x+w > frame.width or end > frame.height:
+            blocked[index+1] = ('outside', w, h)
+            missing = True
+            continue
+        region = (x, start, x+w, end)
+        bright = (frame.bright_footer(region) if isinstance(frame, CardSample)
+                  else _bright_footer_pixels(np.asarray(frame.crop(region))))
+        if promoting and visible:
+            _exclude_own_footer(bright, frame, layout, index, row, style, start)
+        # The center of the card carries the last line of body copy. Don't
+        # jump over that line to fit the numbers into a paragraph gap.
+        center = bright[:first[3]-start, round(w*.42):round(w*.58)]
+        copy_rows = np.flatnonzero(center.any(axis=1))
+        below = int(copy_rows[-1])+1+pad if copy_rows.size else pad
+        guard = cv2.dilate(bright, np.ones((2*pad+1, 2*pad+1), np.uint8))
+        choices = [(180,False),(90,False)]
+        compact = None
+        if style == 'signOnly' and row['measured']:
+            choices.extend(((90,'sides'), (90,'center')))
+        for size, pack in (choices[:1] if promoting else choices):
+            box = first if size == 180 else place_footers([rect],frame.size,[90])['bands'][0]
+            pixels = box[3]-box[1]
+            # Measure the original approved layout, regardless of icon scaling.
+            art = _live_art(row, style, size, True, w, pixels, pack, symbol_size=0)
+            if pack == 'sides':
+                compact = art
+            ink = (np.asarray(art.getchannel('A')) > 4).astype(np.uint8)
+            bounds = cv2.boundingRect(ink)
+            left, top, width, rows_used = bounds
+            if not rows_used:
+                continue
+            ink = ink[top:top+rows_used, left:left+width]
+            lane = guard[:,left:left+width]
+            anchor = box[1]-start+top
+            lo = max(below, anchor-shift)
+            # Icon-only presets have a mostly transparent lower half. Allow
+            # their visible part to travel as far as the original compact row.
+            travel = max(shift, pixels-rows_used) if rows_used <= pixels//2 else shift
+            hi = min(anchor+travel, end-start-round(h*.038)-rows_used)
+            if (size == 180 and below > anchor and anchor <= hi
+                    and _isolated_footer_pixel(bright, center, copy_rows, anchor, pad)):
+                # One unconnected spark cannot define body text. Test the
+                # original footprint against every dilated pixel, including
+                # that spark, before considering a compact layout.
+                if not (lane[anchor:anchor+rows_used] & ink).any():
+                    below = int(copy_rows[-2])+1+pad if copy_rows.size > 1 else pad
+                    lo = max(below, anchor-shift)
+            if lo > hi:
+                if size == 180:
+                    blocked[index+1] = ('gap', w, h, lo-anchor, hi-anchor)
+                continue
+            # Usually the original anchor works. For a blocked anchor, test
+            # all integer offsets on this card, never shrink its neighbors.
+            best = _clear_offset(lane, ink, lo, hi, anchor)
+            if best is None:
+                if size == 180:
+                    blocked[index+1] = ('collision', w, h, lo-anchor, hi-anchor)
+                continue
+            new_top = start + best - top
+            bands[index] = (x, new_top, x+w, new_top+pixels)
+            heights[index] = size
+            if promoting:
+                tight.pop(index, None)
+                parts.pop(index, None)
+                symbols.pop(index, None)
+            if style == 'signOnly' and row['measured']:
+                symbols[index] = _fit_symbol(row, size, pack, w, pixels, new_top-start, below, guard)
+            if pack:
+                tight[index] = pack
+            break
         else:
-            shifted = below_copy(rows[index], box)
-            if shifted:
-                heights[index], bands[index] = 90, shifted
-    return dict(layout, bands=bands if any(bands) else None, footerHeights=heights,
-                evidence='verified-card-interiors', needsFooterProbe=any(not bands[i] for i in pending))
+            if promoting:
+                # Keep the previous safe compact layout without flicker.
+                continue
+            recovered = (compact is not None and _compact_parts(
+                compact, guard, below, end-start-round(h*.046), copy_rows, pad))
+            if not recovered:
+                missing = True
+                witness = _footer_witness(bright, x, start, first, _detail_y(frames))
+                if witness:
+                    witnesses.append(witness)
+                continue
+            top, parts[index] = recovered
+            bands[index] = (x, start+top, x+w, start+top+compact.height)
+            heights[index], tight[index], symbols[index] = 90, 'sides', 28
+
+    if parts or 'footerParts' in layout:
+        layout = dict(layout, footerParts=parts)
+    if symbols or 'footerSymbols' in layout:
+        layout = dict(layout, footerSymbols=symbols)
+    result = dict(layout, bands=bands if any(bands) else None, footerHeights=heights,
+                  evidence='verified-card-interiors', needsFooterProbe=missing, tightSides=tight)
+    if blocked:
+        result['_fullSizeBlocked'] = blocked
+    else:
+        result.pop('_fullSizeBlocked', None)
+    if witnesses:
+        result['_footerWitnesses'] = tuple(witnesses)
+    else:
+        result.pop('_footerWitnesses', None)
+    return result
 
 
 class LayoutRetry:
-    """At most three retries when the native card frames cannot be located."""
+    """Retry a transiently occupied footer sooner than a missing card frame."""
     delays=(.5,1.2,2.5)
+    # Keep the same 4.2 second horizon, with early checks for the deal animation.
+    footer_delays=(.10,.20,.40,.80,1.10,1.60)
     def __init__(self):
-        self.signature=None;self.at=None;self.attempt=0
+        self.signature=None;self.at=None;self.attempt=0;self.started=None
+        self.missing_count = None
+        self.advance = 0.
     def due(self,signature,now):
         return signature==self.signature and self.at is not None and now>=self.at
-    def record(self,signature,placed,now):
+    def advance_on_clear(self, signature, now):
+        # Only the pending 400 ms slot may move. If the full test still fails,
+        # record() repays the saved time on the next interval.
+        if (self.signature != signature or self.attempt != 3 or not self.missing_count
+                or self.advance or self.at is None or self.at <= now + .04):
+            return False
+        self.advance = self.at - now
+        self.at = now
+        return True
+
+    def record(self,signature,placed,now,*,footer=False,started=None,missing_count=None):
         if signature != self.signature:
-            self.attempt, self.at = 0, None
+            self.attempt, self.at, self.started = 0, None, None
+            self.missing_count, self.advance = None, 0.
         self.signature = signature
+        if not placed and self.at is not None and self.missing_count is None:
+            # A fresh partial row after a tooltip or missing frame should not
+            # inherit a long wait. Borrow time from the next interval without
+            # consuming an extra attempt. Undo the loan if the tooltip returns.
+            soon = now + self.footer_delays[0]
+            if footer and missing_count and soon < self.at:
+                self.advance, self.at = self.at - soon, soon
+                return dict(attempt=self.attempt, elapsedMs=round((now-self.started)*1000),
+                            nextMs=round((soon-now)*1000))
+            if not footer and self.advance:
+                self.at += self.advance
+                self.advance = 0.
         if not placed and self.at is not None and now < self.at:
             return
+        if self.started is None:
+            self.started = now if started is None else started
+        delays = self.footer_delays if footer else self.delays
+        attempt, elapsed = self.attempt, round((now-self.started)*1000)
+        pending = self.at is not None
         self.at = None
-        if not placed and self.attempt<len(self.delays):
-            self.at=now+self.delays[self.attempt];self.attempt+=1
+        if placed:
+            self.attempt, self.started = 0, None
+            self.missing_count, self.advance = None, 0.
+            if not attempt:
+                return
+        elif attempt < len(delays):
+            # Move only the next probe forward when a slot clears. Repay
+            # that time on the following interval so the last probe stays
+            # at the original deadline, without adding any capture.
+            progress = (footer and self.missing_count is not None and missing_count is not None
+                        and 0 < missing_count < self.missing_count)
+            advance = max(0., delays[attempt] - .20) if progress and attempt < len(delays)-1 else 0.
+            self.at = now + (delays[attempt] + self.advance - advance)
+            self.advance = advance
+            self.missing_count = missing_count if footer else None
+            self.attempt += 1
+        elif not pending:
+            return
+        return dict(attempt=attempt, elapsedMs=elapsed,
+                    nextMs=None if self.at is None else round((self.at-now)*1000))
 
 
 def _uncovered_rail(rect, frame, occlusions, span):
@@ -319,9 +908,13 @@ def _uncovered_rail(rect, frame, occlusions, span):
 
 def _has_rail(grab):
     a=np.asarray(grab)[:,:,:3];b,g,r=[a[:,:,i] for i in range(3)]
-    pale=((r>135)&(g>105)&(b>55)&(r>b*np.float32(1.14))&(g>b*np.float32(1.05))) | ((a.min(axis=2)>125)&((a.max(axis=2)-a.min(axis=2))<105))
+    # The same channel extremes are used by both checks. Avoid six independent
+    # axis reductions on the strided BGRX surface for every negative probe.
+    low=np.minimum(np.minimum(r,g),b)
+    spread=np.maximum(np.maximum(r,g),b)-low
+    pale=((r>135)&(g>105)&(b>55)&(r>b*np.float32(1.14))&(g>b*np.float32(1.05))) | ((low>125)&(spread<105))
     columns=np.count_nonzero(pale.mean(axis=0)>=.70)
-    return columns>=max(2,round(a.shape[1]*.12)) or muted_frame_edge(a[:,:,::-1])
+    return columns>=max(2,round(a.shape[1]*.12)) or _muted_rail(r,g,b,low,spread)
 
 
 @lru_cache(maxsize=8)
@@ -339,15 +932,44 @@ def _reroll_edge_templates(width, height):
     return tuple(cv2.Sobel(template, cv2.CV_32F, 1, 0) for template in _reroll_templates(width, height))
 
 
-def _visible_reroll(sct, rect, frame):
-    """Use the native enabled/disabled reroll glyph below a fully covered rail."""
+def reroll_box(rect, frame):
     x,y,w,h=frame
     width,height=max(8,round(w*90/644)),max(5,round(h*36/1054))
     dx,dy=max(3,round(w*.015)),max(2,round(h*.007))
     cx=rect[0]+x+round(w*.513)
     cy=rect[1]+y+round(h*1.084)
-    box={'left':cx-width//2-dx,'top':cy-height//2-dy,'width':width+2*dx,'height':height+2*dy}
-    grab=cv2.cvtColor(np.asarray(sct.grab(box))[:,:,:3],cv2.COLOR_BGR2GRAY)
+    return {'left':cx-width//2-dx,'top':cy-height//2-dy,'width':width+2*dx,'height':height+2*dy}
+
+
+class ProbeStrip:
+    """Share one narrow, same-tick desktop read across adjacent HUD probes."""
+    def __init__(self, capture, boxes):
+        self.capture = capture
+        left = min(b['left'] for b in boxes)
+        top = min(b['top'] for b in boxes)
+        self.box = dict(left=left, top=top,
+                        width=max(b['left']+b['width'] for b in boxes)-left,
+                        height=max(b['top']+b['height'] for b in boxes)-top)
+        self.pixels = None
+
+    def grab(self, box):
+        x, y = box['left']-self.box['left'], box['top']-self.box['top']
+        w, h = box['width'], box['height']
+        if x < 0 or y < 0 or x+w > self.box['width'] or y+h > self.box['height']:
+            return self.capture.grab(box)
+        if self.pixels is None:
+            frame = np.asarray(self.capture.grab(self.box))
+            if frame.ndim != 3 or frame.shape[2] < 3 or frame.shape[:2] != (self.box['height'], self.box['width']):
+                raise ValueError('Incomplete HUD strip')
+            self.pixels = frame
+        return self.pixels[y:y+h, x:x+w]
+
+
+def _visible_reroll(sct, rect, frame):
+    """Use the native enabled/disabled reroll glyph below a fully covered rail."""
+    _,_,w,h=frame
+    width,height=max(8,round(w*90/644)),max(5,round(h*36/1054))
+    grab=cv2.cvtColor(np.asarray(sct.grab(reroll_box(rect,frame)))[:,:,:3],cv2.COLOR_BGR2GRAY)
     if any(cv2.matchTemplate(grab,template,cv2.TM_CCOEFF_NORMED).max()>=.82
            for template in _reroll_templates(width,height)):
         return True
@@ -358,12 +980,32 @@ def _visible_reroll(sct, rect, frame):
                for template in _reroll_edge_templates(width, height))
 
 
+def _first_rail_pair(sct,rect,frame):
+    """For an unconfirmed layout, read the two overlapping spans in one grab."""
+    from mss.exception import ScreenShotError
+    rails=[_uncovered_rail(rect,frame,(),span) for span in RAIL_SPANS]
+    if None in rails or rails[0]['top']+rails[0]['height']<rails[1]['top']:
+        return None
+    strip=ProbeStrip(sct,rails)
+    try:
+        top=strip.grab(rails[0])
+    except (ScreenShotError,ValueError):
+        return None  # Recheck the original narrow boxes before deciding.
+    return _has_rail(top) or _has_rail(strip.grab(rails[1]))
+
+
 def still_visible(sct,rect,layout,occlusions=(),retain=False):
     """Verify native frames outside assistant windows, even behind a detail popup."""
     frames=layout['frames']
     checked=0
     missing=[]
-    for frame in frames:
+    for index,frame in enumerate(frames):
+        if index==0 and not retain and not occlusions:
+            paired=_first_rail_pair(sct,rect,frame)
+            if paired is not None:
+                if not paired:return False
+                checked+=1
+                continue
         sampled=False
         for span in RAIL_SPANS:
             rail=_uncovered_rail(rect,frame,occlusions,span)
@@ -395,12 +1037,12 @@ def detail_span(rgb, card_width):
     """Look for both gold edges enclosing the League tooltip's flat dark fill."""
     a=np.asarray(rgb,dtype=np.int16).reshape(-1,3)
     if a.shape[0]<card_width:return None
-    dark=np.max(np.abs(a[:,:3]-(8,12,16)),axis=1)<=4
+    r,g,b=a[:,0],a[:,1],a[:,2]
+    dark=(r>=4)&(r<=12)&(g>=8)&(g<=16)&(b>=12)&(b<=20)
     runs=np.flatnonzero(np.diff(np.r_[False,dark,False])).reshape(-1,2)
     margin=max(2,round(card_width*.009))
     runs=runs[runs[:,1]-runs[:,0]>=margin]
     if not len(runs):return None
-    r,g,b=a[:,0],a[:,1],a[:,2]
     gold=(r>=64)&(r<=205)&(g>=42)&(r>g*1.08)&(g>b*1.16)
     pad=margin+2
     lefts=[l for l,_ in runs if gold[max(0,l-pad):l].any()]
@@ -410,40 +1052,74 @@ def detail_span(rgb, card_width):
                  if right-left>=card_width*.45 and fill[right]-fill[left]>(right-left)*.55),None)
 
 
+def _detail_y(frames):
+    return frames[0][1] + round(frames[0][3]*.82)
+
+
 def detail_lane(size,frames,read_line):
-    """A few horizontal scanlines suffice. All coordinates are viewport-local."""
-    width,height=size
-    x,y,w,h=frames[0]
-    right=frames[-1][0]+frames[-1][2]
-    left=max(0,x-w//4);right=min(width,right+w//4)
-    def covered(yy):
-        return detail_span(read_line(left,yy,right),w) is not None
-    if not any(covered(y+round(h*f)) for f in (.82,.94,.70)):
+    """Hide the row while a native tooltip overlaps the cards."""
+    _,y,w,h=frames[0]
+    left,right=_detail_range(size[0],frames)
+    for yy in (_detail_y(frames), y+round(h*.94), y+round(h*.70)):
+        if detail_span(read_line(left,yy,right),w) is not None:
+            return 'blocked'
+    return None
+
+
+def shared_footer_witness(layout):
+    # This line is always read first by detail_lane. Do not add a capture.
+    samples = layout.get('_footerWitnesses')
+    if samples:
+        shared = _detail_y(layout['frames'])
+        return next((sample for sample in samples if sample[1] == shared), None)
+
+
+def next_footer_witness(layout):
+    """Only a depleted retry schedule can arm this check. Called on the UI thread."""
+    samples = layout.get('_footerWitnesses')
+    if not samples or not layout.get('_footerRechecks'):
         return None
-    # Keep the numbers under their respective cards, in the gap between the
-    # reroll buttons and the central choice button. A taller detail can cover
-    # that gap too, so wait for the tooltip to clear.
-    return 'blocked' if any(covered(round(height*f)) for f in (.733,.745,.757)) else 'below'
+    tick = layout.get('_footerTick', 0)
+    layout['_footerTick'] = tick + 1
+    sample = samples[tick % len(samples)]
+    if sample[1] != _detail_y(layout['frames']):
+        # Outside the existing scanline allow at most 48 tiny reads for
+        # the hand, spaced out via the existing visibility worker.
+        if layout.get('_footerReads', 0) >= 48:
+            if not any(row == _detail_y(layout['frames']) for _,row,_,_ in samples):
+                layout.pop('_footerRechecks', None)
+            return None
+        if (tick // len(samples)) % 2:
+            return None
+        layout['_footerReads'] = layout.get('_footerReads', 0) + 1
+    return sample
 
 
-def captured_detail_lane(capture, rect, frames):
+def captured_detail_lane(capture, rect, frames, witness=None):
     l,t,r,b=rect
+    cleared = None
     def read_line(x,y,right):
+        nonlocal cleared
         shot=capture.grab({'left':l+x,'top':t+y,'width':right-x,'height':1})
-        return np.asarray(shot)[0,:,:3][:,::-1]
-    return detail_lane((r-l,b-t),frames,read_line)
-
-
-def detail_layout(layout):
-    _,height=layout['frameSize']
-    top=round(height*.735)
-    h=max(12,round(height*.023))
-    bands=[]
-    for x,_,w,_ in layout['frames']:
-        width=min(round(w*.78),round(h*329/55))
-        left=x+(w-width)//2
-        bands.append((left,top,left+width,top+h))
-    return dict(layout,bands=bands,detailLane='below')
+        line = np.asarray(shot)[0,:,:3][:,::-1]
+        if witness and y == witness[1]:
+            left, _, width, count = witness
+            pixels = line[left-x:left-x+width]
+            # A change only permits a new full collision test. Never place
+            # text based on this sparse evidence.
+            cleared = len(pixels) == width and np.count_nonzero((pixels > 70).any(axis=1))*2 < count
+        return line
+    lane = detail_lane((r-l,b-t),frames,read_line)
+    if not witness:
+        return lane
+    if lane is None and cleared is None:
+        from mss.exception import ScreenShotError
+        x, y, width, _ = witness
+        try:
+            read_line(x, y, x+width)
+        except (OSError, ValueError, RuntimeError, ScreenShotError):
+            pass  # Keep the successful card-visibility result.
+    return lane, bool(cleared and lane is None)
 
 
 def embedded(event,scale=1):
@@ -480,8 +1156,6 @@ def render_ranks(layout, rows):
 
 
 def render_presets(layout, rows, key, *, rank_above=False):
-    from card_presets import render as artwork
-
     bands = layout['bands']
     present = [box for box in bands if box]
     left, top = min(box[0] for box in present), min(box[1] for box in present)
@@ -491,11 +1165,10 @@ def render_presets(layout, rows, key, *, rank_above=False):
     for index, (box, row, height) in enumerate(zip(bands, rows, layout['footerHeights'], strict=True)):
         if not box:
             continue
-        width, pixels = box[2] - box[0], box[3] - box[1]
-        preview = artwork(row, key, compact=height == 90, rank_above=rank_above)
+        preview = _footer_art(layout, index, row, key, rank_above)
         if 'rate_anchor' in preview.info:
             rate_anchors[index] = preview.info['rate_anchor']
-        combined.alpha_composite(preview.resize((width, pixels), Image.Resampling.LANCZOS),
+        combined.alpha_composite(preview,
                                  (box[0] - left, box[1] - top))
     combined.info['rate_anchors'] = rate_anchors
     return combined,(left,top)
@@ -515,13 +1188,10 @@ def render(event,layout,reference=None,embedded_reference=None):
         if box is None:continue
         bw,bh=box[2]-box[0],box[3]-box[1]
         sy=177+index*136
-        cropped=bool(layout.get('detailLane'))
-        strip=reference.crop(tuple(round(v*source_scale) for v in (16,sy+(67 if cropped else 0),345,sy+(122 if cropped else 123))))
+        strip=reference.crop(tuple(round(v*source_scale) for v in (16,sy,345,sy+123)))
         height=round(bw*strip.height/strip.width)
         if height>bh+1:raise ValueError('The card statistics do not fit this space')
         strip=strip.resize((bw,height),Image.Resampling.LANCZOS)
         at=(box[0]-left,box[3]-top-height)
-        if cropped:
-            combined.paste((7,18,23,237),(at[0],at[1],at[0]+bw,at[1]+height))
         combined.alpha_composite(strip,at)
     return combined,(left,top)

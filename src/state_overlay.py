@@ -30,7 +30,10 @@ _cache = {}
 
 def log(msg):
     line = f'[{time.strftime("%F %T")}] {msg}'
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except (OSError, ValueError):
+        pass
     try:
         with open(SELFCHECK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')

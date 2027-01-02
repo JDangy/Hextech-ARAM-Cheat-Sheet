@@ -29,7 +29,7 @@ class SnapshotPrecedenceTest(unittest.TestCase):
         self.base.mkdir(parents=True)
         self.cache.mkdir(parents=True)
         runtime_node = Path(snapshot.__file__).resolve().parent.parent / 'data-snapshot.js'
-        node_source = runtime_node if runtime_node.is_file() else ROOT / 'mvp-src/data-snapshot.js'
+        node_source = runtime_node if runtime_node.is_file() else ROOT / 'src/recommendation/data-snapshot.js'
         shutil.copy2(node_source, self.app / 'data-snapshot.js')
         # The candidate release-check deliberately restricts PATH to Windows
         # system folders; use the same Node executable shipped in the EXE.
@@ -77,6 +77,59 @@ class SnapshotPrecedenceTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         js = json.loads(result.stdout)
         return py, js
+
+    def test_optional_reviewed_guides_select_the_same_snapshot(self):
+        import reviewed_playbooks
+        marker = 'a' * 64
+        base = dict(heroes={'2': [{'id': 'dsh-2-9', 'heroId': 2, 'title': '回响「测试」✨',
+                                  'partial': False, 'source': {'publicEquipment': True},
+                                  'steps': ['1', '2'], 'runes': [{'id': 1, 'name': '测试'}]}],
+                            '10': [{'heroId': 10, 'title': '引号 " 与反斜线 \\'}]},
+                    revision=marker, sourceSha256='c' * 64, librarySha256='d' * 64)
+        legacy = dict(base)
+        del legacy['librarySha256']
+        wrong = dict(base, revision='f' * 64)
+        digest = reviewed_playbooks.digest
+        missing = object()
+        cases = [
+            ('absent', missing, missing, 'active'),
+            ('valid', base, digest(base), 'active'),
+            ('legacy', legacy, digest(legacy), 'active'),
+            ('wrong revision', wrong, digest(wrong), 'previous'),
+            ('invalid hash', base, '0' * 64, 'previous'),
+            ('missing digest', base, missing, 'previous'),
+            ('missing attachment', missing, digest(base), 'previous'),
+            ('invalid shape', [], digest([]), 'previous'),
+            ('null', None, digest(None), 'previous'),
+            ('empty', {}, digest({}), 'previous'),
+            ('tampered', dict(base, heroes={}), digest(base), 'previous')]
+        self.write_pointer('previous.json', seq=25, checks=2, marker='previous', kb='previous', digit='e')
+        for label, guides, checksum, expected in cases:
+            with self.subTest(case=label):
+                pointer = self.write_pointer('active.json', seq=26, checks=2, marker='active', kb=marker, digit='c')
+                file = self.cache / 'versions' / pointer['revision'] / 'winrate.json'
+                stats = json.loads(file.read_bytes())
+                if guides is not missing:
+                    stats['reviewedPlaybooks'] = guides
+                if checksum is not missing:
+                    stats['meta']['reviewedPlaybooksSha256'] = checksum
+                raw = json.dumps(stats, ensure_ascii=False).encode('utf8')
+                file.write_bytes(raw)
+                pointer['files'][file.name] = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+                (self.cache / 'active.json').write_text(json.dumps(pointer), encoding='utf8')
+                self.assertEqual([m['marker'] for m in self.selected()], [expected, expected])
+        (self.cache / 'previous.json').unlink()
+        self.assertEqual([m['marker'] for m in self.selected()], ['embedded', 'embedded'])
+
+    def test_desktop_cutoff_always_uses_beijing_time(self):
+        from library_export import snapshot_beijing
+        for raw in ['2026-12-23T03:00:00Z', '2026-12-23T03:00:00.001+00:00',
+                    '2026-12-23T11:00:00+08:00', '2026-12-22T22:00:00-05:00']:
+            with self.subTest(raw=raw):
+                self.assertEqual(snapshot_beijing(raw), '2026-12-23 11:00')
+        self.assertEqual(snapshot_beijing('2026-12-31T23:59:59Z'), '2027-01-01 07:59')
+        for value in ('2026-12-23T03:00:00', '', 'unavailable', None):
+            self.assertEqual(snapshot_beijing(value), '统计截止时间未知')
 
     def test_same_snapshot_lower_validation_and_wrong_provenance_use_embedded(self):
         pointer = self.write_pointer('active.json', seq=24, checks=1, marker='stale', kb='old-22', digit='a')

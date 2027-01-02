@@ -1445,9 +1445,15 @@ SOFTWARE.
            <TextBlock x:Name="GameRuneHint" Text="右侧圆标显示主符文，没有选中套路时显示助手圆标和状态点。" Style="{StaticResource SettingsCopy}"/>
           </StackPanel>
           <Border Style="{StaticResource CardRowRule}"/>
-          <TextBlock x:Name="GameManualHint" Text="按住 Tab 速查，左右键切换套路，松开收起。推荐栏不响应点击。" Style="{StaticResource SettingsCopy}"/>
-          <TextBlock Text="按住 ~ 查看手册，点击右侧圆标可固定手册。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
-          <TextBlock x:Name="ShiftPagingHint" Text="选卡或打开商店时，按 Shift + ← / → 切换套路，其他面板同步选中。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
+          <TextBlock x:Name="GameManualHint" Text="按住 Tab 查看套路，点击名称两侧的箭头或按 ← / → 切换。" Style="{StaticResource SettingsCopy}"/>
+          <Grid MinHeight="34" Margin="0,8,0,0">
+           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+           <TextBlock Text="按住查看手册" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+           <Button x:Name="BookKeyButton" Grid.Column="1" Content="~" MinWidth="64" Focusable="True" Style="{StaticResource SectionAction}" ToolTip="点击后按一个键，Esc 取消" AutomationProperties.Name="按住查看手册按键"/>
+           <Button x:Name="ResetBookKey" Grid.Column="2" Content="恢复默认" Style="{StaticResource SectionAction}" Margin="8,0,0,0" AutomationProperties.Name="恢复手册默认按键"/>
+          </Grid>
+          <TextBlock x:Name="BookKeyHint" Text="松开按键收起，点击右侧圆标可固定手册。" Style="{StaticResource SettingsCopy}" Margin="0,3,0,0"/>
+          <TextBlock x:Name="ShiftPagingHint" Text="选卡或打开商店时，按 Shift + ← / → 切换套路，其他面板同步选中。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
          </StackPanel>
         </Border>
        </StackPanel>

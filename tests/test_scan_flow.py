@@ -548,4 +548,91 @@ class Flow(unittest.TestCase):
             run.assert_called_once()
 
 
+class RefreshConfirmation(unittest.TestCase):
+    """Detector/overlay replay, without windows, frame capture or player data."""
+    def reset_offer(self):
+        from overlay_policy import DisplayPolicy
+        self.scan, self.policy = ChoiceObservation(), DisplayPolicy()
+
+    def feed(self, at, hand, *, late=False):
+        event = self.scan.emit(at, [str(v) if v else None for v in hand])
+        if event is None:
+            return None
+        self.policy.observe_choice(event)
+        if not all(hand):
+            self.assertFalse(self.policy.choice_evidence_complete)
+            self.assertEqual(event['visible_slots'][hand.index(None)], [])
+        elif not late:
+            return self.policy.recommendation_visit.observe(
+                1, 112, dict(heroId=112, offerId=event['offerId'], slots=event['visible_slots']),
+                [dict(id=i, tier='silver') for i in hand], self.policy.window_slots,
+                evidence_time=self.policy.window_at, evidence_complete=self.policy.choice_evidence_complete)
+
+    def reroll(self, old, new, gap, first, second, *, late=False):
+        self.reset_offer()
+        self.assertIsNone(self.feed(gap-3, old))
+        self.assertEqual(self.feed(gap-2, old), 1)
+        missing = [a if a == b else None for a,b in zip(old, new)]
+        self.feed(gap, missing)
+        self.assertIsNone(self.feed(first, new, late=late))
+        self.feed(second, missing)
+        return self.feed(second, new)
+
+    def test_dec24_middle_reroll_same_frame_recheck(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                # 21:37:40.853, .930 and 41.264. The last capture emits a
+                # provisional missing title, then verifies the same new title.
+                self.assertEqual(self.reroll([1237,1318,1138], [1237,1097,1138],
+                                             40.853, 40.930, 41.264, late=late), 2)
+
+    def test_dec24_right_reroll_needs_another_real_capture(self):
+        new = [1237,1097,3059]
+        self.assertIsNone(self.reroll([1237,1097,1138], new, 43.147, 43.242, 43.395))
+        self.assertIsNone(self.feed(43.395, new))
+        self.assertIsNone(self.feed(43.435, new))
+        # The log has no intermediate heartbeat. Simulate the next verified
+        # title check, never an elapsed-time tick or a duplicate screenshot.
+        self.assertEqual(self.feed(43.475, new), 2)
+        self.assertIsNone(self.scan.emit(44.394, list(map(str,new))))
+        self.assertTrue(self.scan.emit(44.395, list(map(str,new))))
+
+    def test_cross_frame_gap_and_changed_title_keep_protection(self):
+        old, new = [1,2,3,4], [1,5,3,4]
+        for recovery, hand in ((4.21, new), (4.2, [1,6,3,4])):
+            with self.subTest(recovery=recovery):
+                self.reset_offer()
+                self.feed(1., old)
+                self.assertEqual(self.feed(2., old), 1)
+                self.feed(3.8, [1,None,3,4])
+                self.assertIsNone(self.feed(3.9, new))
+                self.feed(4.2, [1,None,3,4])
+                self.assertIsNone(self.feed(recovery, hand))
+                self.assertIsNone(self.scan.emit(4.5, list(map(str,hand))))
+                self.assertEqual(self.feed(5.22, hand), 2)
+
+    def test_same_capture_never_counts_twice_or_forgives_earlier_gap(self):
+        old, new = [1,2,3], [1,5,3]
+        self.assertIsNone(self.reroll(old, new, 10., 10.1, 10.1))
+        self.feed(10.2, [1,None,3])
+        self.assertIsNone(self.feed(10.3, new))
+        self.feed(10.6, [1,None,3])
+        self.assertIsNone(self.feed(10.6, new))
+        self.assertEqual(self.feed(11.61, new), 2)
+
+    def test_recheck_does_not_forgive_different_slot_or_tab(self):
+        old, new = [1,2,3], [1,5,3]
+        for obscured in ([None,5,3], [None]*3):
+            with self.subTest(obscured=obscured):
+                self.reset_offer()
+                self.feed(1., old)
+                self.assertEqual(self.feed(2., old), 1)
+                self.feed(3.8, [1,None,3])
+                self.assertIsNone(self.feed(3.9, new))
+                self.feed(4.2, obscured)
+                self.assertIsNone(self.feed(4.2, new))
+                self.assertIsNone(self.scan.emit(4.5, list(map(str,new))))
+                self.assertEqual(self.feed(5.21, new), 2)
+
+
 if __name__=='__main__':unittest.main()

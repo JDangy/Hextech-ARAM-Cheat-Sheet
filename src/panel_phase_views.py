@@ -37,7 +37,6 @@ def footer(c,ev,page=0,total=1):
     if total>1:
         c.text(20,c.h-53,'Ctrl+Alt+J / L  翻页',10,ui.MUTED)
         c.text(c.w-20,c.h-53,f'{page+1} / {total}',12,ui.BRASS,True,right=True,numeric=True)
-    ui.key_hint(c,ev,c.h-31,'展开玩法' if ev.get('state')=='champ_select' else '收起 / 返回')
 
 def tier_rows(c,ev,y,per_tier=2):
     ranked=(ev.get('winrate') or {}).get('topRanked') or {}
@@ -187,7 +186,6 @@ def draft_sheet(ev,scale=1):
         c.text(340,y+23,population_label(s),10,ui.QUIET,right=True)
     if not bench:c.text(20,281,'当前没有可用的备选英雄',13,ui.MUTED)
     c.line(676)
-    ui.key_hint(c,ev,686,'展开玩法')
     if total>1:c.text(340,692,f'{page+1} / {total}  ·  Ctrl+Alt+J / L 翻页',10,ui.MUTED,right=True)
     return c.finish()
 

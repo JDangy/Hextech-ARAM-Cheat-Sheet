@@ -9,67 +9,188 @@ from panel_tactical import asset_root
 from panel_design import icon_path
 
 
-# Measured on the client's 1527 x 861 selection layout. Coordinates are client
-# pixels, excluding the assistant and desktop from the source image.
-REFERENCE_WIDTH = 1527
-REFERENCE_HEIGHT = 861
-FIRST_LEFT = 421
+# The native strip is centred on the *client area*. A 1536-wide capture
+# has 60 px slots, spaced 70.36 px apart. Do not scale the old absolute
+# offset from the cropped 1527-wide screenshot.
+REFERENCE_WIDTH = 1536
+REFERENCE_HEIGHT = 864
 PITCH = 70.36
-TOP = 11
+TOP = 12
 SIZE = 60
 MAX_BENCH = 10
 TIMER_TOP = 82
+MIN_RANK_PX = 9
+# The widest rank at 9 px takes 14 ink pixels plus a one-pixel outline.
+MIN_SLOT = 16
 
 
 def footer_boxes(frames, client_height):
-    """One line in the verified gap between portrait bottoms and the timer."""
+    """Reserve actual ink space rather than accepting a list of client sizes."""
+    if not frames:
+        return ()
     bottom = TIMER_TOP * client_height // REFERENCE_HEIGHT
-    boxes = tuple((x-2, y+h, x+w+2, bottom) for x,y,w,h in frames)
-    if (any(l < 0 or b-t < 8 for l,t,r,b in boxes) or
-            any(a[2] >= b[0] for a,b in zip(boxes,boxes[1:]))):
+    boxes = []
+    for x,y,w,h in frames:
+        # A readable three digit rank, a stroke and a gap before the timer.
+        if min(w,h) < MIN_SLOT or y < 0:
+            return ()
+        pad = 0 if w <= 20 else min(2, w//20)
+        # On tiny tiles render_bench tucks the number into the portrait.
+        # Only the frame and one pixel of space must fit above the timer.
+        clearance = 1 if h <= 20 else min(8, max(2, int(h*.13)))
+        if x < pad or y+h+clearance > bottom:
+            return ()
+        boxes.append((x-pad,y+h,x+w+pad,bottom))
+    if any(a[2] >= b[0] for a,b in zip(boxes,boxes[1:])):
         return ()
-    return boxes
+    return tuple(boxes)
 
 
-def _frames(width, height, count):
-    x_scale = width / REFERENCE_WIDTH
-    y_scale = height / REFERENCE_HEIGHT
-    return tuple(((FIRST_LEFT + round(i * PITCH)) * x_scale, TOP * y_scale,
-                  SIZE * x_scale, SIZE * y_scale) for i in range(count))
+def _layout(width, unit):
+    # Round once, after applying the pitch. The ten positions do not move
+    # when some of the slots are empty.
+    size = round(SIZE*unit)
+    return tuple((round((width-size)/2 + (i-4.5)*PITCH*unit),
+                  round(TOP*unit), size, size) for i in range(MAX_BENCH))
 
 
-def bench_slots(width, height, strip=None):
-    """Locate the ten fixed slots; a cooldown mask does not change their bounds."""
-    if height < 700 or abs(width / height - REFERENCE_WIDTH / REFERENCE_HEIGHT) > .025:
-        return ()
-    frames = _frames(width, height, MAX_BENCH)
-    if strip is not None and strip.width == width:
-        frames = _native_frames(strip, frames)
-    return tuple(tuple(map(round, frame)) for frame in frames)
-
-
-def _native_frames(image, estimate):
-    """Read the thin gray top rules of the ten client tiles, including empty ones."""
-    left, top, size, height = estimate[0]
-    first = max(0, round(top-height*.09))
-    last = min(image.height, round(top+height*.09)+1)
-    strip = np.asarray(image.crop((0, first, image.width, last)))
+def _rule_frames(pixels, estimate):
+    """Use repeated native top rules even on an empty or dimmed bench."""
+    _,top,size,_ = estimate[0]
+    radius = max(3, round(size*.14))
+    first = max(0, top-radius)
+    strip = pixels[first:top+radius+1]
     low, high = strip.min(axis=2), strip.max(axis=2)
     mask = (low >= 36) & (high <= 112) & (high-low <= 16)
     for y, row in enumerate(mask, first):
         edges = np.flatnonzero(np.diff(np.r_[False,row,False])).reshape(-1,2)
-        spans = [(int(a),int(b-a)) for a,b in edges if size*.90 <= b-a <= size*1.09]
-        hits = [next(((a,w) for a,w in spans if abs(a-x) <= size*.18), None)
-                for x,_,_,_ in estimate]
-        if sum(hit is not None for hit in hits) < MAX_BENCH-1:
+        spans = [(int(a),int(b-a)) for a,b in edges if abs(b-a-size) <= max(2,size*.08)]
+        if len(spans) < 6:
             continue
-        # A gold outline can cover one rule. Interpolate only that one slot.
+        hits = [next(((a,w) for a,w in spans if abs(a-x) <= radius), None)
+                for x,_,_,_ in estimate]
         seen = [(i,hit[0]) for i,hit in enumerate(hits) if hit]
+        if len(seen) < 6:
+            continue
         pitch, start = np.polyfit(*zip(*seen), 1)
         tile = int(np.median([hit[1] for hit in hits if hit]))
+        if (abs(pitch - (estimate[-1][0]-estimate[0][0])/9) > max(1,size*.03)
+                or any(abs(start+i*pitch-x) > 1.5 for i,x in seen)
+                or any(abs(hit[1]-tile) > 1 for hit in hits if hit)):
+            continue
+        # Outer slots can miss the initial radius by a pixel on a scaled
+        # client. Prefer a real rim under the same residual and size checks
+        # to rounding the fitted line through six or more other slots.
+        for i, hit in enumerate(hits):
+            if hit is None:
+                hits[i] = next(((a, w) for a, w in spans if abs(start+i*pitch-a) <= 1.5
+                                and abs(w-tile) <= 1), None)
         return tuple((hit[0] if hit else round(start+i*pitch), y,
                       hit[1] if hit else tile, tile) for i,hit in enumerate(hits))
-    return estimate
+
+
+def _soft_frames(pixels, estimate):
+    """Fit paired vertical rims when DPI resampling breaks the thin top rules."""
+    _,top,size,_ = estimate[0]
+    radius = max(3,round(size*.12))
+    x = np.array([f[0] for f in estimate])
+    if (x[0] <= radius+1 or x[-1]+size+radius+1 >= pixels.shape[1]
+            or pixels.shape[0] < top+size):
+        return None
+    gray = pixels[:top+size+radius+1].mean(axis=2,dtype=np.float32)
+    # Ignore the corners, rank text, and vertical gaps between adjacent faces.
+    middle = gray[top+size//5:top+size*3//4]
+    line = middle.mean(axis=0)
+    spread = middle.std(axis=0)
+    edges = np.stack((x,x+size-1),axis=1)
+    candidates = edges[:,:,None]+np.arange(-radius,radius+1)
+    step = np.array([1,-1])[None,:,None]
+    value = line[candidates]
+    # A near-neutral rim followed by a dark inset. Use the row as a whole,
+    # so a bright face, hover accent or cooldown cannot pull one box aside.
+    score = (value-line[candidates+step]+.25*(value-line[candidates-step])
+             -.4*spread[candidates]-.46*abs(value-50))
+    peak = score.argmax(axis=2)
+    levels = score.max(axis=2)
+    fitted = edges + peak-radius
+    sides = []
+    for side in (0,1):
+        valid = levels[:,side] >= 5
+        indices = np.flatnonzero(valid)
+        if len(indices) < 3:
+            return None
+        values = fitted[indices,side]
+        # A robust line through the measured edge pixels, with one shared pitch.
+        offsets = values-indices*((x[-1]-x[0])/9)
+        good = abs(offsets-np.median(offsets)) <= 1.5
+        sides.append((indices[good], values[good]))
+    if min(len(i) for i,_ in sides)<2 or sum(len(i) for i,_ in sides)<7:
+        return None
+    design = np.vstack([np.column_stack((i, np.ones(len(i)), np.full(len(i),side)))
+                        for side,(i,_) in enumerate(sides)])
+    if np.ptp(design[:,0]) < 5:
+        return None
+    pitch,left,span = np.linalg.lstsq(design,np.concatenate([v for _,v in sides]),rcond=None)[0]
+    if abs(pitch-(x[-1]-x[0])/9) > max(.5,size*.02) or abs(span+1-size)>2:
+        return None
+    # Top border is a single long high-contrast ridge across the portraits.
+    cols = (x[:,None]+np.arange(size//5,size*4//5)).ravel()
+    ys = np.arange(max(1,top-radius),top+radius+1)
+    levels = np.median(gray[:ys[-1]+2,cols],axis=1)
+    ridge = levels[ys] - .5*(levels[ys-1]+levels[ys+1])
+    # Bright artwork below the rim and weak resampling halos above it are
+    # not native edges. Choose the strongest plausible peak at the top.
+    valid = (ys <= top+1) & (levels[ys]-levels[ys-1] >= 1)
+    if not valid.any() or ridge[valid].max() < 3:
+        return None
+    y = int(ys[valid][ridge[valid].argmax()])
+    tile = round(span+1)
+    # Snap the bottom edge to the shared dark-to-light transition as well.
+    borders = np.arange(max(1,y+tile-2),min(len(gray),y+tile+1))
+    if len(borders):
+        jumps = np.median(gray[borders][:,cols]-gray[borders-1][:,cols],axis=1)
+        if jumps.max() >= 8:
+            tile = int(borders[jumps.argmax()])-y+1
+    return tuple((round(left+i*pitch), y, round(left+i*pitch+span)-round(left+i*pitch)+1,
+                  tile) for i in range(MAX_BENCH))
+
+
+def bench_slots(width, height, strip=None, *, measured_only=False):
+    """Measure a real row before considering a proportional fallback."""
+    if width <= 0 or height <= 0:
+        return ()
+    unit = min(width/REFERENCE_WIDTH, height/REFERENCE_HEIGHT)
+    estimate = _layout(width,unit)
+    if strip is not None and strip.width == width and round(SIZE*height/REFERENCE_HEIGHT) >= MIN_SLOT:
+        crop = strip.crop((0,0,width,min(strip.height,round(height*.11))))
+        pixels = np.asarray(crop if crop.mode == 'RGB' else crop.convert('RGB'))
+        # A narrow viewport can still have a height-scaled centred strip.
+        # Apply the minimum to each hypothesis, not the smaller estimate.
+        # Equal rounded tile widths can still yield different outer centers.
+        # Skip only a genuinely identical geometry, not its independent pitch.
+        by_height = _layout(width, height/REFERENCE_HEIGHT)
+        layouts = (estimate,) if estimate == by_height else (estimate, by_height)
+        # A cropped or DPI-rounded client can be a little wider than 16:9.
+        # Then estimate and by_height coincide, even when the real strip
+        # still follows the client width. Only try this extra geometry when
+        # the numbers clear the timer, and require measured edges as usual.
+        if width * REFERENCE_HEIGHT > height * REFERENCE_WIDTH:
+            by_width = _layout(width, width/REFERENCE_WIDTH)
+            if by_width != estimate and footer_boxes(by_width, height):
+                layouts += (by_width,)
+        # A soft fit on the first guess can snap to the wrong side of a
+        # narrow tile. Check all hypotheses for real horizontal rules first.
+        for measure in (_rule_frames, _soft_frames):
+            for layout in layouts:
+                if layout[0][2] < MIN_SLOT or layout[0][0] < 0:
+                    continue
+                measured = measure(pixels, layout)
+                if measured is not None:
+                    return measured
+    # Unknown proportions without a measured row should use the sidebar.
+    if measured_only or abs(width/height-REFERENCE_WIDTH/REFERENCE_HEIGHT) > .025:
+        return ()
+    return estimate if footer_boxes(estimate,height) else ()
 
 
 def _center_patch(image, frame):
@@ -140,7 +261,7 @@ def confirmed_bench_frames(image, bench, client_size=None):
 
     The image can be the whole client or a full-width crop starting at its
     top-left, in the latter case passing the uncropped client's dimensions.
-    Unfamiliar window proportions, missing assets, obscured portraits, and
+    Unmeasurable nonstandard layouts, missing assets, obscured portraits, and
     stale or out-of-order hero arrays all leave placement with the sidebar.
     """
     ids = tuple(bench or ())

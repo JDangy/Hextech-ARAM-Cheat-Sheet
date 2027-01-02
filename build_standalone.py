@@ -26,6 +26,12 @@ BUILD = Path(os.environ['HEXTECH_BUILD_DIR']) if os.environ.get('HEXTECH_BUILD_D
 MARKER = b'RuneBundle-Zstd-v1'
 SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
 RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
+UPSTREAM_PORT_ADDITIONS = frozenset({
+    'mvp/vision/event_journal.py',
+    'mvp/vision/live_feed.py',
+    'mvp/vision/route_badge.py',
+    'mvp/vision/route_hit_glow.py',
+})
 RANKED_ADDITIONS = frozenset({
     'mvp/vision/ranked_ui_style.py',
     'mvp/vision/ranked_counter_data.py',
@@ -78,8 +84,9 @@ def sources():
     mapping = {'runtime/python/rune_unpack.py': ROOT / 'tools/bundle_unpack.py'}
     for folder, dest, kinds in (
         ('src', 'mvp/vision', ('.py', '.manifest', '.ps1')),
-        ('mvp-src', 'mvp', ('.js', '.json')),
-        ('mvp-src/data', 'mvp/data', ('.js', '.json')),
+        ('src/recommendation', 'mvp', ('.js', '.json')),
+        ('src/recommendation/data', 'mvp/data', ('.js',)),
+        ('mvp-src/data', 'mvp/data', ('.json',)),
         ('mvp-src/assets/perks', 'mvp/assets/perks', ('.png',)),
         ('mvp-src/assets/spells', 'mvp/assets/spells', ('.png',)),
     ):
@@ -108,7 +115,7 @@ def check_paths(archive, replacements, seed_sha256):
             if name.endswith(('.py', '.ps1', '.js', '.manifest')) and name not in replacements:
                 raise ValueError('Missing source for ' + name)
     missing = set(replacements) - set(records)
-    allowed_exact = set(RANKED_ADDITIONS)
+    allowed_exact = set(RANKED_ADDITIONS) | set(UPSTREAM_PORT_ADDITIONS)
     # 0.1.87 adds one Python module to the otherwise compatible 0.1.86 payload.
     if seed_sha256 == SEED_086:
         allowed_exact.add(RESOURCE_UPDATE)
@@ -255,7 +262,10 @@ def verify(work, target):
         print('Extracted source and EXE metadata checks passed.', flush=True)
         env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
         env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
-                   LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
+                   LOL_STATISTICS_FEED=str(parent / 'offline'),
+                   LOL_NODE=str(cache / 'runtime/node/node.exe'),
+                   LOL_BUTTON_TEMPLATE=str(cache / 'resources/海克斯强化按钮.png'),
+                   TEMP=str(parent), TMP=str(parent))
         subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
                         str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
     finally:

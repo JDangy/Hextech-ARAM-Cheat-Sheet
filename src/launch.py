@@ -51,6 +51,35 @@ def _process_identity(pid):
         kernel.CloseHandle(handle)
 
 
+def _snapshot_image(pid):
+    """Look up only the image name. A missing or failed snapshot proves nothing."""
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wt.DWORD), ('usage', wt.DWORD), ('pid', wt.DWORD),
+                    ('heap', ctypes.c_size_t), ('module', wt.DWORD), ('threads', wt.DWORD),
+                    ('parent', wt.DWORD), ('priority', wt.LONG), ('flags', wt.DWORD),
+                    ('exe', wt.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(Entry)]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    snap = kernel.CreateToolhelp32Snapshot(2, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        entry = Entry()
+        entry.size = ctypes.sizeof(entry)
+        ok = kernel.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.pid == pid:
+                return entry.exe
+            ok = kernel.Process32NextW(snap, ctypes.byref(entry))
+        return None
+    finally:
+        kernel.CloseHandle(snap)
+
+
 def running_assistant(lock):
     """A legacy integer PID only belongs to the interpreter that predates its file.
 
@@ -66,7 +95,15 @@ def running_assistant(lock):
     if not raw.isdigit() or len(raw) > 10 or not 0 < int(raw) <= 0xffffffff:
         return None
     pid = int(raw)
-    identity = _process_identity(pid)
+    try:
+        identity = _process_identity(pid)
+    except OSError as error:
+        if getattr(error, 'winerror', None) == 5:
+            image = _snapshot_image(pid)
+            if (image and image.strip() and len(image) < 259 and
+                    image.lower() not in ('python', 'pythonw', 'python.exe', 'pythonw.exe')):
+                return None
+        raise
     if identity is None:
         return None
     image, created_ns = identity

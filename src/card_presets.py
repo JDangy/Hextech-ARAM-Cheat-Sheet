@@ -3,7 +3,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from runtime_paths import PROBE
 
@@ -341,7 +341,61 @@ def normal_ink(row, spec, data, vertical, *, reserve_icon=False, elements=None):
     return image
 
 
-def name_wings(row, data, width, height):
+def _symbol_span(asset):
+    """Longest bright edge, ignoring transparent padding and the dark motif."""
+    if asset is None:
+        return 0
+    red, green, blue, alpha = asset.split()
+    peak = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    bounds = ImageChops.multiply(peak, alpha).point(_SYMBOL_LUT).getbbox()
+    if not bounds:
+        return 0
+    left, top, right, bottom = bounds
+    return max(right - left, bottom - top)
+
+
+_SYMBOL_LUT = tuple(255 if value > 145 else 0 for value in range(256))
+
+
+@lru_cache(maxsize=512)
+def _symbol_size(path, identifier, compact):
+    # Use the actual downsampled artwork. Snapshot paths include the revision,
+    # so a replacement icon is measured again even if its rune ID is reused.
+    from panel_tactical import _icon
+
+    base, target, limit = (28, 16, 34) if compact else (48, 28, 66)
+    span = _symbol_span(_icon(path, identifier, base))
+    if not span or span >= target:
+        return base
+    # Even diameters keep the center on the same pixel. Check actual coverage
+    # again after sampling, especially for the live 64 px atlas.
+    size = max(base + 2, min(limit, 2 * round(base * target / (2 * span))))
+    best, error = base, target - span
+    direction = 0
+    for _ in range(4):
+        if not base < size <= limit:
+            break
+        measured = _symbol_span(_icon(path, identifier, size))
+        distance = abs(target - measured)
+        if measured >= span and (distance < error or (best == base and distance == error)):
+            best, error = size, distance
+        if measured == target or not measured:
+            break
+        step = 2 if measured < target else -2
+        if direction and step != direction:
+            break
+        direction = step
+        size += step
+    return best
+
+
+def footer_symbol_size(identifier, compact):
+    import panel_tactical as ui
+    path = ui.data.icon_path('aug', identifier, ui.asset_root()/'aug'/f'{identifier}.png')
+    return _symbol_size(path, identifier, compact)
+
+
+def name_wings(row, data, width, height, symbol_size=None):
     """Unboxed native type; keep the name and absolute rate centered between the two deltas."""
     import panel_tactical as ui
 
@@ -354,7 +408,9 @@ def name_wings(row, data, width, height):
     else:
         icon_y, icon_size, name_y, win_y = 48, 48, 94, 133
         metric_y, caption_y, metric_size, name_size = 80, 114, 34, 24
-    block.icon(center, icon_y, row.get('id'), icon_size)
+    if symbol_size is None:
+        symbol_size = footer_symbol_size(row.get('id'), height == 90)
+    block.icon(center, icon_y, row.get('id'), max(icon_size, symbol_size))
     block.text(center, name_y, data['name'], name_size, INK['ivory'], role='bold', limit=168)
     block.text(center, win_y, data['win'], 23 if height == 90 else 30, INK['ivory'],
                role='number', limit=160, rate_value=data['win'])
@@ -373,7 +429,7 @@ def name_wings(row, data, width, height):
     return image
 
 
-def render(row, key, compact=False, *, rank_above=False):
+def render(row, key, compact=False, *, rank_above=False, symbol_size=None):
     descriptor, presets = catalogue()
     spec = presets[key]
     if not row['measured']:
@@ -384,7 +440,8 @@ def render(row, key, compact=False, *, rank_above=False):
         return image
     data = values(row)
     if key == 'signOnly':
-        return name_wings(row, data, descriptor['cardWidth'], descriptor['compactHeight' if compact else 'normalHeight'])
+        return name_wings(row, data, descriptor['cardWidth'],
+                          descriptor['compactHeight' if compact else 'normalHeight'], symbol_size)
     if compact:
         return compact_image(row, spec, data, descriptor, rank_above=rank_above)
     position = spec['normalPlacement']

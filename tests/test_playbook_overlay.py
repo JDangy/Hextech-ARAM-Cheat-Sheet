@@ -16,6 +16,9 @@ from game_states import CHAMPS, StateMachine, run, sample_of
 from overlay_policy import DisplayPolicy
 
 
+TAB_ARROWS = frozenset({'tab-prev', 'tab-next'})
+
+
 def _fixture_payload():
     vision = Path(data_snapshot.__file__).resolve().parent
     if '--run-suite' in sys.argv and vision != Path(sys.argv[1]).resolve()/'mvp/vision':
@@ -395,7 +398,7 @@ class PlaybookBounds(unittest.TestCase):
                         panel = guide.panel
                         self.assertLessEqual(panel.image.width,width)
                         self.assertLessEqual(panel.image.height,limit)
-                        self.assertEqual(set(panel.spots),{'prev','next'} if scene=='pick' else set())
+                        self.assertEqual(set(panel.spots),{'prev','next'} if scene=='pick' else TAB_ARROWS)
                         self.assertIsNone(guide.hover_rect)
                         for left,upper,right,bottom in panel.spots.values():
                             self.assertTrue(0 <= left < right <= panel.image.width)
@@ -469,10 +472,23 @@ class GameCursorTests(unittest.TestCase):
             info = ptr._obj
             self.assertEqual(info.cbSize, win.ctypes.sizeof(win.CURSORINFO))
             info.flags, info.hCursor = self.flags, self.cursor
-            info.ptScreenPos = win.wt.POINT(-180, 400)
+            info.ptScreenPos = win.wt.POINT(*self.point)
             return True
 
         self.api.GetCursorInfo.side_effect = cursor_info
+        self.api.GetCursor.side_effect = lambda: self.cursor
+        self.api.IsChild.return_value = False
+        self.point = (-180,400)
+        self.arrow, self.hand = 32512, 32649  # mock game-provided handles
+        def bounds(hwnd, ptr):
+            ptr._obj.right, ptr._obj.bottom = 3840, 2160
+            return True
+        def origin(hwnd, ptr):
+            ptr._obj.x, ptr._obj.y = -1920, 0
+            return True
+        self.api.GetClientRect.side_effect = bounds
+        self.api.ClientToScreen.side_effect = origin
+        self.api.SetCursor.side_effect = lambda h: setattr(self, 'cursor', h)
         panel = self.panel = win.Panel.__new__(win.Panel)
         panel.hwnd = 222
         panel.target_hwnd = panel.game = 111
@@ -490,12 +506,49 @@ class GameCursorTests(unittest.TestCase):
         self.api.WindowFromPoint.return_value = control
         return self.panel._wndproc(control, self.win.WM_SETCURSOR, control, 0x02000001)
 
+    def test_tab_arrows_accept_only_completed_foreground_clicks(self):
+        from playbook_overlay import PlaybookHUD
+
+        w, panel = self.win, self.panel
+        panel._cls = 'TestTabControls'
+        self.api.CreateWindowExW.side_effect = [555, 666]
+        guide = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=111, target_rect=(0, 0, 3840, 2160), mon={}, log_path=None)
+        state = {'heroId': 119}
+        with patch('playbook_overlay.Panel', RecordingPanel):
+            self.assertTrue(guide.show(owner, 'tab', state, False, None))
+        panel.size, panel.pos = guide.panel.image.size, guide.panel.pos
+        panel._set_controls(guide.panel.spots)
+        guide.panel.take_actions = panel.take_actions
+        self.assertEqual(len(panel._controls), 2)
+        self.assertEqual(panel._wndproc(panel.hwnd, w.WM_NCHITTEST, 0, 0), w.HTTRANSPARENT)
+        button = next(h for h, (action, _) in panel._controls.items() if action == 'tab-next')
+        self.assertEqual(panel._wndproc(button, w.WM_MOUSEACTIVATE, 0, 0), w.MA_NOACTIVATE)
+        self.assertEqual(panel._wndproc(button, w.WM_NCHITTEST, 0, 0), w.HTCLIENT)
+        l, t, r, b = panel._controls[button][1]
+        point = ((192 - panel.pos[1] - t) << 16) | (2222 - panel.pos[0] - l)
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, r - l)  # Released outside.
+        self.assertEqual(panel.take_actions(), [])
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        self.api.GetForegroundWindow.return_value = 777
+        self.assertEqual(panel._wndproc(button, w.WM_NCHITTEST, 0, 0), w.HTTRANSPARENT)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, point)
+        self.api.GetForegroundWindow.return_value = 111
+        self.assertEqual(panel.take_actions(), [])
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, point)
+        guide.hide()
+        self.assertEqual((guide.route, guide.progress.main), (1, 1))
+        self.assertEqual(panel.take_actions(), [])
+
     def test_only_game_sample_used_across_shop_controls(self):
         w, p = self.win, self.panel
         p.tick()
         self.api.SetCursor.assert_not_called()
         handle, self.cursor = self.cursor, 123  # desktop pointer seen over the overlay
         for control in (333, 444):
+            self.cursor = 123
             self.assertEqual(self.enter(control), 1)
             self.api.SetCursor.assert_called_with(handle)
             p.tick()
@@ -542,25 +595,30 @@ class GameCursorTests(unittest.TestCase):
         native = self.cursor
         self.enter(555)
         self.api.SetCursor.reset_mock()
-        self.cursor = self.win.SYSTEM_ARROW
+        self.cursor = self.arrow
         p.tick()
         self.api.SetCursor.assert_called_once_with(native)
         self.cursor = native
         p.tick()
         self.api.SetCursor.assert_called_once_with(native)
 
-    def test_default_arrow_cannot_replace_a_known_cursor_for_the_same_game(self):
+    def test_game_can_switch_from_hidden_to_any_stock_or_custom_cursor(self):
         p = self.panel
+        self.flags, self.cursor = 0, None
         p.tick()
-        native, self.cursor = self.cursor, self.win.SYSTEM_ARROW
-        p.tick()
-        self.enter()
-        self.api.SetCursor.assert_called_once_with(native)
-        self.api.WindowFromPoint.return_value = 111
-        self.cursor = 456
-        p.tick()
-        self.enter()
-        self.api.SetCursor.assert_called_with(456)
+        for actual in (self.arrow, self.hand, 456, self.arrow):
+            self.api.WindowFromPoint.return_value = 111
+            self.flags, self.cursor = 1, actual
+            p.tick()
+            self.api.SetCursor.reset_mock()
+            self.enter()
+            self.api.SetCursor.assert_not_called()
+            self.cursor = 999
+            p.tick()
+            self.api.SetCursor.assert_called_once_with(actual)
+            self.enter()
+            p.tick()
+            self.api.SetCursor.assert_called_once_with(actual)
 
     def test_software_pointer_remains_hidden_only_on_this_game_control(self):
         p = self.panel
@@ -627,15 +685,200 @@ class GameCursorTests(unittest.TestCase):
             self.assertEqual(p._pressed, 333)
             p._wndproc(333, self.win.WM_LBUTTONUP, 0, 0x00190019)
             self.assertEqual(p.take_actions(), [action])
+        # Returning to the client must discard the game sample and leave
+        # visible client controls and the desktop pointer alone.
         p.target_kind = 'client'
-        p.show_image(image, hotspots={'dismiss': rect})
+        self.api.SetCursor.reset_mock()
+        self.api.GetCursorInfo.reset_mock()
+        self.assertTrue(p.show_image(image, hotspots={'dismiss': rect}))
         self.assertFalse(p.preserve_game_cursor)
         self.assertIsNone(p._game_cursor)
         self.assertEqual(self.enter(), 99)
+        p._wndproc(333, self.win.WM_LBUTTONDOWN, 0, 0)
+        self.assertTrue(p.show_image(image, hotspots={'dismiss': rect}))
+        self.assertEqual(p._pressed, 333)
+        p._wndproc(333, self.win.WM_LBUTTONUP, 0, 0x00190019)
+        self.assertEqual(p.take_actions(), ['dismiss'])
+        p.tick()
+        self.api.SetCursor.assert_not_called()
+        self.api.GetCursorInfo.assert_not_called()
 
-    def test_hidden_suppressed_or_missing_pointer_never_restored(self):
+    def test_first_hit_with_no_game_sample_never_substitutes_a_pointer(self):
+        p = self.panel
+        for action in ('open-book', 'dismiss', 'prev', 'next', 'route-1',
+                       'gear-0', 'shop-routes', 'policy-auto'):
+            with self.subTest(action=action):
+                p._controls = {333: (action, (0, 0, 40, 40))}
+                p._game_cursor = None
+                self.api.SetCursor.reset_mock()
+                for current in (self.arrow, self.hand, 12345):
+                    self.cursor = current
+                    self.assertEqual(self.enter(), 1)
+                    p.tick()
+                    self.assertIsNone(p._game_cursor)
+                self.api.SetCursor.assert_not_called()
+
+    def test_only_game_client_area_and_same_process_children_are_trusted(self):
+        p = self.panel
+        p.tick()
+        self.api.WindowFromPoint.return_value = 555
+        self.api.IsChild.return_value = True
+        self.cursor = 987
+        p.tick()
+        self.assertEqual(p._game_cursor, ((111,7),987))
+        self.pid.side_effect = lambda hwnd: 7 if hwnd==111 else 8
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        self.api.WindowFromPoint.return_value = 111
+        self.point = (0, -1)
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        self.cursor = 888
+        self.enter()
+        self.api.SetCursor.assert_not_called()
+
+    def test_direct_entry_borrows_only_an_active_game_sample(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        p._controls = {333: ('open-book', (0, 0, 40, 40))}
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        peer._game_cursor = ((111, 7), 12345)
+        self.cursor = self.arrow
+        with patch.object(w, '_panels', [p, peer]):
+            self.enter()
+            self.api.SetCursor.assert_called_once_with(12345)
+            for key, value in (('backgrounded', True), ('target_kind', 'client'),
+                               ('_painted_owner', (111, 9)), ('visible', False)):
+                before = getattr(peer, key)
+                setattr(peer, key, value)
+                p._game_cursor = None
+                self.api.SetCursor.reset_mock()
+                self.enter()
+                self.api.SetCursor.assert_not_called()
+                self.assertIsNone(p._game_cursor)
+                setattr(peer, key, before)
+
+    def test_game_pointer_change_reaches_peers_before_their_next_tick(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        peer._game_cursor = ((111, 7), 12345)
+        with patch.object(w, '_panels', [p,peer]):
+            self.cursor = self.hand
+            p.tick()
+            self.api.WindowFromPoint.return_value = 555
+            self.cursor = self.arrow
+            peer._wndproc(555, w.WM_SETCURSOR, 555, 1)
+            self.api.SetCursor.assert_called_once_with(self.hand)
+
+    def test_global_match_does_not_imply_this_thread_owns_the_game_pointer(self):
+        # WM_SETCURSOR can run before the cursor switches input queues.
+        p = self.panel
+        for action in ('shop-routes', 'gear-0', 'open-book', 'dismiss', 'route-1'):
+            for native in (0x123456, self.hand, self.arrow, None):
+                with self.subTest(action=action, native=native):
+                    p._controls = {333: (action, (0, 0, 40, 40))}
+                    self.api.WindowFromPoint.return_value = 111
+                    self.flags, self.cursor = int(native is not None), native
+                    p.tick()
+                    local = [self.hand if native == self.arrow else self.arrow]
+                    self.api.GetCursor.side_effect = lambda: local[0]
+                    self.api.SetCursor.side_effect = lambda h: local.__setitem__(0, h)
+                    self.api.SetCursor.reset_mock()
+                    self.assertEqual(self.enter(), 1)
+                    self.assertEqual(local[0], native)
+                    self.api.SetCursor.assert_called_once_with(native)
+                    p.tick()
+                    self.api.SetCursor.assert_called_once_with(native)
+        self.api.ShowCursor.assert_not_called()
+
+    def test_transient_hide_on_shop_does_not_erase_game_cursor_for_badge(self):
+        from copy import copy
+        p, w = self.panel, self.win
+        badge = copy(p)
+        badge.hwnd = 777
+        badge._controls = {555: ('open-book', (0, 0, 76, 76))}
+        with patch.object(w, '_panels', [p, badge]):
+            native = self.cursor
+            p.tick()
+            self.flags, self.cursor = 0, None
+            self.assertEqual(self.enter(444), 1)
+            self.assertEqual(p._game_cursor, ((111, 7), native))
+            self.assertEqual(badge._game_cursor, p._game_cursor)
+            self.flags, self.cursor = 1, self.arrow
+            self.api.WindowFromPoint.return_value = 555
+            badge._wndproc(555, w.WM_SETCURSOR, 555, 1)
+            self.assertEqual(self.cursor, native)
+            # A real game hide is still authoritative.
+            self.api.WindowFromPoint.return_value = 111
+            self.flags, self.cursor = 0, None
+            p.tick()
+            self.assertEqual(badge._game_cursor, ((111, 7), None))
+            self.flags, self.cursor = 1, self.arrow
+            self.enter()
+            self.assertIsNone(self.cursor)
+            self.api.ShowCursor.assert_not_called()
+
+    def test_captured_shop_drag_does_not_override_another_window(self):
+        w, p = self.win, self.panel
+        p.tick()
+        self.enter()
+        p._wndproc(333, w.WM_LBUTTONDOWN, 0, 0)
+        self.api.WindowFromPoint.return_value = 777
+        self.cursor = self.arrow
+        self.api.SetCursor.reset_mock()
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        p._wndproc(333, w.WM_LBUTTONUP, 0, 0xffff0005)
+        self.assertFalse(p.take_actions())
+        self.api.SetCursor.assert_not_called()
+
+    def test_control_outside_game_bounds_invalidates_peers(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        with patch.object(w, '_panels', [p,peer]):
+            for point, flags in (((0,-1),1), ((-180,-1),0)):
+                self.api.WindowFromPoint.return_value = 111
+                self.cursor, self.flags, self.point = 999, 1, (-180,400)
+                p.tick()
+                self.assertEqual(peer._game_cursor, ((111,7),999))
+                self.cursor, self.flags, self.point = self.arrow, flags, point
+                self.enter()
+                self.assertIsNone(peer._game_cursor)
+                self.flags, self.point = 1, (-180,400)
+                self.enter()
+                self.api.SetCursor.assert_not_called()
+
+    def test_passive_artwork_does_not_erase_a_valid_native_pointer(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        p.tick()
+        native = self.cursor
+        peer = copy(p)
+        peer.hwnd = 777
+        peer.preserve_game_cursor = False
+        peer._game_cursor = None
+        peer._controls = {}
+        with patch.object(w, '_panels', [p, peer]):
+            for hit in (222, 777):
+                self.api.WindowFromPoint.return_value = hit
+                self.cursor = self.arrow
+                p.tick()
+                self.api.SetCursor.assert_not_called()
+                self.enter()
+                self.api.SetCursor.assert_called_once_with(native)
+                self.api.SetCursor.reset_mock()
+
+    def test_suppressed_or_missing_pointer_never_restored(self):
         self.assertEqual(self.enter(), 1)  # entered before any game sample
-        for flags, handle in ((0, 555), (2, 555), (1, None)):
+        for flags, handle in ((2, 555), (1, None)):
             self.api.WindowFromPoint.return_value = 111
             self.flags, self.cursor = 1, 888
             self.panel.tick()
@@ -696,7 +939,11 @@ class PlaybookHUDIntegration(unittest.TestCase):
         owner = SimpleNamespace(target_hwnd=111, target_rect=(0, 0, 1920, 1080), mon={}, log_path=None)
         state = {'heroId': 119, 'gameMode': 'KIWI', 'state': 'in_game'}
         self.assertTrue(hud.show(owner, 'tab', state, True, None))
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
+        hud.panel.actions.append('tab-next')
         hud.apply_settings(GamePreferences(tab_strip_enabled=False))
+        self.assertFalse(hud.panel.spots)
+        self.assertEqual(hud.route, 0)
         hud.prime_tab(owner)
         self.assertIsNone(hud._tab_frame)
         self.assertFalse(hud.panel.visible)
@@ -808,9 +1055,9 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertGreater(show(), base)
             cursor.return_value = None
             self.assertEqual(show(), base)
-            cursor.side_effect = AssertionError('Tab must be passive')
+            cursor.side_effect = AssertionError('Tab must not poll for hover')
             self.assertTrue(hud.show(owner, 'tab', state, False, None))
-            self.assertFalse(hud.panel.spots)
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_shop_actions_do_not_leak_into_tab_or_pick(self):
@@ -837,7 +1084,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         show('shop')
         self.assertEqual(hud.drawer, 'gear-0')
         show('tab')
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show('pick')
         self.assertEqual(hud.progress.main, 1)
 
@@ -866,7 +1113,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         self.assertEqual((hud.route,hud.followed,hud.progress.policy),(3,3,'follow'))
         hud.show(owner,'tab',state,False,None)
         self.assertEqual(hud.route,3)
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_jeweled_augments_are_independent_in_matching_ticks_and_starlight(self):
@@ -954,24 +1201,88 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertNotIn('next-match',hud.panel.spots)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
-    def test_tab_is_read_only_including_hover_keys_and_stale_actions(self):
+    def test_tab_ignores_hover_shift_paging_and_unrelated_actions(self):
         from playbook_overlay import PlaybookHUD
+
         hud = PlaybookHUD(self.fail)
-        owner = SimpleNamespace(target_hwnd=5,target_rect=(-1920,0,0,1080),mon={},log_path=None)
-        def show():
-            self.assertTrue(hud.show(owner,'tab',{'heroId':119},True,lambda key: 0x8000))
-            self.assertFalse(hud.panel.spots)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(-1920, 0, 0, 1080), mon={}, log_path=None)
+
+        def show(*keys):
+            self.assertTrue(hud.show(owner, 'tab', {'heroId': 119}, True,
+                                     lambda key: 0x8000 if key in keys else 0))
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
             self.assertIsNone(hud.hover_rect)
+
         with patch('playbook_overlay.cursor_local', side_effect=AssertionError('cursor read')):
             show()
-            base=hud.panel.image.tobytes()
-            hud.panel.actions.extend(('route-2','next','detail','dismiss','held-1048'))
+            base = hud.panel.image.tobytes()
+            show()  # A visible frame with no keys would arm ShiftPaging in pick or shop.
+            show(0x10, 0x27)
+            self.assertEqual(hud.route, 0)
+            show()
+            show(0x10, 0x25)
+            self.assertEqual(hud.route, 0)
+            hud.panel.actions.extend(('route-2', 'next', 'detail', 'dismiss', 'held-1048', 'policy-lock'))
             show()
             self.assertFalse(hud.expanded)
-            self.assertEqual(hud.route,0)
+            self.assertEqual((hud.route, hud.progress.policy), (0, 'auto'))
             self.assertFalse(hud.progress.held)
-            self.assertEqual(hud.panel.image.tobytes(),base)
-            self.assertEqual(hud.panel.uploads,1)
+            self.assertEqual(hud.panel.image.tobytes(), base)
+            self.assertEqual(hud.panel.uploads, 1)
+
+    @patch('playbook_overlay.Panel', RecordingPanel)
+    def test_tab_clicks_wrap_keep_lock_and_follow_across_scenes(self):
+        from playbook_overlay import PlaybookHUD
+
+        hud = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(-1920, 0, 0, 1080), mon={}, log_path=None)
+        state = {'heroId': 119}
+
+        def show(scene='tab'):
+            self.assertTrue(hud.show(owner, scene, state, False, None))
+            if scene == 'tab':
+                self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
+
+        show()
+        first = hud.panel.image.tobytes()
+        hud.panel.actions.append('tab-next')
+        show()
+        self.assertNotEqual(first, hud.panel.image.tobytes())
+        self.assertEqual((hud.route, hud.followed, hud.progress.main, hud.progress.policy), (1, 1, 1, 'follow'))
+        hud.hide()
+        hud.shop_anchor = (1310, 180, 1)
+        for scene in ('pick', 'book', 'shop', 'tab'):
+            with self.subTest(scene=scene):
+                show(scene)
+                self.assertEqual((hud.route, hud.followed, hud.progress.main), (1, 1, 1))
+                if scene != 'tab':
+                    self.assertTrue(TAB_ARROWS.isdisjoint(hud.panel.spots))
+
+        hud.progress.select(1, 'lock')
+        last = len(hud.progress.routes) - 1
+        for action, target in (('tab-prev', 0), ('tab-prev', last), ('tab-next', 0)):
+            hud.panel.actions.append(action)
+            show()
+            self.assertEqual((hud.route, hud.followed, hud.progress.main, hud.progress.policy),
+                             (target, target, target, 'lock'))
+
+    @patch('playbook_overlay.Panel', RecordingPanel)
+    def test_tab_completed_click_survives_immediate_release_once(self):
+        from playbook_overlay import PlaybookHUD
+
+        hud = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(0, 0, 1920, 1080), mon={}, log_path=None)
+        state = {'heroId': 119}
+        self.assertTrue(hud.show(owner, 'tab', state, False, None))
+        self.assertIn('tab-next', hud.panel.spots)
+        hud.panel.actions.append('tab-next')
+        hud.hide()  # Key up after mouse up, before the next Tab render.
+        self.assertFalse(hud.panel.spots)
+        self.assertEqual((hud.route, hud.followed, hud.progress.policy), (1, 1, 'follow'))
+        self.assertTrue(hud.show(owner, 'book', state, False, None))
+        self.assertEqual(hud.route, 1)
+        self.assertTrue(hud.show(owner, 'tab', state, False, None, visit=2))
+        self.assertEqual((hud.route, hud.progress.main), (1, 1))
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_manual_close_individual_plate_for_one_visit(self):
@@ -999,7 +1310,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         show(1)
         self.assertNotIn('dismiss-items',hud.panel.spots)
         show(1,'tab')
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show(1)
         self.assertNotIn('dismiss-items',hud.panel.spots)
         show(2)
@@ -1014,7 +1325,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
 
         def show(*keys,scene='pick'):
             self.assertTrue(hud.show(owner,scene,{'heroId':119},True,lambda k: 0x8000 if k in keys else 0))
-            self.assertEqual(set(hud.panel.spots),{'prev','next'} if scene=='pick' else set())
+            self.assertEqual(set(hud.panel.spots),{'prev','next'} if scene=='pick' else TAB_ARROWS)
 
         show()
         show(0x10,0x27)
@@ -1041,7 +1352,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         def step(*keys, enabled=True):
             self.assertFalse(hud.book.poll(hud,enabled,lambda k: 0x8000 if k in keys else 0,True))
             self.assertTrue(hud.show(owner,'tab',state,False,None))
-            self.assertFalse(hud.panel.spots)
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
             return hud.route
 
         self.assertEqual(step(0x27),0)
@@ -1206,7 +1517,7 @@ class SonaPlaybookRegression(unittest.TestCase):
             show('tab')
             expected, _ = render_tab_banner(*render.call_args.args[:6], paint='gold')
             self.assertEqual(hud.panel.image.tobytes(), expected.tobytes())
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show('book')
         self.assertTrue({'route-0', 'route-1'} <= hud.panel.spots.keys())
         self.assertFalse({'policy-auto', 'policy-follow', 'policy-lock'} & hud.panel.spots.keys())

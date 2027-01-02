@@ -12,6 +12,64 @@ import panel_tactical as ui
 
 
 class DraftAttachedTests(unittest.TestCase):
+    def test_recover_real_row_after_one_failed_grab_then_stop_sampling(self):
+        import overlay
+        from draft_bench_geometry import bench_slots
+        dock = object.__new__(overlay.Shower)
+        dock.draft_slot_layout = None
+        target = (7,(180,36,1716,900),'client')
+        expected = bench_slots(1536,864)
+        strip = Image.new('RGB',(1536,86),'#03131a')
+        draw = ImageDraw.Draw(strip)
+        for x,y,w,h in expected:
+            draw.line((x-4,y,x+w-5,y),fill='#424242')
+        grab = Mock(side_effect=[OSError('not ready'), SimpleNamespace(size=strip.size,rgb=strip.tobytes())])
+        dock.choice_capture = lambda: SimpleNamespace(grab=grab)
+        with patch.object(overlay.HEAVY_WORK,'allow',return_value=True):
+            self.assertEqual(dock._bench_layout(target,False,1),expected)
+            grab.assert_not_called()
+            self.assertEqual(dock._bench_layout(target,True,2),expected)
+            self.assertEqual(dock._bench_layout(target,True,2.12),expected)
+            restored = dock._bench_layout(target,True,2.19)
+            self.assertEqual(restored,tuple((x-4,y,w,h) for x,y,w,h in expected))
+            self.assertEqual(dock._bench_layout(target,True,8),restored)
+            self.assertEqual(grab.call_count,2)
+
+    def test_bad_grabs_are_bounded_and_never_sample_a_background_app(self):
+        import overlay
+        dock = object.__new__(overlay.Shower)
+        dock.draft_slot_layout = None
+        target = (99,(0,0,1024,768),'client')
+        grab = Mock(side_effect=OSError('not ready'))
+        dock.choice_capture = lambda: SimpleNamespace(grab=grab)
+        with patch.object(overlay.HEAVY_WORK,'allow',return_value=False):
+            self.assertFalse(dock._bench_layout(target,True,0))
+            grab.assert_not_called()
+        with patch.object(overlay.HEAVY_WORK,'allow',return_value=True):
+            for i in range(1,301):
+                self.assertFalse(dock._bench_layout(target,True,i/10))
+            self.assertEqual(grab.call_count,4)
+            dock._bench_layout(target,False,31)
+            self.assertEqual(grab.call_count,4)
+            dock._bench_layout(target,True,32)
+            self.assertEqual(grab.call_count,5)
+
+    def test_compact_client_routes_use_free_space_or_fit_inside(self):
+        import overlay
+        dock = object.__new__(overlay.Shower)
+        dock.draft_right = Mock(desired=True)
+        dock.panel = Mock()
+        dock.panel.mon = {'top':0,'left':0,'width':1280,'height':720}
+        for x, outside in ((120,True),(800,False)):
+            dock.refresh_draft_right((19,(x,40,x+480,310),'client'),{'selfChampionId':119})
+            im = dock.draft_right.show_image.call_args.args[0]
+            dx,dy = dock.draft_right.inline_anchor
+            self.assertEqual(dx>=480,outside)
+            self.assertGreaterEqual(dx,0)
+            self.assertLessEqual(x+dx+im.width,1280)
+            self.assertLessEqual(40+dy+im.height,720)
+            self.assertGreaterEqual(40+dy,0)
+
     def test_left_and_right_can_be_disabled_independently_without_hiding_bench(self):
         import overlay
         dock = object.__new__(overlay.Shower)
@@ -201,8 +259,8 @@ class DraftAttachedTests(unittest.TestCase):
                     top.show_decoration.assert_called_once()
                     alpha = top.show_decoration.call_args.args[0].getchannel('A')
                     left, upper = top.inline_anchor
-                    self.assertEqual(sum(alpha.getpixel((421-left+x,30-upper)) > 0 for x in range(6)), width)
-                    self.assertEqual(bool(alpha.crop((0,71-upper,alpha.width,alpha.height)).getbbox()), enabled)
+                    self.assertEqual(sum(alpha.getpixel((419-left+x,30-upper)) > 0 for x in range(6)), width)
+                    self.assertEqual(bool(alpha.crop((0,72-upper,alpha.width,alpha.height)).getbbox()), enabled)
             rail.assert_called_once()
             dock.draft_right.show_image.assert_called_once()
             dock.panel.hide.assert_not_called()
@@ -230,13 +288,87 @@ class DraftAttachedTests(unittest.TestCase):
                    if args.args[3] in ('55.4%', '第 17 / 173 位', '第', 17)]
         self.assertEqual(matched, ['#62ff82']*5)
 
+    def test_small_bench_checks_timer_and_only_logs_anonymous_changes(self):
+        import overlay
+        from draft_bench_geometry import bench_slots
+        dock = object.__new__(overlay.Shower)
+        dock.mode, dock.visit, dock.dismissed_views = 'draft', 1, {}
+        dock.frame_target = (8, (320, 0, 1344, 576), 'client')
+        dock.panel = Mock(view_kind='draft', target_hwnd=8, desired=True)
+        dock.panel.mon = {'left': 0, 'top': 0, 'width': 1920, 'height': 1080}
+        dock.draft_event = {'draft': {'selfChampionId': 119, 'bench': [40, 16], 'team': []}}
+        dock.draft_panel = dock.draft_layout = dock.draft_slot_layout = None
+        dock.draft_art = dock.draft_painted = None
+        dock.content_scale = lambda *unused: .8
+        dock.refresh_draft_right = Mock()
+        dock.paint_panel = Mock()
+        dock.choice_capture = Mock()
+        dock.settings = overlay.GamePreferences(draft_rank_frame=True, draft_team_enabled=False)
+        top = Mock(desired=True, visible=True, **{'show_decoration.return_value': True})
+        strip = Image.new('RGB', (1024,58), '#010101')
+        stats = {'rank': 173, 'total': 173, 'games': 123, 'wr': .4}
+        with (patch.object(overlay, 'foreground', return_value=8),
+              patch.object(overlay, 'Panel', return_value=top),
+              patch.object(overlay, 'HEAVY_WORK', Mock(**{'allow.return_value': True})),
+              patch.object(overlay, '_capture_rgb', return_value=strip),
+              patch.object(overlay, 'log') as report,
+              patch.object(draft, 'hero_stats', return_value=stats),
+              patch.object(draft, 'render_rail', return_value=Image.new('RGBA',(288,576))) as rail):
+            dock.refresh_draft()
+            dock.refresh_draft(force=True)
+            report.assert_called_once_with('draft-bench size=1024x576 count=2 status=ok')
+            self.assertEqual(top.show_decoration.call_count, 2)
+            self.assertTrue(dock.draft_frames)
+            top.show_decoration.return_value = False
+            dock.refresh_draft(force=True)
+            report.assert_called_with('draft-bench size=1024x576 count=2 status=hidden')
+            top.show_decoration.return_value = True
+            dock.refresh_draft()
+            report.assert_called_with('draft-bench size=1024x576 count=2 status=ok')
+
+            # The measured row ends too close to the timer. Never fall back to
+            # guessed coordinates when we measured an actual collision.
+            dock.draft_slot_layout = None
+            dock.settings = overlay.GamePreferences(draft_rank_frame=True)
+            for x,_,w,_ in bench_slots(1024,576):
+                ImageDraw.Draw(strip).line((x,10,x+w-1,10), fill='#444444')
+            dock.refresh_draft()
+            report.assert_called_with('draft-bench size=1024x576 count=2 status=unsafe')
+            self.assertIsNone(dock.draft_frames)
+            self.assertEqual(rail.call_args.kwargs['bench_fallback'], (40,16))
+            top.hide.assert_called_once()
+            dock.settings = overlay.GamePreferences(draft_rank_enabled=False)
+            dock.refresh_draft()
+            report.assert_called_with('draft-bench size=1024x576 count=2 status=disabled')
+            dock.draft_event['draft']['bench'] = []
+            dock.refresh_draft()
+            report.assert_called_with('draft-bench size=1024x576 count=0 status=none')
+
+    def test_small_corner_labels_stay_clear_of_timer_and_neighbouring_slots(self):
+        from draft_bench_geometry import bench_slots
+        def stats(rank):
+            return {'rank': rank, 'total': 173, 'games': 300, 'wr': .51}
+        with patch.object(draft,'hero_stats',side_effect=stats):
+            for w,h in ((1024,576),(1060,596),(1152,648),(1226,692),(1280,720)):
+                frames = bench_slots(w,h)
+                for enabled, width in ((True,5),(False,5),(True,0)):
+                    with self.subTest(size=(w,h), rank=enabled, border=width):
+                        image, (l,t) = draft.render_bench((1,10,99,100,173)*2, frames, None, h,
+                                                           rank_enabled=enabled, frame_width=width)
+                        alpha = image.getchannel('A')
+                        self.assertLessEqual(t+alpha.getbbox()[3], h*82//861-2)
+                        for x,y,a,b in frames:
+                            self.assertEqual(bool(alpha.getpixel((x-l,y-t))), bool(width))
+                            ink = alpha.crop((x-l-3,y-t+b,x-l+a,y-t+b+5))
+                            self.assertEqual(bool(ink.getbbox()), enabled)
+
     def test_layout_fits_before_native_timer_at_supported_scales(self):
         for frames,height in [(((421,11,60,60),),861),(((353,9,50,50),),720)]:
             with self.subTest(height=height):
                 self.assertTrue(draft.bench_can_attach(frames,height))
                 image,(_,top) = draft.render_bench((34,),frames,None,height)
                 self.assertLessEqual(top+image.height,height*82//861)
-        self.assertFalse(draft.bench_can_attach(((315,8,45,45),),620))
+        self.assertFalse(draft.bench_can_attach(((315,10,45,45),),620))
 
     def test_rail_has_five_rows_and_rune_reference_without_a_route(self):
         own = {'wr': .542, 'name': '娑娜', 'rank': 10, 'total': 173}
@@ -398,7 +530,7 @@ class DraftAttachedTests(unittest.TestCase):
         # The portrait interiors are completely obscured by the native cooldown.
         grab = Mock(return_value=SimpleNamespace(size=strip.size,rgb=strip.tobytes()))
         dock.choice_capture = lambda: SimpleNamespace(grab=grab)
-        frames=((421,11,60,60),(491,11,60,60))
+        frames=((419,12,60,60),(489,12,60,60))
         with (patch.object(overlay,'foreground_target',return_value=(8,(430,0,1957,861),'client')) as target,
               patch.object(overlay.HEAVY_WORK,'allow',return_value=True),
               patch.object(draft, 'hero_stats', side_effect=lambda hero: {'wr': {40:.58,16:.51,12:.63}[hero]}),
@@ -424,12 +556,15 @@ class DraftAttachedTests(unittest.TestCase):
             dock.draft_panel.hide.assert_not_called()
             target.return_value=(8,(8,0,1535,861),'client')
             dock.refresh_draft(force=True)
-            self.assertIsNone(dock.panel.inline_anchor)
+            self.assertEqual(dock.draft_rail_slot,'ranks')
+            self.assertIsNone(dock.panel.inline_anchor)  # team is empty, no stale data to show
             self.assertEqual(dock.draft_frames,frames)
             grab.assert_called_once()
             target.return_value=(8,(8,0,1535,1000),'client')
             dock.refresh_draft(force=True)
-            self.assertEqual(rail.call_args.kwargs['bench_fallback'],(12,40))
+            self.assertEqual(dock.draft_rail_slot,'ranks')
+            self.assertFalse(dock.draft_frames)
+            self.assertEqual(rail.call_args.kwargs['bench_fallback'],())
 
 
 if __name__ == '__main__':

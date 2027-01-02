@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import data_snapshot
+from data_integrity import load_source
 from playbook_equipment import from_snapshot
 from route_progress import SWAPS, held_rate
 from runtime_paths import PROBE
@@ -45,12 +46,18 @@ def _read(path):
         return {}
 
 
+class _LibraryIndex(dict):
+    """Tie the replacement marker to the same read and cache lifetime as the routes."""
+    __slots__ = ('replacement_marker',)
+
+
 @lru_cache(maxsize=1)
 def _library():
     library = _read(ROOT / 'data/hero-playbooks.json')
+    by_alias = _LibraryIndex()
+    by_alias.replacement_marker = library.get('supersededGuideSourceSha256')
     if library.get('schema') != 'hextech-playbooks/v1':
-        return {}, {}
-    by_alias = {}
+        return by_alias, {}
     for cid, hero in (library.get('heroes') or {}).items():
         if not cid.isdecimal() or not isinstance(hero, dict) or not isinstance(hero.get('routes'), list):
             continue
@@ -145,7 +152,7 @@ class _PersonalStore:
                 info = self.path.stat()
                 stamp = (self.path, info.st_mtime_ns, info.st_size, info.st_ino)
                 if stamp != self.stamp or force:
-                    self.rows = _personal_rows(json.loads(self.path.read_text(encoding='utf-8-sig')))
+                    self.rows = _personal_rows(load_source(self.path.read_text(encoding='utf-8-sig')))
                     self.stamp = stamp
             except (OSError, ValueError, RecursionError):
                 # A removed, unreadable or incomplete profile may never show an old selection.
@@ -442,10 +449,9 @@ def visible_routes(cid, rows, credits, snapshot, *, limit=MAX_ROUTES):
     return _with_fallback(authors, stats, limit)
 
 
-@lru_cache(maxsize=1)
-def _superseded_attachment(book):
+def _superseded_attachment(index):
     """An offline guide revision can replace a specific, already cached attachment."""
-    value = _read(book).get('supersededGuideSourceSha256')
+    value = getattr(index, 'replacement_marker', None)
     return value if isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) else None
 
 
@@ -461,7 +467,7 @@ def published_source(cid, snapshot):
     # update cache. Keep its statistics, and allow every newer guide source.
     if reviewed is None:
         return rows, credits
-    retired = _superseded_attachment(ROOT / 'data/hero-playbooks.json')
+    retired = _superseded_attachment(index)
     library = reviewed.get('librarySha256') or snapshot.get('_legacyGuideLibrarySha256')
     if retired and (reviewed.get('sourceSha256') == retired
                     or (library and library == _REBOUND_LIBRARIES.get(retired))):

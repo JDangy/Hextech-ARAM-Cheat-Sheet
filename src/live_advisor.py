@@ -8,11 +8,20 @@
 规则: 经原生卡框确认的精确三卡立即输出；模糊匹配两帧投票，缺卡最多等三帧后保留空位;
 之后只有候选变化 (刷新卡牌, 或之前漏读的卡位读到了) 才再给一次。窗口关闭后清空。
 """
-import sys, os, json, time, ssl, argparse, subprocess, urllib.request
+import sys, os, json, time, argparse, subprocess
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from pathlib import Path
 from contextlib import closing, suppress
-from perf_runtime import Metrics
-METRICS=Metrics('advisor')
+from perf_runtime import loop_progress, HEAVY_WORK, Metrics
+
+
+@cache
+def _metrics():
+    # The HUD only imports paths. Register the exit flush when advisor work starts.
+    return Metrics('advisor')
+
 
 for _s in (sys.stdout, sys.stderr):      # pythonw 下 stdout 是 None, 不能直接 reconfigure
     if _s is not None:
@@ -24,30 +33,33 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MVP = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from popup_state import PopupStateMachine, OPEN
+from scan_gate import NODES
 from window_vote import split_popups, slot_votes, observed_slots
+from overlay_policy import JsonTail, DisplayPolicy
+from event_journal import EventJournal, progress
+import live_feed
 
-from runtime_paths import OUT as _OUT, node_executable
+from runtime_paths import OUT as _OUT, PROBE, node_executable
 OUT = str(_OUT)
 LOG, ADVICE, STOP = OUT + '/slot-log.jsonl', OUT + '/advice.jsonl', OUT + '/STOP'
-CTX = ssl._create_unverified_context()
 
 
-def hero_from_live(live, heroes):
-    """从 2999 的 allgamedata 找到本人英雄的 id; 找不到返回 (None, None)。
-    先用 rawChampionName 末段 (英文别名) 对 heroes[].alias, 再用中文名对 heroes[].name。"""
+def _hero_lookup(heroes):
+    return live_feed.champion_index(heroes)
+
+
+def hero_from_live(live, heroes, *, indexed=False):
+    """Prefer a validated ID from the unique local row. Older feeds only have names."""
     try:
         me_id = live['activePlayer']['riotId']
-        me = next(p for p in live['allPlayers'] if p['riotId'] == me_id)
-    except (KeyError, StopIteration, TypeError):
+        if not me_id:
+            return None, None
+        me, = (p for p in live['allPlayers'] if p.get('riotId') == me_id)
+    except (KeyError, ValueError, TypeError, AttributeError):
         return None, None
-    alias = (me.get('rawChampionName') or '').split('_')[-1].lower()
-    for h in heroes:
-        if alias and h.get('alias', '').lower() == alias:
-            return h['id'], h['name']
-    for h in heroes:
-        if h['name'] == me.get('championName'):
-            return h['id'], h['name']
-    return None, me.get('championName')
+    index = heroes if indexed else _hero_lookup(heroes)
+    match = live_feed.resolve_champion(me, index)
+    return match or (None, me.get('championName'))
 
 
 class Advisor:
@@ -124,20 +136,158 @@ class Advisor:
         return self.advise_fn({'gt':row['gt'],'lv':row.get('lv'),'slots':[[name] if name else [] for name in key],'capturedAt':row.get('captured_at',row['t'])})
 
 
-def fetch_live():
-    try:
-        with urllib.request.urlopen('https://127.0.0.1:2999/liveclientdata/allgamedata', context=CTX, timeout=2) as r:
-            return json.loads(r.read().decode('utf-8'))
-    except Exception:
+def fetch_player(*args, **kwargs):
+    # Only standalone callers use 2999. The HUD also imports this module for paths.
+    from game_states import fetch_player as read_player
+    return read_player(*args, **kwargs)
+
+
+def fetch_live(session=None, recovery=None):
+    if live_feed.managed():
+        return live_feed.advisor_state(session, recovery)
+    return fetch_player()[0]
+
+
+def _offer_player(live):
+    """Keep only the local hero identity and fields consumed by held.js."""
+    from game_states import _local_player  # Standalone only, same unique match as fetch_player.
+    player = _local_player(live)
+    if player is None:
         return None
+    riot_id = live['activePlayer'].get('riotId') or 'local'
+    own = {k:player[k] for k in ('championId', 'championName', 'rawChampionName', 'summonerSpells') if k in player}
+    own['riotId'] = riot_id
+    return {'activePlayer':{'riotId':riot_id}, 'allPlayers':[own]}
+
+
+class MissingHero(Exception):
+    pass
+
+
+class RecommendationIssue:
+    """Signal repeated operational failure only. Never persist player data or a hand."""
+    def __init__(self, output, metrics, enabled=True):
+        self.path = Path(output).with_name('advisor-issue.json')
+        self.metrics = metrics
+        self.enabled = enabled
+        self.scope = None
+        self.kind = None
+        self.n = 0
+        self.written = False
+        self.last_time = None
+
+    @staticmethod
+    def hand(row):
+        return row.get('liveSession'), row.get('liveRecovery'), row.get('offerId')
+
+    def observe(self, row):
+        if self.kind is not None and self.scope != self.hand(row):
+            self.clear()
+        elif self.kind is None and self.written and time.monotonic() - self.saved_at < 7.:
+            # An earlier unlink may have hit a sharing violation. The same
+            # hand is now deduplicated, so there may be no second delivery.
+            self.clear()
+
+    def failed(self, kind, row):
+        self.observe(row)
+        self.scope = self.hand(row)
+        if not self.enabled:
+            return
+        self.metrics.count('advice_issue_' + kind)
+        now = time.monotonic()
+        if self.kind != kind or self.last_time is None or now-self.last_time > 7.:
+            self.kind, self.n = kind, 0
+        self.n += 1
+        self.last_time = now
+        if self.n == 1:
+            progress('推荐暂未送达，等待当前牌面重试，原因=' + kind)
+            return
+        if self.written and self.saved_kind == kind and now-self.saved_at < 2.:
+            return
+        try:
+            tmp = self.path.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(dict(pid=os.getpid(), wall=time.time(), kind=kind)), encoding='ascii')
+            os.replace(tmp, self.path)
+            self.written = True
+            self.saved_at, self.saved_kind = now, kind
+        except OSError:
+            self.metrics.count('advice_issue_record_failed')
+
+    def clear(self, delivered=False):
+        if self.kind is not None and delivered:
+            self.metrics.count('advice_issue_recovered')
+            progress('推荐结果已重新送达')
+        self.kind, self.n, self.scope = None, 0, None
+        if self.written:
+            try:
+                self.path.unlink(missing_ok=True)
+                self.written = False
+            except OSError:
+                self.metrics.count('advice_issue_clear_failed')
+
+
+def _checked_reply(response):
+    if (not isinstance(response, dict) or 'error' in response
+            or not isinstance(response.get('candidates'), list)
+            or not all(isinstance(item, dict) for item in response['candidates'])):
+        raise ValueError('Invalid offer response')
+    return response
+
+
+def _matches_offer(response, slots):
+    """pipeline.js preserves visible order, including unidentified titles."""
+    cards = response['candidates']
+    names = [card.get('name') for card in cards]
+    if names and names != [slot[0] for slot in slots if slot]:
+        return False
+    if response.get('pick') is not None and response['pick'] not in names:
+        return False
+    stats = response.get('winrate')
+    if stats is None:
+        return True
+    if not isinstance(stats, dict) or not isinstance(stats.get('rows'), list):
+        return False
+    # advise.js excludes unresolved IDs before calling winrate.compare.
+    ids = []
+    for card in cards:
+        if not card.get('id'):
+            continue
+        if len(ids) == len(stats['rows']):
+            return False
+        row = stats['rows'][len(ids)]
+        # The panel indexes by title, so a matching ID alone is insufficient.
+        if (not isinstance(row, dict) or row.get('id') != card['id']
+                or row.get('name', card['name']) != card['name']):
+            return False
+        ids.append(card['id'])
+    best = stats.get('bestIds', [])
+    return (len(ids) == len(stats['rows'])
+            and (stats.get('best') is None or stats['best'] in ids)
+            and isinstance(best, list) and all(item in ids for item in best))
 
 
 class OfferWorker:
-    """A single synchronous request at a time, with a bounded pipe round trip."""
+    """One read-only statistics process per match and snapshot. Never reuse results."""
     def __init__(self):
         self.process = self.executor = self.key = None
+        self._locked_source, self._probe_at = None, 0.
+
+    def retry_if_unlocked(self, now):
+        # Only the selector that actually observed a transient I/O error
+        # can request this probe. No polling or hashing on the healthy path.
+        if self._locked_source is None or now < self._probe_at:
+            return False
+        self._probe_at = now + 2.
+        try:
+            with self._locked_source.open('rb') as source:
+                source.read(1)
+        except OSError:
+            return False
+        self.close()
+        return True
 
     def close(self):
+        self._locked_source, self._probe_at = None, 0.
         proc = self.process
         if proc is None:
             return
@@ -156,64 +306,168 @@ class OfferWorker:
     def _exchange(proc, payload):
         proc.stdin.write(payload + b'\n')
         proc.stdin.flush()
-        response = json.loads(proc.stdout.readline())
-        if not isinstance(response, dict) or 'candidates' not in response:
-            raise ValueError('Invalid offer response')
-        return response
+        return _checked_reply(json.loads(proc.stdout.readline()))
 
     def query(self, key, payload):
         try:
             return self._query(key, payload)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except TimeoutError:
+            # A full exchange deadline already elapsed. Do not submit the
+            # same hand a second time while newer observations wait behind it.
             self.close()
-            METRICS.count('recommendation_worker_retry')
+            _metrics().count('recommendation_worker_timeout')
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+            self.close()
+            _metrics().count('recommendation_worker_retry')
             return None
 
-    def _query(self, key, payload):
+    def prepare(self, key):
+        # Node loads the tables before reading stdin. No synthetic offer or
+        # player data is needed to start the load in parallel with the game.
         if self.key != key or self.process is None or self.process.poll() is not None:
             self.close()
-            self.process = subprocess.Popen(
-                [node_executable(), os.path.join(MVP, 'advise.js'), '--offer'],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW)
+            with _metrics().span('recommendation_spawn'):
+                self.process = subprocess.Popen(
+                    [node_executable(), '--optimize-for-size', os.path.join(MVP, 'advise.js'),
+                     '--offer', '--watch-snapshot'],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
             self.key = key
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='advisor-pipe')
-        return self.executor.submit(self._exchange, self.process, payload).result(timeout=2.)
+
+    def _query(self, key, payload):
+        self.prepare(key)
+        with _metrics().span('recommendation_exchange'):
+            response = self.executor.submit(self._exchange, self.process, payload).result(timeout=2.)
+        blocked = response.pop('_retrySnapshot', None)
+        if isinstance(blocked, str) and self._locked_source is None:
+            path = Path(blocked)
+            if '..' not in path.parts and path.is_relative_to(PROBE / 'data-updates-v2'):
+                self._locked_source = path
+                # A lock during speculative warmup may already have gone.
+                # Reuse the existing single-query fallback in that case.
+                if self.retry_if_unlocked(time.monotonic()):
+                    return None
+        return response
 
 
-def make_advise_fn(worker=None):
-    with open(os.path.join(MVP, 'data', 'mvp-data.json'), encoding='utf-8') as source:
-        heroes = json.load(source)['heroes']
+def _bundled_hero_index():
+    # The state reader and advisor ship the same alias/name pairs. Avoid
+    # decoding the recommendations, runes and creators just to find a hero.
+    for filename in ('champion-names.json', 'mvp-data.json'):
+        try:
+            with open(os.path.join(MVP, 'data', filename), encoding='utf-8') as source:
+                table = json.load(source)
+            if isinstance(table.get('heroes'), list):
+                return _hero_lookup(table['heroes'])
+            if not table or any(type(row.get('id')) is not int or not isinstance(row.get('zh'), str)
+                                or not row['zh'] for row in table.values()):
+                raise ValueError('invalid hero index')
+            return _hero_lookup({'id': row['id'], 'name': row['zh'], 'alias': alias}
+                                for alias, row in table.items())
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            if filename == 'mvp-data.json':
+                raise
+
+
+def make_advise_fn(worker=None, *, require_offers=False):
+    heroes = _bundled_hero_index()
     cache = {}
+    resource_revision, resource_index = None, _hero_lookup(())
+
+    def updated_hero(live, cid=None):
+        # The bundled index is the fast path. Only a missing champion needs
+        # the validated v2 catalog. Keep just the hero names between offers.
+        import data_snapshot
+        nonlocal resource_revision, resource_index
+        try:
+            revision, entries = data_snapshot.worker_catalog('heroes', resource_revision)
+            if revision != resource_revision:
+                resource_index = _hero_lookup(
+                    dict(id=int(key), name=hero['name'], alias=hero.get('alias') or key)
+                    for key, hero in (entries or {}).items())
+                resource_revision = revision
+            if cid:
+                return resource_index.by_id.get(cid, (None, None))
+            return hero_from_live(live, resource_index, indexed=True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return None, None
 
     def advise(req):
         scope = req.get('offerScope')
         if scope != cache.get('scope'):
             cache.clear()
             cache['scope'] = scope
-        live = fetch_live()
-        if live is not None:
-            cache['live'] = live
-        live = cache.get('live')
-        hero_id, hero_name = hero_from_live(live, heroes) if live else (None, None)
+        if live_feed.managed():
+            # advisor_state accepts an omitted generation for legacy readers.
+            # A live offer must identify the exact pre/post-outage generation.
+            if require_offers and scope and type(req.get('liveRecovery')) is not int:
+                return None
+            with _metrics().span('recommendation_shared_live'):
+                live = fetch_live(req.get('liveSession'), req.get('liveRecovery'))
+            if live is None:
+                return None
+        else:
+            with _metrics().span('recommendation_live'):
+                live = fetch_live()
+            if live is not None:
+                cache['live'] = _offer_player(live)
+            live = cache.get('live')
+        # advisor_state already narrowed the managed frame to one local
+        # player. An ID from an updated catalog must never fall back to a
+        # different bundled champion just because a display name matches.
+        rows = (live or {}).get('allPlayers') or ()
+        trusted = (live_feed.champion_id(rows[0].get('championId'))
+                   if live_feed.managed() and len(rows) == 1 and
+                   rows[0].get('riotId') == (live.get('activePlayer') or {}).get('riotId') == 'local'
+                   else None)
+        if trusted:
+            hero_id, hero_name = heroes.by_id.get(trusted) or updated_hero(live, trusted)
+        else:
+            hero_id, hero_name = hero_from_live(live, heroes, indexed=True) if live else (None, None)
+            if require_offers and scope and live and hero_id is None:
+                hero_id, hero_name = updated_hero(live)
+        if require_offers and scope and live_feed.managed() and hero_id is None:
+            raise MissingHero('Missing hero in snapshot')
         inp = {'heroId': hero_id, 'slots': req['slots'], 'liveData': live,
                'riotId': live['activePlayer']['riotId'] if live else None}
         # CREATE_NO_WINDOW: 后台没有控制台时, 子进程否则会弹出一个控制台窗口并抢走焦点
-        with METRICS.span('recommendation_node'):
+        with _metrics().span('recommendation_node'):
             payload = json.dumps(inp, ensure_ascii=False).encode('utf8')
-            res = worker.query((scope, hero_id), payload) if worker and scope else None
+            # Only immutable tables survive a change of offer. The full scope
+            # (including offer id) still invalidates the live player fallback.
+            res = worker.query(scope[1:], payload) if worker and scope else None
             if res is None:
+                if worker and scope and (os.path.exists(STOP) or (live_feed.managed()
+                        and not fetch_live(req.get('liveSession'), req.get('liveRecovery')))):
+                    return None
+                # Live observations repeat on the next heartbeat. A stalled
+                # one-shot fallback must not block a new hand for 20 seconds.
                 p = subprocess.run([node_executable(), os.path.join(MVP, 'advise.js')],
                                    input=payload, creationflags=subprocess.CREATE_NO_WINDOW,
-                                   capture_output=True, timeout=20)
+                                   capture_output=True, timeout=2. if worker and scope else 20)
                 if p.returncode != 0:
+                    if scope and worker:
+                        raise subprocess.CalledProcessError(p.returncode, 'advise.js')
                     return {'gt': req['gt'], 'lv': req['lv'],
                             'error': p.stderr.decode('utf8', errors='replace').strip()[-300:]}
                 res = json.loads(p.stdout)
+                if not isinstance(res, dict) or (require_offers and scope):
+                    res = _checked_reply(res)
+        # The worker can finish after a mode change, outage or new match.
+        if live_feed.managed() and not fetch_live(req.get('liveSession'), req.get('liveRecovery')):
+            return None
+        if require_offers and scope and not _matches_offer(res, req['slots']):
+            # A misaligned pipe can keep returning the preceding request.
+            # Retire it and retry only the next current observation.
+            if worker:
+                worker.close()
+            raise ValueError('Reply does not match the visible offer')
         res.update({'gt':req['gt'],'lv':req['lv'],'hero':hero_name,'heroId':hero_id,'slots':req['slots'],
                     'capturedAt':req.get('capturedAt'),'advisedAt':round(time.time(),3)})
         if isinstance(req.get('capturedAt'),(int,float)) and time.time()>=req['capturedAt']:
-            METRICS.record('capture_to_advice',time.time()-req['capturedAt'])
+            _metrics().record('capture_to_advice',time.time()-req['capturedAt'])
         return res
 
     return advise
@@ -372,12 +626,18 @@ class ObservedOffers:
         self.advise = advise
         self.on_close = on_close
         self.scope = None
+        self.session = None
+        self.recovery = None
+        self.last_seen_at = self.last_reply_at = None
         self.last = None
+        self._empty_reply = False
 
     def reset(self):
         if self.on_close:
             self.on_close()
-        self.last = self.scope = None
+        self.last = self.scope = self.session = self.recovery = None
+        self.last_seen_at = self.last_reply_at = None
+        self._empty_reply = False
 
     def feed(self, row, revision=None):
         offer = row.get('offerId')
@@ -386,13 +646,28 @@ class ObservedOffers:
             self.reset()
             return None
         scope = (offer, row.get('champion'), revision)
-        if scope != self.scope:
+        if scope != self.scope or row.get('liveSession') != self.session:
             self.reset()
             self.scope = scope
+            self.session = row.get('liveSession')
+        if self.recovery != row.get('liveRecovery'):
+            self.recovery = row.get('liveRecovery')
+            self.last = None
+        # An open window keeps its rows indefinitely while heartbeats arrive.
+        # After a long interruption the panel has discarded those rows. A
+        # matching title alone is no longer proof that the panel has a reply.
+        t = row['t']
+        if (self.last is not None and t - self.last_seen_at > DisplayPolicy.OBSERVATION_TTL
+                and t - self.last_reply_at > DisplayPolicy.PICK_TTL):
+            self.last = None
+        self.last_seen_at = t
         if not offer or len(slots) not in (3, 4) or not any(slots):
             return None
         names = tuple(tuple(slot) for slot in slots)
-        if self.last is not None:
+        # A managed full hand should include names even for unknown cards.
+        # An empty legacy answer can be shown, with one later retry here.
+        retry_empty = self._empty_reply and names == self.last and t > self.last_reply_at
+        if self.last is not None and not retry_empty:
             # A tooltip only removes identities. The existing rows can be
             # masked and later restored without another statistics lookup.
             if (len(names) == len(self.last)
@@ -401,12 +676,28 @@ class ObservedOffers:
         stamp = row.get('captured_at', row['t'])
         result = self.advise({
             'gt': row['gt'], 'lv': row.get('lv'), 'slots': slots, 'capturedAt': stamp, 'offerScope': scope,
+            'liveSession': row.get('liveSession'),
+            'liveRecovery': row.get('liveRecovery'),
         })
         if not result or 'error' in result or result.get('heroId') is None:
             return None
+        empty = (result.get('candidates') == [] and all(names)
+                 and bool(self.session) and type(self.recovery) is int)
+        self._empty_reply = empty and not retry_empty
+        if empty and retry_empty:
+            return None
         self.last = names
-        return dict(result, offerId=offer, slots=slots, capturedAt=stamp,
-                    headliner=row.get('headliner'), choiceReason=row.get('choiceReason'))
+        self.last_reply_at = t
+        # The detector owns the live identity. Do not take it from a
+        # cached calculation or invent identifiers for standalone replays.
+        reply = dict(result, offerId=offer, slots=slots, capturedAt=stamp,
+                     headliner=row.get('headliner'), choiceReason=row.get('choiceReason'))
+        for key in ('liveSession', 'liveRecovery'):
+            if key in row:
+                reply[key] = row[key]
+            else:
+                reply.pop(key, None)
+        return reply
 
 
 class CompleteLineReader:
@@ -457,99 +748,445 @@ class CompleteLineReader:
         return records
 
 
+def stats_revision():
+    # This key only evicts the worker. The worker itself selects and validates
+    # its immutable tables in data-snapshot.js, including cache fallback. Avoid
+    # parsing every hero and checking every icon a second time in this process.
+    folder = PROBE / 'data-updates-v2'
+    def stamp(path):
+        try:
+            stat = path.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino
+        except OSError:
+            return None
+    try:
+        reviews = tuple(sorted((file.name, stamp(file)) for file in
+                               (folder / 'period-reviews').glob('*.json')))
+    except OSError:
+        reviews = ()
+    return (stamp(folder / 'active.json'), stamp(folder / 'previous.json'),
+            stamp(Path(MVP) / 'data' / 'previous-period.json'), reviews)
+
+
+class MatchAdvisor:
+    """Use the existing detector feed to keep the calculator hot around offers."""
+    IDLE_GRACE = 10.  # Let an interrupted hand come back without reloading.
+    PREFETCH_RETRY = 6.  # At most one background attempt per heartbeat.
+    SILENCE_LIMIT = 75.  # Detector heartbeats are normally five seconds apart.
+
+    def __init__(self, worker, advise):
+        self.worker = worker
+        self.initial_warm = True
+        self.offers = ObservedOffers(advise)
+        self.pending_warm = None
+        self.last_seen = None
+        self.retire_at = None
+        self.served_level = None
+        self.retry_at = 0.
+
+    def end(self):
+        self.initial_warm = False
+        self.pending_warm = None
+        self.offers.reset()
+        self.worker.close()
+        self.last_seen = self.retire_at = self.served_level = None
+        self.retry_at = 0.
+
+    def idle(self, now):
+        if self.worker.process is None:
+            return
+        expired = self.retire_at is not None and now >= self.retire_at
+        if (expired or self.last_seen is None or now - self.last_seen >= self.SILENCE_LIMIT
+                or not HEAVY_WORK.allow()):
+            self.worker.close()
+            self.retire_at = None
+            self.retry_at = now + self.PREFETCH_RETRY
+            _metrics().count('recommendation_idle_release' if expired else 'recommendation_guard_release')
+
+    def _between_offers(self, row, now):
+        # Only a fresh, level-bearing detector heartbeat with the page closed
+        # can retire the calculator. Unknown/covered pages never infer a pick.
+        level = row.get('lv')
+        if (type(level) is not int or level < 1 or row.get('page_visible') is not False
+                or self.offers.scope is not None):
+            return
+        upcoming = level + 1 in NODES or (level in NODES and level != self.served_level)
+        if not upcoming:
+            if level >= min(NODES) and self.worker.process is not None and self.retire_at is None:
+                self.retire_at = now + self.IDLE_GRACE
+            return
+        self.retire_at = None
+        # Never fetch game data here. This loads immutable tables only, before
+        # a regular hand or after a pressure eviction. Actual cards always win.
+        hero = row.get('champion')
+        if (self.worker.process is not None or now < self.retry_at or not hero
+                or self.pending_warm or not HEAVY_WORK.allow() or HEAVY_WORK.trim_idle):
+            return
+        self.retry_at = now + self.PREFETCH_RETRY
+        try:
+            self.worker.prepare((hero, stats_revision()))
+            _metrics().count('recommendation_level_prepare')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            self.worker.close()
+            _metrics().count('recommendation_prepare_failed')
+
+    def observe(self, row, now, *, replay=False):
+        event = row.get('event')
+        if row.get('gameMode') not in (None, 'KIWI'):
+            self.end()
+            return
+        if event == 'game_ready':
+            if replay or row.get('gameMode') != 'KIWI':
+                return
+            self.end()
+            if row.get('warmOnClock') and row.get('gt') == 0 and row.get('champion'):
+                self.pending_warm = row['warmOnClock'], row['champion']
+                self.last_seen = now
+                return
+        elif event == 'warm_request':
+            # A late startup message must not reset or reopen an active hand.
+            session = row.get('liveSession')
+            if replay or row.get('gameMode') != 'KIWI' or not session or not row.get('champion'):
+                return
+            if self.pending_warm != (session, row['champion']):
+                # A freshly restarted reader may have missed game_ready.
+                if not self.initial_warm or not live_feed.managed():
+                    return
+                frame = live_feed.detector_state()
+                if (not frame or frame.get('gameMode') != 'KIWI' or frame.get('liveSession') != session
+                        or frame.get('champion') != row['champion']
+                        or ((frame.get('gt') or 0) < 1 and (frame.get('lv') or 1) <= 1)):
+                    return
+            self.initial_warm = False
+            self.pending_warm = None
+            if self.worker.process is not None:
+                return
+        elif event == 'choice_observation':
+            self.initial_warm = False
+            if row.get('state') == OPEN:
+                self.pending_warm = None
+        else:
+            if row.get('gameMode') == 'KIWI':
+                self.last_seen = now
+                if event is None and not replay:
+                    self._between_offers(row, now)
+            return
+        self.last_seen = now
+        if event == 'choice_observation' and (row.get('state') != OPEN or row.get('choiceKind') == 'stat_shard'):
+            self.offers.reset()
+            return
+        if not replay and not HEAVY_WORK.allow():
+            # A populated frame can arrive directly after an idle pressure
+            # eviction. Do not immediately recreate the child for that frame.
+            self.end()
+            return
+        if (event == 'choice_observation' and row.get('sourceUnavailable')
+                and row.get('sourceUnavailableReason') == 'low-commit'):
+            # This is a suspension marker, never a new hand. It may reach
+            # us just after the machine recovered. Do not spawn on it.
+            return
+        slots = row.get('visible_slots') or ()
+        # A three-slot blank after the last confirmed regular round is
+        # commonly the lead-in to a stat shard. A readable extra hand, even
+        # above the normal levels, still goes through the usual query path.
+        if (event == 'choice_observation' and len(slots) == 3 and not any(slots)
+                and type(row.get('lv')) is int and row['lv'] > max(NODES)
+                and self.served_level == max(NODES) and self.worker.process is None):
+            return
+        self.retire_at = None
+        revision = stats_revision()
+        if self.worker.process is not None and self.worker.retry_if_unlocked(now) is True:
+            # A transient fallback may already have served this same hand.
+            self.offers.last = None
+        # An empty observation is also an opportunity to overlap initialization
+        # with OCR after the assistant restarts in the middle of a match.
+        if event in ('game_ready', 'warm_request') or not any(row.get('visible_slots') or ()):
+            if not replay and (event in ('game_ready', 'warm_request') or row.get('offerId')):
+                try:
+                    self.worker.prepare((row.get('champion'), revision))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    self.worker.close()
+                    _metrics().count('recommendation_prepare_failed')
+            if event in ('game_ready', 'warm_request'):
+                return
+        response = self.offers.feed(row, revision)
+        if response and row.get('lv') in NODES:
+            self.served_level = row['lv']
+        return response
+
+
+def _valid_observation(row):
+    if row.get('event') not in ('choice_observation', 'game_ready', 'warm_request'):
+        return True
+    t = row.get('t')
+    if type(t) not in (int, float) or not 0 <= t < 2**53:
+        return False
+    if row['event'] in ('game_ready', 'warm_request') or row.get('state') == 'NONE':
+        return True
+    slots = row.get('visible_slots')
+    return (row.get('state') == OPEN and isinstance(slots, list) and len(slots) in (3, 4)
+            and all(isinstance(slot, list) and (not slot or
+                    (len(slot) == 1 and isinstance(slot[0], str))) for slot in slots)
+            and (not any(slots) or 'gt' in row))
+
+
+def _fresh_observation(row, now):
+    # Check both clocks before deduplication and again after a slow query.
+    # An invalid timestamp must not advance the panel's reply watermark.
+    stamp = row['t']
+    captured = row.get('captured_at', stamp)
+    cutoff = now - DisplayPolicy.OBSERVATION_TTL
+    return (cutoff <= stamp <= now + .01 and type(captured) in (int, float)
+            and cutoff <= captured <= stamp + .01)
+
+
+def _startup_observation(tail):
+    """The detector can finish its first hand before this process opens its tail."""
+    # Read at most one chunk from the original file. Preserve an unfinished
+    # UTF-8 line for JsonTail and leave post-snapshot writes for normal reads.
+    if not tail.pos:
+        return
+    start = max(0, tail.pos - 65536)
+    try:
+        with open(tail.path, 'rb') as source:
+            stat = os.fstat(source.fileno())
+            if (stat.st_dev, stat.st_ino) != tail._file or stat.st_size < tail.pos:
+                return
+            source.seek(start)
+            block = source.read(tail.pos - start)
+    except OSError:
+        return
+    end = block.rfind(b'\n') + 1
+    if not end and start:
+        return
+    tail.pos = start + end
+    if end != len(block):
+        # A newer hand or a close may already be in flight. Wait for it
+        # rather than publish an older, apparently complete observation.
+        return
+    lines = block[:end].splitlines()
+    for line in reversed(lines[1:] if start else lines):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(row, dict):
+            return
+        kind = row.get('event')
+        if kind not in ('choice_observation', 'game_ready', 'game_end', 'warm_request'):
+            continue
+        if (kind == 'game_end' or row.get('gameMode') != 'KIWI' or not _valid_observation(row)
+                or not _fresh_observation(row, time.time())):
+            return
+        frame = live_feed.detector_state()
+        if not frame or frame.get('gameMode') != 'KIWI' or row.get('champion') != frame.get('champion'):
+            return
+        if kind == 'warm_request':
+            if row.get('liveSession') and row['liveSession'] == frame.get('liveSession'):
+                return row
+            return
+        if kind == 'game_ready':
+            if row.get('warmOnClock'):
+                if row['warmOnClock'] != frame.get('liveSession'):
+                    return
+                if (frame.get('gt') or 0) >= 1 or (frame.get('lv') or 1) > 1:
+                    row.pop('warmOnClock')
+            return row
+        if (row.get('state') == OPEN and row.get('liveSession')
+                and row['liveSession'] == frame.get('liveSession')
+                and row.get('liveRecovery') == frame.get('liveRecovery')):
+            return row
+        return
+
+
+class _DetectorRows:
+    """Keep one bounded batch so a slow answer can see newer detector evidence."""
+    LIMIT = 64
+
+    def __init__(self, path, replay):
+        self.tail = JsonTail(path, from_start=replay)
+        self.replay = replay
+        self.pending = deque()
+        if not replay and live_feed.managed() and not os.path.exists(STOP):
+            latest = _startup_observation(self.tail)
+            if latest:
+                self.pending.append(latest)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while not os.path.exists(STOP):
+            if not self.pending:
+                self.pending.extend(self.tail.read(limit=self.LIMIT))
+                if not self.pending:
+                    if self.replay:
+                        break
+                    return None
+            row = self.pending.popleft()
+            if row is None or _valid_observation(row):
+                return row
+        raise StopIteration
+
+    def superseded(self, row, *, after_query=False):
+        if after_query:
+            # The same local tail is used for lookahead and delivery. Keep
+            # every row in order, including close, match and recovery events.
+            if not _fresh_observation(row, time.time()):
+                return True
+            room = self.LIMIT - len(self.pending)
+            if room:
+                self.pending.extend(self.tail.read(limit=room))
+                if not self.pending:
+                    # Deliver this idle poll once. A later append still sets
+                    # OfferSignal while the current hand is being written.
+                    self.pending.append(None)
+                    return False
+        for newer in self.pending:
+            kind = newer.get('event')
+            if kind == 'game_end' or newer.get('gameMode') not in (None, 'KIWI'):
+                return True
+            if (kind not in ('choice_observation', 'game_ready') or not _valid_observation(newer)
+                    or not _fresh_observation(newer, time.time())):
+                continue
+            if kind == 'game_ready' or newer.get('state') != OPEN or newer.get('choiceKind') == 'stat_shard':
+                return True
+            if any(row.get(k) != newer.get(k) for k in ('offerId', 'champion', 'liveSession', 'liveRecovery')):
+                return True
+            old, new = row['visible_slots'], newer['visible_slots']
+            # A tooltip may temporarily hide a title. Only a positive new
+            # identity contradicts the answer or fills one of its empty slots.
+            if len(old) != len(new) or any(b and b != a for a, b in zip(old, new)):
+                return True
+        return False
+
+
+def detector_rows(path, replay):
+    return _DetectorRows(path, replay)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--replay', action='store_true')
     a = ap.parse_args()
+    if not a.replay and not live_feed.managed():
+        import game_states  # Prepare standalone HTTPS before observing the first hand.
+    metrics = _metrics()
     worker = OfferWorker()
-    advise = make_advise_fn(worker)
+    advise = make_advise_fn(worker, require_offers=not a.replay)
     adv = Advisor(advise)
     publisher = ChoicePublisher()
-    observations = ObservedOffers(advise, worker.close)
+    match = MatchAdvisor(worker, advise)
     native = False
     active_offer_until = 0.
-    from data_snapshot import resolve, revision, period_revision
 
-    def write(obj):
-        with open(ADVICE, 'a', encoding='utf-8') as g:
-            g.write(json.dumps(obj, ensure_ascii=False) + '\n')
+    journal = EventJournal(ADVICE, metrics, strict=a.replay)
+    write = journal.write
+    issue = RecommendationIssue(ADVICE, metrics, enabled=not a.replay)
 
-    reader = CompleteLineReader(LOG, start_at_end=not a.replay)
-    if not a.replay:
-        print('实时顾问已启动, 等待弹窗...', flush=True)
-
-    with closing(worker):
-        while not os.path.exists(STOP):
-            METRICS.flush()
-            prev_bad = reader.bad_lines
-            rows = reader.read_records(allow_unterminated_eof=bool(a.replay))
-            if reader.bad_lines > prev_bad:
-                METRICS.count('advisor_bad_json_line', reader.bad_lines - prev_bad)
-            if not rows:
-                if a.replay:
-                    break
-                if worker.process is not None and time.monotonic() >= active_offer_until:
-                    worker.close()
-                time.sleep(.025 if time.monotonic() < active_offer_until else .1)
+    with closing(worker), closing(live_feed.OfferSignal(enabled=not a.replay)) as advice_signal:
+        if not a.replay:
+            progress('实时顾问已启动, 等待弹窗...')
+        detector = detector_rows(LOG, a.replay)
+        for row in detector:
+            loop_progress.tick()
+            metrics.flush()
+            if row is None:
+                match.idle(time.monotonic())
+                advice_signal.wait(.025 if time.monotonic() < active_offer_until else .1)
                 continue
-            for row in rows:
-                if os.path.exists(STOP):
-                    break
-                if row.get('event') == 'choice_observation':
+            event = row.get('event')
+            if event in ('choice_observation', 'game_ready', 'warm_request'):
+                if event == 'choice_observation':
                     native = True
-                    if not a.replay and time.time() - row['t'] > 3:
-                        continue
+                if not a.replay and not _fresh_observation(row, time.time()):
+                    continue
+                if event == 'game_ready' or (event == 'choice_observation' and
+                        (row.get('state') != OPEN or row.get('choiceKind') == 'stat_shard')):
+                    issue.clear()
+                elif event == 'choice_observation':
+                    issue.observe(row)
+                if event != 'warm_request':
                     active_offer_until = time.monotonic()+3. if row.get('state') == OPEN else 0.
-                    snapshot = resolve()[3]
-                    try:
-                        result = observations.feed(row, (revision(), period_revision(snapshot.get('patch'))))
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        METRICS.count('observed_offer_query_failed')
-                        result = None
-                    if result:
-                        write(result)
+                if (not a.replay and event == 'choice_observation' and row.get('state') == OPEN
+                        and row.get('choiceKind') != 'stat_shard' and any(row['visible_slots'])
+                        and (not journal.ready() or detector.superseded(row))):
                     continue
-                if row.get('event') == 'headliner':
-                    write(dict(row,ts=time.time()))
-                    continue
-                if row.get('event') == 'game_end':
-                    observations.reset()
-                    active_offer_until = 0.
-                    write({'event': 'game_end', 'ts': time.time()})
-                    adv.reset()
-                    publisher=ChoicePublisher()
-                    continue
-                if native or not a.replay:
-                    continue
-                # Export the existing detector's state, including a cheap liveness
-                # heartbeat. Publish visual replacement before calculating statistics.
-                native_open = row.get('page_visible') is True
-                if native_open:
-                    notice = publisher.observe(OPEN,row,time.time())
-                    if notice:
-                        write(notice)
-                        # The exact read can overtake a prior partial vote for the
-                        # same names. Publish fresh statistics after the cutoff.
-                        if row.get('fast_complete') and notice['offerChangedAt'] is not None:
-                            captured = row.get('captured_at', row.get('t', 0))
-                            if notice['offerChangedAt'] == captured:
-                                adv.last_key = None
-                res = adv.feed(row)
-                if not native_open:
-                    notice = publisher.observe(adv.sm.state,row,time.time())
-                    if notice: write(notice)
-                if res:
-                    res['headliner']=row.get('headliner')
-                    res['choiceReason']=row.get('choiceReason')
-                    print(show(res), flush=True)
-                    res['panel'] = build_panel(res)
-                    res['marks'] = build_marks(res)
-                    write(res)
-                if adv.closed:
-                    adv.closed = False
-                    write({'event': 'close', 'ts': time.time()})
-            if a.replay:
-                break
+                try:
+                    result = match.observe(row, time.monotonic(), replay=a.replay)
+                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError, MissingHero) as err:
+                    if event == 'choice_observation' and row.get('state') == OPEN and any(row['visible_slots']):
+                        issue.failed('hero' if isinstance(err, MissingHero) else
+                                     'timeout' if isinstance(err, (TimeoutError, subprocess.TimeoutExpired)) else
+                                     'engine' if isinstance(err, (OSError, subprocess.SubprocessError, RuntimeError)) else
+                                     'reply', row)
+                    metrics.count('observed_offer_query_failed')
+                    result = None
+                if result and not os.path.exists(STOP):
+                    if not a.replay and detector.superseded(row, after_query=True):
+                        # The deduplication key belongs to a published hand.
+                        # A later observation is allowed to retry this one.
+                        match.offers.last = None
+                        metrics.count('observed_offer_superseded')
+                    elif not write(result):
+                        # The next observation must be allowed to recompute.
+                        # Never replay an answer across a reroll or a match.
+                        match.offers.last = None
+                        issue.failed('output', row)
+                    else:
+                        issue.clear(delivered=True)
+                continue
+            if row.get('event') == 'headliner':
+                write(dict(row,ts=time.time()))
+                continue
+            if event == 'game_end':
+                match.end()
+                issue.clear()
+                active_offer_until = 0.
+                # A blocked calculation can defer forwarding until a newer
+                # match is already active. Preserve the detector's end time.
+                stamp, now = row.get('t'), time.time()
+                if a.replay or type(stamp) not in (int, float) or not 0 < stamp <= now + .01:
+                    stamp = now
+                write({'event': 'game_end', 'ts': stamp})
+                adv.reset()
+                publisher=ChoicePublisher()
+                continue
+            if not a.replay:
+                # A delayed heartbeat must not prepare a previous match.
+                stamp = row.get('t')
+                if type(stamp) in (float, int) and -.1 <= time.time() - stamp <= 3:
+                    match.observe(row, time.monotonic())
+                continue
+            if native:
+                continue
+            # Export the existing detector's state, including a cheap liveness
+            # heartbeat. Publish visual replacement before calculating statistics.
+            native_open = row.get('page_visible') is True
+            if native_open:
+                notice = publisher.observe(OPEN,row,time.time())
+                if notice:
+                    write(notice)
+                    # The exact read can overtake a prior partial vote for the
+                    # same names. Publish fresh statistics after the cutoff.
+                    if row.get('fast_complete') and notice['offerChangedAt'] is not None:
+                        captured = row.get('captured_at', row.get('t', 0))
+                        if notice['offerChangedAt'] == captured:
+                            adv.last_key = None
+            res = adv.feed(row)
+            if not native_open:
+                notice = publisher.observe(adv.sm.state,row,time.time())
+                if notice: write(notice)
+            if res:
+                res['headliner']=row.get('headliner')
+                res['choiceReason']=row.get('choiceReason')
+                print(show(res), flush=True)
+                res['panel'] = build_panel(res)
+                res['marks'] = build_marks(res)
+                write(res)
+            if adv.closed:
+                adv.closed = False
+                write({'event': 'close', 'ts': time.time()})
 
 
 if __name__ == '__main__':

@@ -9,7 +9,7 @@ import panel_tactical as ui
 from champion_titles import champion_title
 from client_playbooks import champion_routes as _champion_routes, route_snapshot
 from single_line import fit_label
-from route_progress import abbreviated, bought_slots, credit_label, SWAPS
+from route_progress import abbreviated, bought_slots, credit_label, primary_rune_id, SWAPS
 
 
 def route_count(hero_id):
@@ -70,6 +70,35 @@ def match_offer(hero_id, offer, observed=(), *, routes=None):
                                                      key=lambda entry: (not entry[1], priority[entry[0]]))))
                   if by_id.get(identifier) else None for identifier in ids)
     return tuple(matches), slots
+
+
+def other_core_hits(hero_id, offer, observed, routes, displayed, held=()):
+    """Only annotate other authored builds. Never select a build or mark a card held."""
+    if (not routes or displayed is None or not 0 <= displayed < len(routes)
+            or not offer or offer.get('recognizing')
+            or len(observed) not in (3, 4) or len(offer.get('slots') or ()) != len(observed)):
+        return {}
+    # current_offer clears a changed or unreadable slot. Other uniquely
+    # matched slots retain their own IDs. They can keep a passive badge
+    # without admitting a new recommendation or replaying the entry light.
+    if offer.get('choiceComplete') is False and all(offer['slots']):
+        return {}
+    _, cards = match_offer(hero_id, offer, observed, routes=routes)
+    hits = {}
+    for i, card in enumerate(cards):
+        if not card or card.rune_id in held or (displayed, True) in card.routes:
+            continue
+        for index, is_core in card.routes:
+            entry = routes[index]
+            if (not is_core or index == displayed or entry.get('kind') == 'stats'
+                    or entry.get('heroId', hero_id) != hero_id):
+                continue
+            primary = primary_rune_id(entry)
+            core = next((c for c in entry.get('runes') or () if c.get('id') == primary), None)
+            if core and entry.get('id') and entry.get('title'):
+                hits.setdefault(i, []).append(dict(id=entry['id'], title=entry['title'],
+                                                   core=core, cardId=card.rune_id))
+    return hits
 
 
 def matching_routes(hero_id, offer, observed=()):
@@ -138,8 +167,9 @@ class _Crest(ui.Canvas):
 class _Section(_Crest):
     """Content on an existing backplate, with its own local drawing coordinates."""
     def __init__(self,w,h,scale):
-        ui.Canvas.__init__(self,w,h,scale)
-        self.image.paste((0,0,0,0),(0,0,*self.image.size))
+        # The surface starts transparent. Skip drawing and clearing a full
+        # background before painting the manual, banner or dock.
+        ui.Canvas.__init__(self,w,h,scale,frame=False)
 
 
 _LILAC = (231, 217, 248)

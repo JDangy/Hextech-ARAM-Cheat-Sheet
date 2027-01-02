@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 if __name__ == '__main__':
     sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'standalone-build/payload/mvp/vision')]
 import playbook_overlay as hud
-from test_playbook_overlay import RecordingPanel
+from test_playbook_overlay import RecordingPanel, TAB_ARROWS
 
 
 class ScoreboardRecognition(unittest.TestCase):
@@ -56,6 +56,7 @@ class ScoreboardRecognition(unittest.TestCase):
         self.assertTrue(guide.show(owner, scene, state, True, None, visit=1, interactive=False,
                                    tab_active=lambda: hud.scoreboard_visible(self.capture, self.target[1])))
         self.assertIsNotNone(guide.panel.image.getbbox())
+        self.assertFalse(guide.panel.spots)
 
 
 class TabWake(unittest.TestCase):
@@ -86,8 +87,9 @@ class TabReuse(unittest.TestCase):
         self.draw = draw.start()
         self.addCleanup(draw.stop)
 
-    def show(self, visit=1, active=True):
-        return self.guide.show(self.owner, 'tab', self.state, False, None, visit=visit, tab_active=lambda: active)
+    def show(self, visit=1, active=True, interactive=True):
+        return self.guide.show(self.owner, 'tab', self.state, False, None, visit=visit,
+                               interactive=interactive, tab_active=lambda: active)
 
     def test_idle_does_not_show_and_repeated_visits_do_not_render(self):
         for _ in range(10):
@@ -98,9 +100,51 @@ class TabReuse(unittest.TestCase):
             self.assertTrue(self.show(visit))
             self.assertTrue(self.show(visit))
             self.assertEqual(self.guide.panel.uploads, visit)
-            self.assertFalse(self.guide.panel.spots)
+            self.assertEqual(set(self.guide.panel.spots), TAB_ARROWS)
             self.guide.hide()
+            self.assertFalse(self.guide.panel.spots)
         self.assertEqual(self.draw.call_count, 1)
+
+    def test_poppy_4k_arrow_centres_switch_only_with_multiple_routes(self):
+        # Synthetic routes avoid relying on a particular release's Poppy catalogue.
+        routes = [dict(id=f'test-78-{i}', heroId=78, hero='Poppy', title=f'Build {i}',
+                       runes=[dict(id=1045, name='Core')]) for i in (1, 2)]
+        self.state['heroId'] = 78
+        with patch.object(hud, '_champion_routes', return_value=routes[:1]):
+            self.assertTrue(self.show())
+            self.assertTrue(self.guide.panel.image.getbbox())
+            self.assertFalse(self.guide.panel.spots)
+        self.owner.target_hwnd += 1
+        with patch.object(hud, '_champion_routes', return_value=routes):
+            self.assertTrue(self.show(2))
+            panel = self.guide.panel
+            self.assertEqual(set(panel.spots), TAB_ARROWS)
+            # Absolute points on the title chevrons in a 3840x2160 game.
+            for x, action, expected in ((2222, 'tab-next', 1), (1618, 'tab-prev', 0)):
+                hits = [name for name, (l, t, r, b) in panel.spots.items()
+                        if l <= x - panel.pos[0] < r and t <= 186 - panel.pos[1] < b]
+                self.assertEqual(hits, [action])
+                panel.actions.extend(hits)
+                self.assertTrue(self.show(2))
+                self.assertEqual((self.guide.route, self.guide.progress.main), (expected, expected))
+                self.assertEqual(self.draw.call_args.args[1], expected)
+            self.assertEqual(self.draw.call_count, 4)
+
+    def test_passive_visit_uses_same_pixels_without_controls_or_stale_clicks(self):
+        self.assertTrue(self.show())
+        self.assertEqual(set(self.guide.panel.spots), TAB_ARROWS)
+        self.guide.panel.actions.append('tab-next')
+        self.guide.invalidate_tab()  # The foreground game was lost.
+        self.assertFalse(self.guide.panel.spots)
+        self.assertEqual(self.guide.route, 0)
+        self.assertTrue(self.show(2, interactive=False))
+        self.assertFalse(self.guide.panel.spots)
+        self.guide.panel.actions.append('tab-next')
+        self.assertTrue(self.show(2, interactive=False))
+        self.assertTrue(self.show(2))
+        self.assertEqual(set(self.guide.panel.spots), TAB_ARROWS)
+        self.assertEqual(self.guide.route, 0)
+        self.assertEqual(self.draw.call_count, 2)
 
     def test_inputs_invalidate_pixels_even_within_a_visit(self):
         self.guide.prime_tab(self.owner)

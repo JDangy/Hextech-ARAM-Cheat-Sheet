@@ -154,6 +154,25 @@ def _span(y, height=0):
     return _RIM_RIGHT - sqrt(max(0, _RIM_RADIUS**2 - dy**2))
 
 
+def team_rank_edges(width, height):
+    """Row centers and right edges mirrored from the opponent guide's rim.
+
+    Tall/wide clients use the actual row height and the smaller scale for
+    the lateral inset. All values returned are client-local physical pixels.
+    """
+    if width <= 0 or height <= 0:
+        return ()
+    scale = min(width/1226, height/692)
+    edges = []
+    for i in range(5):
+        center = (160 + 96*i)*692/861
+        # The guide starts 34 units below the client title. Keep both the
+        # top and bottom of the number outside the center artwork.
+        limit = _span(center-34-10,20) - 5
+        edges.append((round(limit*scale),round(center*height/692)))
+    return tuple(edges)
+
+
 def _body_frame(c, top, bottom):
     # Punch one supersampled circular cutout through the body. This never
     # rounds an x coordinate per line or cuts into neighbouring title strips.
@@ -326,7 +345,7 @@ def _draw_gear(c, gear, top):
 
 def render_right(hero, index, scale):
     routes = _champion_routes(hero)
-    if not routes or scale < .45:
+    if not routes or scale <= 0:
         return None
     index %= len(routes)
     route = routes[index]
@@ -367,5 +386,7 @@ def render_right(hero, index, scale):
     for y, span, line in plan:
         c.text(c.w-span+_MARGIN, y, line, 12, '#c9beaa')
     target = (round(w*output_scale), round(h*output_scale))
+    if min(target) < 1:
+        return None
     artwork = c.image if target == c.image.size else c.image.resize(target, Image.Resampling.LANCZOS)
     return artwork, hits

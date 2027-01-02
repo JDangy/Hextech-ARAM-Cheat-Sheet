@@ -1,7 +1,8 @@
 """Small-process defaults and bounded, local-only performance summaries.
 
 No screenshots, OCR text, player names or credentials are recorded. Counters are
-aggregated in memory and flushed at most every 15 seconds, not once per frame.
+aggregated in memory at 15-second intervals, with bounded early flushes on
+live-feed transitions.
 """
 import atexit
 from collections import deque
@@ -12,6 +13,95 @@ import json
 import os
 from pathlib import Path
 import time
+
+# Supervisor and workers share only a counter and a short status number per PID.
+# No extra polling thread: if the main loop blocks its counter must stop.
+def _progress_page(session, pid):
+    import mmap
+    return mmap.mmap(-1, 4, tagname='Local\\HDCProgress-' + session + '-' + str(pid))
+
+
+class LoopProgress:
+    def __init__(self, session=None, clock=time.monotonic):
+        self.clock = clock
+        self.session = session
+        self.page = None
+        self.next = 0.
+        self.serial = 0
+        self.pending = None
+        self.since = 0.
+        self.last = 0.
+        self.code = 0
+        self.seen = False
+
+    def expect(self, code, hand):
+        # Called only for a foreground choice with an actual recognized slot.
+        now = self.clock()
+        key = (code, hand)
+        if key != self.pending or now - self.last > 1.5:
+            self.pending, self.since = key, now
+        self.last, self.seen = now, True
+        self.code = code if now - self.since >= 4. else 0
+
+    def tick(self):
+        if not self.session:
+            return
+        if self.pending is not None:
+            if not self.seen:
+                self.pending, self.code = None, 0
+            self.seen = False
+        now = self.clock()
+        if now < self.next:
+            return
+        self.next = now + 1.
+        try:
+            if self.page is None:
+                self.page = _progress_page(self.session, os.getpid())
+            self.serial = (self.serial % 0xFFFFFF) + 1
+            self.page[:] = ((self.serial << 8) | self.code).to_bytes(4, 'little')
+        except (OSError, ValueError, TypeError, BufferError, ImportError):
+            self.next = now + 10.
+
+
+loop_progress = LoopProgress(os.environ.get('HD_LOOP_SESSION'))
+
+
+class ProgressReader:
+    def __init__(self, session, factory=_progress_page, clock=time.monotonic):
+        self.session, self.factory, self.clock = session, factory, clock
+        self.pages = {}
+
+    def read(self, workers):
+        now = self.clock()
+        active = {w['pid'] for w in workers if w['alive']}
+        for pid in list(self.pages):
+            if pid not in active:
+                self.pages.pop(pid)[0].close()
+        issue = 0
+        for w in workers:
+            pid = w['pid']
+            if not w['alive']:
+                continue
+            try:
+                if pid not in self.pages:
+                    self.pages[pid] = [self.factory(self.session, pid), 0, now]
+                entry = self.pages[pid]
+                word = int.from_bytes(entry[0][:], 'little')
+            except (OSError, TypeError, BufferError, ValueError, ImportError):
+                issue = 5
+                continue
+            if word != entry[1]:
+                entry[1:] = word, now
+            if not word:
+                if now - entry[2] >= 25:
+                    issue = 5
+            elif now - entry[2] >= 15:
+                return {'检测': 1, '推荐': 2, '面板': 3, '状态': 4}.get(w['name'], 5)
+            elif w['name'] == '面板' and word & 255 in (6, 7):
+                issue = word & 255
+        return issue
+
+
 
 class _Performance(ctypes.Structure):
     _fields_=[('cb',wt.DWORD)]+[(n,ctypes.c_size_t) for n in
@@ -25,7 +115,7 @@ def remaining_commit_mib():
     api.GetPerformanceInfo.argtypes=[ctypes.POINTER(_Performance),wt.DWORD]
     info=_Performance();info.cb=ctypes.sizeof(info)
     if not api.GetPerformanceInfo(ctypes.byref(info),info.cb):return None
-    return (info.limit-info.commit)*info.pagesize/1024**2
+    return max(0,info.limit-info.commit)*info.pagesize/1024**2
 
 
 class CommitBudget:
@@ -33,14 +123,31 @@ class CommitBudget:
     def __init__(self,probe=remaining_commit_mib,clock=time.monotonic,pause=256,resume=384):
         self.probe,self.clock,self.pause,self.resume=probe,clock,pause,resume
         self.next=0.;self.paused=False
+        self.trim_idle=False
 
-    def allow(self):
+    def recover_scan(self, sleep=time.sleep):
+        # Recheck only the local commit counter while suspended. Keep the
+        # original half-second outer cadence under sustained pressure.
+        for _ in range(5):
+            sleep(.1)
+            # A full interval elapsed. Refresh even if clock rounding
+            # would otherwise return the cached decision for another tick.
+            if self.allow(refresh=True):
+                return
+
+    def allow(self, *, refresh=False):
         now=self.clock()
-        if now<self.next:return not self.paused
-        self.next=now+.5
-        remaining=self.probe()
+        if not refresh and now<self.next:return not self.paused
+        try:
+            remaining=self.probe()
+        except (MemoryError, OSError):
+            remaining=None
         if remaining is not None:
             self.paused=remaining<(self.resume if self.paused else self.pause)
+            # Shed idle surfaces first. Preserve the existing hard stop and
+            # its hysteresis so that ordinary play never loses a feature.
+            self.trim_idle=remaining<(1024 if self.trim_idle else 768)
+        self.next=now+(.1 if self.trim_idle else .5)
         return not self.paused
 
 

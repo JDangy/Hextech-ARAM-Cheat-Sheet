@@ -3416,8 +3416,27 @@ internal sealed class OwnedJob : IDisposable {
 }
 internal sealed class ShortcutSettings {
     internal bool portraitOnCards, hoverBlueEdge;
-    internal bool draftRankEnabled=true, draftRankFrame;
+    internal bool draftRankEnabled=true, draftRankFrame, draftTeamOnRows;
     internal int draftRankFrameWidth=2;
+    internal const int DefaultBookKey=0xC0;
+    internal int bookKey=DefaultBookKey;
+    internal static bool AllowedBookKey(int k) {
+        return (k>=0x41 && k<=0x5A) || (k>=0x30 && k<=0x39) || (k>=0x70 && k<=0x7B)
+            || (k>=0xBA && k<=0xC0) || (k>=0xDB && k<=0xDE) || k==0xE2;
+    }
+    static bool WholeSetting(string raw, int min, int max, out int value) {
+        value=0;
+        if(Int32.TryParse(raw,System.Globalization.NumberStyles.Integer,System.Globalization.CultureInfo.InvariantCulture,out value))
+            return value>=min && value<=max;
+        double number;
+        if(Double.TryParse(raw,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out number)
+            && !Double.IsNaN(number) && !Double.IsInfinity(number) && Math.Floor(number)==number
+            && number>=min && number<=max) {
+            value=(int)number;
+            return true;
+        }
+        return false;
+    }
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
     internal bool rankedStats=true, rankedSgp=true, rankedJunglerScout=true, rankedBpCounter=true, rankedBpRunes=true, rankedBpComp=true, rankedMatchupCard=true, rankedLedger=true, rankedAutoUpdate=true;
@@ -3439,13 +3458,18 @@ internal sealed class ShortcutSettings {
         if (root == null || root.GetAttribute("type") != "object") throw new SerializationException("设置文件格式有误。");
         settings.portraitOnCards=ExplicitlyEnabled(root["champion_portrait_on_cards"]);
         settings.hoverBlueEdge=ExplicitlyEnabled(root["card_hover_blue_edge"]);
+        var key=root["playbook_key"];
+        int vk;
+        if(key!=null && key.GetAttribute("type")=="number" && WholeSetting(key.InnerText,1,254,out vk) && AllowedBookKey(vk))
+            settings.bookKey=vk;
         settings.draftRankEnabled=DefaultOn(root["draft_rank_enabled"]);
         settings.draftRankFrame=ExplicitlyEnabled(root["draft_rank_frame"]);
         var width=root["draft_rank_frame_width"];
         int pixels;
-        if(width!=null && width.GetAttribute("type")=="number" && Int32.TryParse(width.InnerText,out pixels) && pixels>=1 && pixels<=5)
+        if(width!=null && width.GetAttribute("type")=="number" && WholeSetting(width.InnerText,1,5,out pixels))
             settings.draftRankFrameWidth=pixels;
         settings.team=DefaultOn(root["draft_team_enabled"]);
+        settings.draftTeamOnRows=ExplicitlyEnabled(root["draft_team_on_rows"]);
         settings.routes=DefaultOn(root["draft_routes_enabled"]);
         settings.loading=DefaultOn(root["loading_stats_enabled"]);
         settings.tab=DefaultOn(root["tab_strip_enabled"]);
@@ -3467,7 +3491,7 @@ internal sealed class ShortcutSettings {
         if(effect!=null && effect.GetAttribute("type")=="string" && (effect.InnerText=="off" || effect.InnerText=="static")) settings.effect=effect.InnerText;
         var volume=root["recommendation_volume"];
         int v;
-        if(volume!=null && volume.GetAttribute("type")=="number" && Int32.TryParse(volume.InnerText,out v) && v>=0 && v<=100) settings.volume=v;
+        if(volume!=null && volume.GetAttribute("type")=="number" && WholeSetting(volume.InnerText,0,100,out v)) settings.volume=v;
         var sound=root["recommendation_sound"];
         settings.recommendationSound=sound==null || sound.GetAttribute("type")!="boolean" || sound.InnerText!="false";
         return settings;
@@ -3491,10 +3515,12 @@ internal sealed class ShortcutSettings {
             if (root[retired] != null) root.RemoveChild(root[retired]);
         SetValue("champion_portrait_on_cards", "boolean", portraitOnCards ? "true" : "false");
         SetValue("card_hover_blue_edge", "boolean", hoverBlueEdge ? "true" : "false");
+        SetValue("playbook_key", "number", bookKey.ToString(System.Globalization.CultureInfo.InvariantCulture));
         SetValue("draft_rank_enabled","boolean",draftRankEnabled?"true":"false");
         SetValue("draft_rank_frame", "boolean", draftRankFrame ? "true" : "false");
         SetValue("draft_rank_frame_width", "number", draftRankFrameWidth.ToString(System.Globalization.CultureInfo.InvariantCulture));
         SetValue("draft_team_enabled","boolean",team?"true":"false");
+        SetValue("draft_team_on_rows", "boolean", draftTeamOnRows ? "true" : "false");
         SetValue("draft_routes_enabled","boolean",routes?"true":"false");
         SetValue("loading_stats_enabled","boolean",loading?"true":"false");
         SetValue("tab_strip_enabled","boolean",tab?"true":"false");

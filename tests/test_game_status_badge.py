@@ -146,7 +146,8 @@ class BadgeTest(unittest.TestCase):
             self.assertFalse(badge.take_book_click())
             policy.suppressed = True
             badge.update(target, policy, 1.4, True)
-            self.assertNotIn('hotspots', entry.show_image.call_args.kwargs)
+            # The manual entry stays available when automatic recommendations are hidden.
+            self.assertIn('hotspots', entry.show_image.call_args.kwargs)
             policy.suppressed = False
             badge.update(target, policy, policy.STATE_TTL+3, True)
             self.assertNotIn('hotspots', entry.show_image.call_args.kwargs)

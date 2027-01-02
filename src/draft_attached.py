@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 import panel_design as data
 import panel_tactical as ui
-from draft_bench_geometry import REFERENCE_HEIGHT, footer_boxes
+from draft_bench_geometry import MIN_RANK_PX, REFERENCE_HEIGHT, footer_boxes
 from player_overview import hero_stats
 from single_line import fit_label
 from champion_titles import champion_title
@@ -58,7 +58,10 @@ def _strip(identifier, width, height, header, current):
     try:
         with Image.open(ui.asset_root()/'splash'/f'{identifier}.jpg') as source:
             art_width = round(width*1.19) if header else round(width*.75)
-            art = ImageOps.fit(source.convert('RGBA'), (art_width, height),
+            # JPG splashes are opaque. Keep RGB until putalpha below supplies
+            # the real alpha, skipping a full-size conversion and premultiplication.
+            opaque = source.format=='JPEG' and source.mode=='RGB' and 'transparency' not in source.info
+            art = ImageOps.fit(source if opaque else source.convert('RGBA'), (art_width, height),
                                method=Image.Resampling.LANCZOS, centering=(.5, .2 if header else .35))
     except (OSError, ValueError):
         return None
@@ -125,6 +128,67 @@ def _bench_fallback(c, bench):
         color = rank_ink(stats)
         c.text(x+119,y+5,data.percent(stats.get('wr')),11,color or ui.IVORY,True,right=True)
         c.text(x+155,y+3,stats.get('rank') or '—',14,color or ui.BRASS,True,right=True,numeric=True)
+
+
+def render_team_ranks(event, width, height):
+    """A single sparse, click-through layer. No screenshots or extra polls."""
+    from draft_sheet_views import team_rank_edges
+    team = (event.get('draft') or {}).get('team') or ()
+    scale = min(width/1226, height/692)
+    edges = team_rank_edges(width,height)
+    if not edges or not team:
+        return None
+    face = ui.font(max(12,round(23*scale)),True,True)
+    sub = ui.font(max(9,round(14*scale)),True,True)
+    outline = max(1,round(1.25*scale))
+    pad = max(1,round(2*scale))
+    marks = []
+    for member,(right,center) in zip(team,edges):
+        identifier = member.get('championId') if isinstance(member,dict) else None
+        if type(identifier) is not int or identifier<=0:
+            continue
+        stats = hero_stats(identifier)
+        color = rank_ink(stats)
+        if not color:
+            continue
+        # Align visible ink, not font boxes. Slash and denominator share
+        # a baseline with the colored rank, with the denominator trailing.
+        texts = [(face,str(stats['rank']),color),(sub,'/'+str(stats['total']),ui.IVORY)]
+        boxes = [font.getbbox(label,anchor='ls') for font,label,_ in texts]
+        baseline = center-round((min(q[1] for q in boxes)+max(q[3] for q in boxes))/2)
+        end = right-outline
+        for (font,label,ink),box in reversed(list(zip(texts,boxes))):
+            x = end-box[2]
+            marks.append((x,baseline,font,label,ink,(x+box[0],baseline+box[1],end,baseline+box[3])))
+            end = x+box[0]-pad
+    if not marks:
+        return None
+    # A stable transparent window keeps background updates valid when a
+    # one-digit rank becomes three digits, or a previously empty slot fills.
+    left = round(128*scale)
+    right = max(edge[0] for edge in edges)
+    extra = max(12,round(16*scale))
+    top = max(0,edges[0][1]-extra)
+    bottom = min(height,edges[-1][1]+extra)
+    if right<=left or bottom<=top or any(
+            x0-outline<left or y0-outline<top or x1+outline>right or y1+outline>bottom
+            for *_,(x0,y0,x1,y1) in marks):
+        return None
+    layer = Image.new('RGBA',(right-left,bottom-top))
+    draw = ImageDraw.Draw(layer)
+    for x,y,font,label,ink,_ in marks:
+        draw.text((x-left,y-top),label,font=font,fill=ink,anchor='ls',
+                  stroke_width=outline,stroke_fill='#01070d')
+    return layer,(left,top)
+
+
+def render_team_tab(scale):
+    """Small, reversible control for clients with no usable outer gutter."""
+    c = _DraftRail(88, 28, scale, frame=False)
+    c.rect((0, 0, 87, 27), fill='#09141b', outline=ui.BRASS, radius=3)
+    c.text(9, 5, '队伍胜率', 14, ui.IVORY, True)
+    c.text(71, 3, '›', 16, ui.BRASS, True)
+    return c.image
 
 
 def render_rail(event, scale, *, bench_fallback=(), rune_layout='columns'):
@@ -208,7 +272,7 @@ def render_bench(bench, frames, leader, client_height=REFERENCE_HEIGHT, *, rank_
     left = max(0,frames[0][0]-pad)
     top = max(0,min(y for _,y,_,_ in frames)-pad)
     right = frames[-1][0]+frames[-1][2]+pad
-    bottom = min(footers[0][3], max(y+h for _,y,_,h in frames)+pad)
+    bottom = min(footers[0][3], max(y+h for _,y,_,h in frames)+pad+1)
     image = Image.new('RGBA',(right-left,bottom-top))
     draw = ImageDraw.Draw(image)
     for identifier,(x,y,w,h) in zip(bench,frames,strict=True):
@@ -222,14 +286,14 @@ def render_bench(bench, frames, leader, client_height=REFERENCE_HEIGHT, *, rank_
         color = rank_ink(stats)
         if frame_width and color:
             draw.rectangle((x, y, x+w-1, y+h-1), outline=color,
-                           width=max(1, round(frame_width*w/58)))
+                           width=max(1, round(frame_width*h/58)))
         if not rank_enabled:
             continue
         label = str(rank)
-        font = ui.font(round(h*(19 if rank >= 100 else 20)/58),True,False,label)
+        font = ui.font(max(MIN_RANK_PX,round(h*(19 if rank >= 100 else 20)/58)),True,False,label)
         stroke = max(1,round(h/38))
         # Pillow anchors to ink, whereas the CSS line box includes descent.
-        baseline = min(y+h+round(h*4/58),image.height-stroke-1)
+        baseline = min(y+h+round(h*4/58),image.height-stroke-2)
         draw.text((x-round(w*4/58),baseline),label,font=font,anchor='lb',
                   fill=color or '#e1cf99',stroke_width=stroke,stroke_fill='#010407')
     return image,(left,top)

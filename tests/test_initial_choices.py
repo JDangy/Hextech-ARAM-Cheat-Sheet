@@ -14,6 +14,37 @@ import initial_draft_cards as cards
 
 
 class InitialChoices(unittest.TestCase):
+    def test_dark_portrait_fallback_does_not_load_the_ocr_modules(self):
+        # No text can pass the existing brightness gate. This also has
+        # to work when the packaged OCR components are not available.
+        with patch.dict('sys.modules', {'ocr_cards': None, 'ocr_runtime': None}):
+            for level in (0, 109):
+                image = Image.new('L', (224, 362), level)
+                self.assertIsNone(cards._read_card_title(image, (0, 0, 224, 362), {}))
+
+    def test_title_result_rechecks_card_layout_and_discards_a_lost_capture(self):
+        state = cards.InitialDraftCards()
+        self.addCleanup(state.close)
+        target = (1, (0,0,1538,864), 'client')
+        scene = Image.new('RGB', (cards.CAPTURE_WIDTH,cards.CAPTURE_HEIGHT))
+        shot = SimpleNamespace(size=scene.size,rgb=scene.tobytes())
+        capture = lambda: SimpleNamespace(grab=lambda _:shot)
+        lost = lambda: SimpleNamespace(grab=lambda _:None)
+        pair = ((227,49,223,360),(485,49,223,360))
+        future = Future()
+        future.set_result((901,11))
+        with patch.object(state.worker,'submit',return_value=future), \
+             patch.object(cards,'locate_cards',side_effect=[(),pair,(),(),(),pair,(),pair]), \
+             patch.object(cards,'render_readings',return_value=('confirmed', (0,0))):
+            self.assertIsNone(state.find(target,(),capture,now=1.,read_titles=True))
+            # First recognition finishes after both card frames disappeared.
+            self.assertIsNone(state.find(target,(),capture,now=1.02,read_titles=True))
+            self.assertIsNone(state.find(target,(),capture,now=1.2,read_titles=True))
+            self.assertIsNotNone(state.find(target,(),capture,now=1.22,read_titles=True))
+            self.assertIsNone(state.find(target,(),lost,now=1.4,read_titles=True))
+            self.assertIsNone(state.painted)
+            self.assertFalse(state.heroes)
+
     def test_missing_offer_ids_and_partial_nami_caption_use_real_card_portraits(self):
         import game_status_badge
         fixture = Path(__file__).parent/'verification/release-replay/initial-nami-yi.png'
@@ -66,7 +97,7 @@ class InitialChoices(unittest.TestCase):
         frames = ((95,49,224,362),(354,49,224,362),(613,49,224,362))
         offer = (10,122,432)
         with patch.object(cards,'identify_cards',return_value=(None,432,122)), \
-                patch.object(cards,'_read_card_title',side_effect=lambda _, frame, names: names.get('正义天使')) as ocr:
+                patch.object(cards,'_read_card_title',side_effect=lambda _, frame, names, compact: names.get('正义天使')) as ocr:
             self.assertEqual(cards.identify_offer(photo,frames,offer,Path('.')),(10,432,122))
         self.assertEqual(ocr.call_count,1)
         self.assertEqual(ocr.call_args.args[1],frames[0])
@@ -102,6 +133,53 @@ class InitialChoices(unittest.TestCase):
                 self.assertEqual(sum(slot is not None for slot in remaining),len(offer)-1)
                 crops = tuple(cards._art(covered,slot) if slot else None for slot in remaining)
                 self.assertEqual(cards.identify_cards(crops,offer,portraits,partial=True),(*expected[:-1],None))
+
+    def test_compact_offer_rechecks_only_unresolved_visible_slots(self):
+        photo = Image.new('RGB',(936,474),'#151324')
+        frames = ((95,49,224,362),(354,49,224,362),None)
+        offer = (10,122,432)
+        self.assertIsNotNone(cards.capture_box((0,0,640,360)))
+        self.assertIsNone(cards.capture_box((0,0,180,120)))
+        with (patch.object(cards,'identify_cards',side_effect=[(None,432,None),(10,)]) as match,
+              patch.object(cards,'_read_card_title') as title):
+            self.assertEqual(cards.identify_offer(photo,frames,offer,Path('.'),True),(10,432,None))
+            self.assertEqual(len(match.call_args.args[0]),1)
+            title.assert_not_called()
+        with (patch.object(cards,'identify_cards',side_effect=[(None,432,None),(432,)]),
+              patch.object(cards,'_read_card_title',return_value=None)):
+            self.assertEqual(cards.identify_offer(photo,frames,offer,Path('.'),True),(None,432,None))
+
+    def test_compact_ocr_retries_only_after_a_miss_and_requires_exact_text(self):
+        photo = Image.new('RGB',(936,474),'#e5eeee')
+        frame = (95,49,224,362)
+        for retry,expected in [('熔岩巨兽',54),('熔岩巨轔',None),('熔岩',None)]:
+            with patch('ocr_cards.ocr_lines', side_effect=[[],[],[{'text':retry}]]):
+                self.assertEqual(cards._read_card_title(photo,frame,{'熔岩巨兽':54},True),expected)
+        with patch('ocr_cards.ocr_lines', side_effect=[[{'text':'甲'}],[{'text':'乙'}]]) as ocr:
+            self.assertIsNone(cards._read_card_title(photo,frame,{'甲':11,'乙':54},True))
+            self.assertEqual(ocr.call_count,2)
+
+    def test_lost_bevel_or_capture_drops_old_reading_after_hover_grace(self):
+        target=(1,(0,0,640,360),'client')
+        frames=((227,49,223,360),(485,49,223,360))
+        shot=SimpleNamespace(size=(390,198),rgb=bytes(390*198*3))
+        future=Future()
+        future.set_result((875,78))
+        for lost in (shot,None):
+            state=cards.InitialDraftCards()
+            self.addCleanup(state.close)
+            with (patch.object(state.worker,'submit',return_value=future) as submit,
+                  patch.object(cards,'locate_cards',side_effect=[frames,(None,None),(None,None)])):
+                grab=SimpleNamespace(grab=lambda box: shot)
+                probe=lambda t:state.find(target,(78,875),lambda:grab,now=t)
+                self.assertIsNone(probe(1.))
+                self.assertIs(submit.call_args.args[-1],True)
+                first=probe(1.02)
+                self.assertIsNotNone(first)
+                grab.grab=lambda box:lost
+                self.assertIs(probe(1.2),first)
+                self.assertIsNone(probe(1.4))
+                self.assertFalse(state.heroes)
 
     def test_readings_ignore_bevel_jitter_and_keep_following_actual_hover_resize(self):
         state = cards.InitialDraftCards()
@@ -260,7 +338,7 @@ class InitialChoices(unittest.TestCase):
                     self.assertEqual(image.size, (round(360 * scale), round(720 * scale)))
                     rows = self.bench_rows()
                     self.assertFalse(any('翻页' in row['text'] for row in rows))
-                    footer = next(row for row in rows if row['text'] == 'Alt+B')
+                    self.assertFalse(any(row['text'] in ('Alt+B', 'Ctrl+Alt+K', '展开玩法') for row in rows))
                     last_bottom = 0
                     for seat, key in enumerate(bench[:count], 1):
                         stats = phase.hero_stats(key)
@@ -277,7 +355,7 @@ class InitialChoices(unittest.TestCase):
                         population = next(row for row in rows if row['text'] == phase.population_label(stats)
                                           and rank['box'][3] < row['box'][1] < top + 32)
                         last_bottom = population['box'][3]
-                    self.assertLess(last_bottom, footer['box'][1])
+                    self.assertLess(last_bottom, 686)
 
     def test_bench_overflow_is_reachable_and_refilling_drops_the_old_page(self):
         bench = [526, 63, 107, 888, 800, 112, 23, 36, 64, 33, 85]
@@ -394,16 +472,22 @@ class ClientPortReconnect(unittest.TestCase):
         from urllib.error import URLError
         cache = {'pt': ('11111', 'fixture-old'), 'at': 1000.0, 'phase': None,
                  'phase_at': 0.0, 'neg_at': 0.0}
-        with patch.dict(gs._pt_cache, cache, clear=True), \
+        # Hold the client identity fixed. Detecting a new process deliberately
+        # cancels the delay, and must not depend on a real client on the host.
+        ids = (12345,)
+        cache.update(process_last_ids=ids, endpoint_owner=ids)
+        with patch.object(gs, '_lcu_process_ids', return_value=ids), \
+             patch.dict(gs._pt_cache, cache, clear=True), \
              patch.object(gs._OPENER, 'open', side_effect=URLError(
                  ConnectionRefusedError(10061, 'connection refused'))), \
              patch.object(gs.subprocess, 'run', return_value=SimpleNamespace(
                  stdout='--app-port=11111 --remoting-auth-token=fixture-old')) as discover:
-            for now in (1010.0, 1012.0, 1014.0):
+            # Preserve v0.1.122 R2 WeGame WMI backoff (10s cooldown after rediscovery).
+            for now in (1010.0, 1012.0, 1014.0, 1016.0, 1018.0):
                 with patch.object(gs.time, 'time', return_value=now):
                     self.assertIsNone(gs.lcu_phase(min_gap=0))
             self.assertEqual(discover.call_count, 1)
-            for now in (1016.0, 1018.0):
+            for now in (1021.0, 1023.0):
                 with patch.object(gs.time, 'time', return_value=now):
                     self.assertIsNone(gs.lcu_phase(min_gap=0))
             self.assertEqual(discover.call_count, 2)

@@ -158,6 +158,41 @@ def read_mode(cfg):
     return int(modes[0]) if len(modes) == 1 else None
 
 
+def installed_game_build():
+    """Read the on-disk game build independently of the statistics source."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+    import subprocess
+
+    try:
+        config = find_cfg()
+        if not config:
+            return None
+        executable = str(Path(config).parent.parent / 'League of Legends.exe')
+        version = ctypes.WinDLL('version', use_last_error=True)
+        version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        version.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+        size = version.GetFileVersionInfoSizeW(executable, None)
+        if not size:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        fixed, length = ctypes.c_void_p(), wintypes.UINT()
+        if not version.GetFileVersionInfoW(executable, 0, size, buffer):
+            return None
+        if not version.VerQueryValueW(buffer, '\\', ctypes.byref(fixed), ctypes.byref(length)) or length.value < 16:
+            return None
+        signature, _, high, low = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD * 4)).contents
+        if signature == 0xFEEF04BD:
+            return '.'.join(map(str, (high >> 16, high & 65535, low >> 16, low & 65535)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def main():
     if len(sys.argv) != 1:
         print('仅支持查询游戏显示模式。')

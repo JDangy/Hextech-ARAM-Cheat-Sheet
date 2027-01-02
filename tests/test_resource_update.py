@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from PIL import Image
 
@@ -37,6 +37,134 @@ def png():
     stream = io.BytesIO()
     Image.new('RGBA', (16, 16), '#ac5522').save(stream, 'PNG')
     return base64.b64encode(stream.getvalue()).decode('ascii')
+
+
+def http_body(url, payload):
+    response = io.BytesIO(payload)
+    response.headers = {'Content-Length': str(len(payload))}
+    response.geturl = lambda: url
+    return response
+
+
+class FeedTransport(unittest.TestCase):
+    def test_no_retry_for_access_denied_rate_limited_or_not_found(self):
+        for code in (401, 403, 404, 407, 429):
+            with self.subTest(code=code), patch.object(
+                    update.urllib.request, 'urlopen',
+                    side_effect=HTTPError('test', code, 'error', {}, io.BytesIO())) as send:
+                with self.assertRaises(OSError) as caught:
+                    update._player_download(lambda: False)('latest-v2.json')
+                if code == 404:
+                    self.assertIsInstance(caught.exception, HTTPError)
+                else:
+                    self.assertEqual(str(caught.exception), f'network: HTTP {code}')
+                self.assertEqual(send.call_count, 1)
+
+    def test_timeout_on_both_hosts_and_deadline_stop_requests(self):
+        for error in (URLError('TLS EOF'), TimeoutError('timed out')):
+            with patch.object(update.urllib.request, 'urlopen', side_effect=error) as send:
+                with self.assertRaises(OSError):
+                    update._player_download(lambda: False)('latest-v2.json')
+                self.assertEqual(send.call_count, 2)
+        with patch.object(update.time, 'monotonic', side_effect=[0, 70, 76]), \
+                patch.object(update.urllib.request, 'urlopen', side_effect=TimeoutError()) as send:
+            with self.assertRaises(TimeoutError):
+                update._player_download(lambda: False)('latest-v2.json')
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.kwargs['timeout'], 5)
+
+    def test_final_slow_stream_cannot_commit_after_deadline(self):
+        # The final API response begins on time but delivers a few bytes per
+        # read. No single read takes as long as the socket's inactivity limit.
+        class Trickle(io.BytesIO):
+            headers = {}
+
+            def read1(self, size):
+                clock[0] += 10
+                return self.read(1)
+        clock = [0]
+        raw = b'xxxxxxxxxx'
+        response = Trickle(raw)
+        response.geturl = lambda: update.PLAYER_API + 'resources.json?ref=data'
+        with patch.object(update.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(update.urllib.request, 'urlopen', side_effect=[
+                    TimeoutError('timed out'), response]) as send:
+            with self.assertRaisesRegex(TimeoutError, 'network: timed out'):
+                update._player_download(lambda: False)('resources.json', record(raw))
+            self.assertEqual(send.call_count, 2)
+            self.assertTrue(response.closed)
+            self.assertEqual(clock[0], 80)
+
+    def test_truncated_manifest_does_not_count_as_a_valid_download(self):
+        # Simulate a syntactically complete prefix followed by a premature EOF.
+        name = 'latest-v2.json'
+        first = http_body(update.PLAYER_FEED + name, b'{}')
+        first.headers['Content-Length'] = '500'
+        second = http_body(update.PLAYER_API + name + '?ref=data', b'{"complete":1}')
+        with patch.object(update.urllib.request, 'urlopen', side_effect=[first, second]) as send:
+            self.assertEqual(update._player_download(lambda: False)(name), b'{"complete":1}')
+            self.assertEqual(send.call_count, 2)
+        oversized = http_body(update.PLAYER_FEED + name, b'{}')
+        oversized.headers['Content-Length'] = str(update.MAX_FILE + 1)
+        with patch.object(update.urllib.request, 'urlopen', return_value=oversized) as send:
+            with self.assertRaisesRegex(ValueError, 'Invalid data file size'):
+                update._player_download(lambda: False)(name)
+            self.assertEqual(send.call_count, 1)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows updater uses msvcrt')
+    def test_lock_contention_does_not_claim_success_or_overwrite_status(self):
+        import msvcrt
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            status = cache / 'status.json'
+            previous = b'{"state":"updated"}'
+            status.write_bytes(previous)
+            lock = cache / 'update.lock'
+            lock.write_bytes(b'0')
+            with lock.open('r+b') as held, patch.object(sys, 'argv', ['data_update.py', '--cache', tmp]), \
+                    patch.object(update, 'run') as run:
+                msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    self.assertEqual(update.main(), 75)
+                    self.assertEqual(update.main(), 75)
+                finally:
+                    msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+                run.assert_not_called()
+            self.assertEqual(status.read_bytes(), previous)
+            self.assertEqual(lock.read_bytes(), b'0')
+
+    def test_reject_untrusted_redirects_hash_mismatch_and_invalid_paths(self):
+        path = 'releases/abc/resources.json'
+        for url, raw in ((update.PLAYER_FEED + path, b'bad'),
+                         ('https://example.invalid/' + path, b'good'),
+                         (update.PLAYER_FEED + 'latest.json', b'good')):
+            with patch.object(update.urllib.request, 'urlopen', return_value=http_body(url, raw)) as send:
+                with self.assertRaises(ValueError):
+                    update._player_download(lambda: False)(path, record(b'good'))
+                self.assertEqual(send.call_count, 1)
+        with patch.object(update.urllib.request, 'urlopen') as send:
+            for bad in ('../bad', 'bad?ref=main', '/bad', '//bad'):
+                with self.assertRaises(ValueError):
+                    update._player_download(lambda: False)(bad)
+            send.assert_not_called()
+
+    def test_big_file_uses_official_raw_bytes_and_pinned_digest(self):
+        raw = b'x' * 1_500_000
+        name = 'releases/abc/resources.json'
+        url = update.PLAYER_API + name + '?ref=data'
+        for payload in (raw, b'corrupt'):
+            with patch.object(update.urllib.request, 'urlopen', side_effect=[
+                    HTTPError('raw', 503, 'error', {}, io.BytesIO()), http_body(url, payload)]) as send:
+                download = update._player_download(lambda: False)
+                if payload == raw:
+                    self.assertEqual(download(name, record(raw)), raw)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+                        download(name, record(raw))
+                self.assertEqual(send.call_count, 2)
+                req = send.call_args.args[0]
+                self.assertEqual(req.full_url, url)
+                self.assertEqual(req.get_header('Accept'), 'application/vnd.github.raw+json')
 
 
 class ResourceValidation(unittest.TestCase):
@@ -162,13 +290,142 @@ class ResourceReplay(unittest.TestCase):
     def history(self):
         return snapshot.read(self.cache / 'history.json')['rows']
 
+    def test_public_raw_outage_uses_api_for_whole_release_without_retry_storm(self):
+        self.publish()
+        seen = []
+
+        def respond(req, timeout):
+            seen.append(req.full_url)
+            if req.full_url.startswith(update.PLAYER_FEED):
+                raise URLError('TLS EOF')
+            self.assertTrue(req.full_url.startswith(update.PLAYER_API))
+            self.assertTrue(req.full_url.endswith('?ref=data'))
+            name = req.full_url[len(update.PLAYER_API):-len('?ref=data')]
+            return http_body(req.full_url, (self.feed / name).read_bytes())
+
+        with patch.object(update.urllib.request, 'urlopen', side_effect=respond):
+            self.check(feed=update.PLAYER_FEED)
+            self.assertEqual(len(seen), 10)  # 1 failed raw + 9 API requests
+            self.assertEqual(sum(url.startswith(update.PLAYER_FEED) for url in seen), 1)
+            self.assertEqual(self.current()[0]['meta']['sourceSeq'], 29)
+            seen.clear()
+            self.check('current', feed=update.PLAYER_FEED)
+            self.assertEqual(len(seen), 2)
+            seen.clear()
+            self.check('current', force=False, feed=update.PLAYER_FEED)
+            self.assertFalse(seen)
+        before = (self.cache/'active.json').read_bytes()
+        with patch.object(update.urllib.request, 'urlopen', side_effect=URLError('TLS EOF')) as send:
+            self.check('kept-previous', feed=update.PLAYER_FEED)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(self.history()[0]['reason'], '安全连接失败')
+        self.assertEqual(before, (self.cache/'active.json').read_bytes())
+
+    def test_api_limits_preserve_data_and_report_reason_without_private_info(self):
+        self.publish()
+        self.check()
+        before = (self.cache/'active.json').read_bytes()
+        for code in (403, 429):
+            with patch.object(update.urllib.request, 'urlopen', side_effect=[
+                    URLError('private'), HTTPError('private', code, 'private', {}, io.BytesIO())]) as send:
+                result = self.check('kept-previous', feed=update.PLAYER_FEED)
+                self.assertEqual(result['error'], f'network: HTTP {code}')
+                self.assertEqual(self.history()[0]['reason'], '请求受限')
+                self.assertEqual(send.call_count, 2)
+                self.check('kept-previous', feed=update.PLAYER_FEED, force=False)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(before, (self.cache/'active.json').read_bytes())
+
+    def test_limited_api_waits_for_reset_but_raw_can_recover_right_away(self):
+        self.publish()
+        self.check()
+        now = int(update.time.time())
+        limits = {'X-RateLimit-Remaining':'0', 'X-RateLimit-Reset':str(now + 1800)}
+        with patch.object(update.urllib.request, 'urlopen', side_effect=[
+                URLError('raw'), HTTPError('api', 403, 'limited', limits, io.BytesIO())]) as send:
+            result = self.check('kept-previous', feed=update.PLAYER_FEED)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(result['apiRetryAt'], now + 1801)
+        with patch.object(update.urllib.request, 'urlopen', side_effect=URLError('raw')) as send:
+            self.check('kept-previous', feed=update.PLAYER_FEED)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(self.history()[0]['reason'], '请求受限')
+        def raw(req, timeout):
+            self.assertTrue(req.full_url.startswith(update.PLAYER_FEED))
+            name = req.full_url[len(update.PLAYER_FEED):]
+            return http_body(req.full_url, (self.feed / name).read_bytes())
+        with patch.object(update.urllib.request, 'urlopen', side_effect=raw):
+            self.check('current', feed=update.PLAYER_FEED)
+        # A corrupt date or an expired cooldown must not block future requests.
+        for stamp in (now - 1, now + 90000, 'invalid'):
+            with patch.object(update, 'fetch_bytes', side_effect=[URLError('raw'), b'ok']) as send:
+                self.assertEqual(update._player_download(lambda:False, {'apiRetryAt': stamp})('latest-v2.json'), b'ok')
+                self.assertEqual(send.call_count, 2)
+
+    def test_no_extra_requests_when_game_starts_or_feed_is_custom(self):
+        def game_started(*args, **kwargs):
+            self.busy = True
+            raise URLError('connection lost')
+        self.busy = False
+        with patch.object(update.urllib.request, 'urlopen', side_effect=game_started) as send:
+            self.check('deferred-game', feed=update.PLAYER_FEED, busy=lambda: self.busy)
+            self.assertEqual(send.call_count, 1)
+            send.reset_mock()
+            self.check('kept-previous', feed='https://example.invalid/custom/')
+            self.assertEqual(send.call_count, 1)
+            self.assertTrue(send.call_args.args[0].full_url.startswith('https://example.invalid/custom/'))
+
+    def test_malformed_schedule_and_clock_rollback_recover(self):
+        self.publish()
+        self.check()
+        for bad in (b'[]', b'null', b'{"state":"current","nextCheck":"never"}',
+                    b'{"state":"current","nextCheck":1e999}',
+                    b'{"state":"updated","nextCheck":4000000000}'):
+            (self.cache / 'status.json').write_bytes(bad)
+            with self.subTest(bad=bad):
+                result = self.check('current', force=False)
+                self.assertEqual(result['sourceSeq'], 29)
+
+    def test_missing_or_corrupt_pending_pointer_recovers_without_waiting_an_hour(self):
+        self.publish()
+        self.check('pending-idle', prepare_only=True)
+        pending = self.cache / 'pending.json'
+        pending.unlink()
+        self.check(force=False)
+        self.obj['augments']['900001']['description'] = 'replacement'
+        self.publish()
+        self.check('pending-idle', prepare_only=True)
+        pending.write_text('[]', encoding='utf-8')
+        self.check(force=False)
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.current()[0]['resources']['augments']['900001']['description'], 'replacement')
+
+    def test_failed_recovery_preserves_normal_history_and_active_and_fallback_versions(self):
+        self.publish()
+        self.check()
+        self.obj['augments']['900001']['description'] = 'newer art'
+        self.publish()
+        self.check()
+        original = self.history()
+        files = [self.cache / 'active.json', self.cache / 'previous.json']
+        files.extend(p for p in (self.cache / 'versions').rglob('*') if p.is_file())
+        contents = {p: p.read_bytes() for p in files}
+        update.atomic(self.cache / 'pending.json', [])
+        with patch.object(update.urllib.request, 'urlopen', side_effect=URLError('TLS EOF')), \
+                patch.object(resources, 'prune_snapshots') as prune:
+            self.check('kept-previous', feed=update.PLAYER_FEED, force=False)
+            prune.assert_not_called()
+        self.assertEqual(self.history()[1:], original)
+        self.assertEqual({p: p.read_bytes() for p in files}, contents)
+        self.assertEqual(self.current()[0]['resources']['augments']['900001']['description'], 'newer art')
+
     def test_history_actual_checks_only_and_legacy_import(self):
         self.publish()
         first = self.check()
         (self.cache / 'history.json').unlink()
         self.check('updated', force=False)
         self.assertEqual(self.history(), [dict(at=first['checkedAt'], state='updated',
-                                             patch='16.25', seq=29, reason='')])
+                                             patch='16.25', seq=29, reason='', change='snapshot')])
         self.check('current')
         self.check('current', force=False)
         self.check('current', force=False)
@@ -176,6 +433,23 @@ class ResourceReplay(unittest.TestCase):
         self.check('deferred-game', busy=lambda: True)
         self.check('deferred-game', busy=lambda: True)
         self.assertEqual([r['state'] for r in self.history()], ['deferred-game', 'current', 'updated'])
+
+    def test_stats_vs_package_history(self):
+        # Source digests, not batch labels alone, distinguish corrected statistics.
+        data = dict(patch='16.24', snapshotAt='2026-12-23T11:00:00+08:00',sourceSeq=29,
+                    sourceFiles={name:dict(sha256='a'*64) for name in update.NAMES})
+        self.assertEqual(update._change_kind(data, dict(data,knowledgeBaseRevision='b'*64)), 'metadata')
+        changed = dict(data,sourceFiles=dict(data['sourceFiles']))
+        changed['sourceFiles']['heroes.json']=dict(sha256='b'*64)
+        self.assertEqual(update._change_kind(data,changed),'revision')
+        self.assertEqual(update._change_kind(data,dict(data,sourceFiles={})), 'package')
+        legacy = dict(state='updated', at='2026-12-23T03:00:00+00:00', patch=data['patch'], seq=29, reason='')
+        self.assertEqual(legacy,update._history_row(legacy,stored=True))
+        for kind in ('metadata','revision','snapshot','package'):
+            record = dict(legacy,change=kind)
+            self.assertEqual(record,update._history_row(record,stored=True))
+        self.assertNotIn('change',update._history_row(dict(legacy,change='junk'),stored=True))
+        self.assertNotIn('change',update._history_row(dict(legacy,state='current',change='metadata'),stored=True))
 
     def test_history_failure_privacy_and_corruption(self):
         self.cache.mkdir(parents=True)
@@ -292,10 +566,13 @@ class ResourceReplay(unittest.TestCase):
         self.publish()
         self.check('deferred-game', busy=lambda: True)
         self.assertFalse((self.cache/'active.json').exists())
-        self.check('pending-idle', prepare_only=True)
+        staged = self.check('pending-idle', prepare_only=True)
         self.assertFalse((self.cache/'active.json').exists())
-        self.check(force=False)
+        applied = self.check(force=False)
         self.current()
+        self.assertEqual([v['state'] for v in self.history()[:2]], ['updated', 'pending-idle'])
+        self.assertEqual(applied['checkedAt'], staged['checkedAt'])
+        self.assertGreater(self.history()[0]['at'], self.history()[1]['at'])
         self.assertEqual(snapshot.read(self.cache/'active.json')['format'], 2)
         self.assertFalse((self.cache/'pending.json').exists())
 

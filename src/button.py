@@ -52,6 +52,30 @@ def button_box(sw, sh, left=0, top=0, cfg=None):
     return {'left': left + x, 'top': top + y, 'width': w, 'height': h}
 
 
+def button_probe(sw, sh, left=0, top=0):
+    """Capture once. Keep the original candidate and a height-scaled HUD crop."""
+    original = button_box(sw, sh, left, top)
+    reference = round(16 * sh / 9)
+    if (abs(sw-reference) <= 1 and sh >= 720) or sw < sh or sh < 330:
+        return original, ()
+    # The opener is horizontally centred like the card row. Narrow monitors
+    # can clip the template; wide ones can stretch the search area. Retain
+    # both interpretations but never fetch the screen a second time.
+    hud = button_box(reference, sh, left+(sw-reference)//2, top)
+    if sh < 720:
+        # Include the fractional right/bottom pixel on small captures.
+        hud['width'] += 1
+        hud['height'] += 1
+    if hud == original:
+        return original, ()
+    x = min(hud['left'], original['left'])
+    end = max(region['left']+region['width'] for region in (hud, original))
+    box = dict(left=x, top=hud['top'], width=end-x, height=hud['height'])
+    slices = tuple((slice(0, region['height']), slice(region['left']-x, region['left']-x+region['width']))
+                   for region in (original, hud))
+    return box, slices
+
+
 class ButtonDetector:
     def __init__(self, template_path=None):
         path = template_path or TEMPLATE_PATH
@@ -59,23 +83,36 @@ class ButtonDetector:
         with Image.open(path) as source:
             pil = source.convert('RGB')
         self.template = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-        self._scaled_key = None
-        self._scaled_template = None
+        self._scaled = [None, None]
 
     def similarity(self, crop):
         """crop: PIL 图片 (按钮区域)。返回 0~1 的最大相似度。"""
-        arr = np.array(crop.convert('RGB'))
-        img = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        arr = np.asarray(crop if crop.mode == 'RGB' else crop.convert('RGB'))
+        return self._similarity_bgr(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+
+    def similarity_bgra(self, shot, samples=()):
+        """Read the native MSS buffer once; do not round-trip through Pillow."""
+        pixels = cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
+        if not samples:
+            return self._similarity_bgr(pixels)
+        score = self._similarity_bgr(pixels[samples[0]])
+        if score >= .87:
+            return score
+        return max(score, self._similarity_bgr(pixels[samples[1]], 1))
+
+    def _similarity_bgr(self, img, candidate=0):
         th, tw = self.template.shape[:2]
         scale = min(img.shape[1] / tw, img.shape[0] / th)
         tpl = self.template
         if 0.1 < scale < 10:
             nw, nh = int(tw * scale), int(th * scale)
             if nw >= 10 and nh >= 10:
-                if self._scaled_key != (nw, nh):
-                    self._scaled_template = cv2.resize(self.template, (nw, nh), interpolation=cv2.INTER_AREA)
-                    self._scaled_key = (nw, nh)
-                tpl = self._scaled_template
+                tpl = self._scaled[candidate]
+                if tpl is None or tpl.shape[:2] != (nh, nw):
+                    tpl = cv2.resize(self.template, (nw, nh), interpolation=cv2.INTER_AREA)
+                    self._scaled[candidate] = tpl
+        if tpl.shape[0] > img.shape[0] or tpl.shape[1] > img.shape[1]:
+            return 0.
         res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, _ = cv2.minMaxLoc(res)
         return float(max_val)

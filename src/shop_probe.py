@@ -13,6 +13,13 @@ def _gold(image):
         (image[..., 2].astype('int16') - image[..., 0]) > 25).astype('uint8')
 
 
+def shop_lane_box(rect):
+    left, top, right, bottom = rect
+    zoom = min((bottom-top)/1080, (right-left)/1300)
+    return dict(left=left+(right-left)//2-round(30*zoom), top=top,
+                width=round(56*zoom), height=round((bottom-top)*.44))
+
+
 def locate_shop(capture, rect):
     """Return (right edge, top, icon scale) only on an unambiguous open frame."""
     left, top, right, bottom = rect
@@ -28,8 +35,9 @@ def locate_shop(capture, rect):
 
     # Cheap rejection first, even in 4K. The trim is uninterrupted across
     # the middle of the screen and sits immediately over a deep blue band.
-    x = w//2-round(30*zoom)
-    lane = patch(x, 0, round(56*zoom), round(h*.44))
+    box = shop_lane_box(rect)
+    x = box['left']-left
+    lane = patch(x, 0, box['width'], box['height'])
     rows = np.flatnonzero(_gold(lane).mean(axis=1)>.87)
     if not len(rows):
         return None

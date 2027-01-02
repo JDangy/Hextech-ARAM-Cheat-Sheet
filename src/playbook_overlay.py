@@ -1,21 +1,21 @@
 """Place the read-only game guide; only explicit guide controls receive input."""
-import json
+from data_integrity import load_source
 import time
 from typing import NamedTuple
 
-from choice_layout import viewport_frames
+from choice_layout import ProbeStrip, viewport_frames
 from client_playbooks import personal_revision
 from choice_square_light import DEFAULT_STYLE
 from game_playbook import match_offer, offer_rune_ids, render, route_count, _champion_routes
 from pick_banner import PICK_BOTTOM, PICK_GAP, render_pick_banner
 from pick_sparkle import PickSparkle
-from tab_banner import render_tab_banner, tab_banner_area
+from tab_banner import render_tab_banner, tab_banner_area, tab_route_available
 from route_progress import Progress, abbreviated, SWAPS, primary_rune_id
 from shop_dock import render_dock
-from playbook_interaction import GuideInput
+from playbook_interaction import BOOK_KEY, GuideInput, normalize_book_key
 from playbook_manual import render_manual
 from data_snapshot import build_patch, revision
-from shop_probe import locate_shop, shop_tooltip
+from shop_probe import locate_shop, shop_lane_box, shop_tooltip
 from win_overlay import Panel, cursor_local, foreground, foreground_target, visible_panel_rects
 from mss.exception import ScreenShotError
 import cv2
@@ -39,6 +39,8 @@ class GamePreferences(NamedTuple):
     draft_rank_enabled: bool = True
     draft_rank_frame: bool = False
     draft_rank_frame_width: int = 2
+    draft_team_on_rows: bool = False
+    book_key: int = BOOK_KEY
     ranked_stats_enabled: bool = True
     ranked_sgp_enabled: bool = True
     ranked_jungler_scout_enabled: bool = True
@@ -55,8 +57,8 @@ class GamePreferences(NamedTuple):
 
 def read_game_settings(path):
     try:
-        config = json.loads(path.read_text(encoding='utf-8-sig'))
-    except (OSError, ValueError):
+        config = load_source(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RecursionError):
         config = {}
     if not isinstance(config, dict):
         config = {}
@@ -64,12 +66,19 @@ def read_game_settings(path):
     volume = config.get('recommendation_volume')
     width = config.get('draft_rank_frame_width')
     counter_source = config.get('ranked_counter_source')
+    # Another JSON writer can round-trip 0 and 3 as 0.0 and 3.0.
+    if type(volume) is float and 0 <= volume <= 100 and volume.is_integer():
+        volume = int(volume)
+    if type(width) is float and 1 <= width <= 5 and width.is_integer():
+        width = int(width)
     return GamePreferences(
+        book_key=normalize_book_key(config.get('playbook_key')),
         shift_paging=config.get('playbookShiftArrows') is not False,
         champion_portrait_on_cards=config.get('champion_portrait_on_cards') is True,
         card_hover_blue_edge=config.get('card_hover_blue_edge') is True,
         recommendation_sound=config.get('recommendation_sound') is not False,
         draft_team_enabled=config.get('draft_team_enabled') is not False,
+        draft_team_on_rows=config.get('draft_team_on_rows') is True,
         draft_rank_enabled=config.get('draft_rank_enabled') is not False,
         draft_rank_frame=config.get('draft_rank_frame') is True,
         draft_rank_frame_width=width if type(width) is int and 1 <= width <= 5 else 2,
@@ -117,6 +126,13 @@ def preferences(path):
     return overlay_preferences(path)[0]
 
 
+def live_panel_state(state):
+    # The log/draft can establish a phase, never a live player's equipment.
+    return (state.get('source') == 'lcu2999' and state.get('gameMode') == 'KIWI'
+            and state.get('state') in ('in_game', 'death')
+            and type(state.get('heroId')) is int and state['heroId'] > 0)
+
+
 def guide_scene(mode, tab, state, fresh, game_target, suppressed):
     if (not game_target or suppressed or not fresh
             or state.get('queueId') in (420, 440)
@@ -139,19 +155,48 @@ def scoreboard_box(rect):
     return dict(left=(l+r)//2-half, top=t+round(580*z), width=2*half, height=round(72*z))
 
 
+def _score_gold(b, g, r):
+    return (r>88) & (r-b>24) & (g>60) & (g-b>9)
+
+
+def _possible_marker(strip, box):
+    """The mandatory centre arrow fits entirely in the regular shop scan.
+
+    Resize with the same geometry as the full scoreboard check. Leave a
+    two-pixel interpolation margin, and fall back to the full check if the
+    lane misses any required pixels.
+    """
+    lane = strip.box
+    w,h = box['width'],box['height']
+    x, y = lane['left']-box['left'], box['top']-lane['top']
+    right = x + lane['width']
+    if (x < 0 or right > w or x+2 > .45*w or right-2 < .55*w
+            or y < 0 or y+h > lane['height']):
+        return True
+    pixels = strip.grab(lane)[y:y+h]
+    partial = np.zeros((h,w,pixels.shape[2]), dtype=pixels.dtype)
+    partial[:,x:right] = pixels
+    marker = cv2.resize(partial,(120,36),interpolation=cv2.INTER_LINEAR)[24:33,54:66]
+    return _score_gold(*marker[:,:,:3].astype(np.int16).transpose(2,0,1)).mean() > .20
+
+
 def scoreboard_visible(get_capture, rect):
     """Check both gold rails, the dark band and the downward centre marker."""
-    if rect[3]-rect[1] < 600 or rect[2]-rect[0] < 800:
+    if tab_banner_area(rect[2]-rect[0], rect[3]-rect[1]) is None:
         return False
     box = scoreboard_box(rect)
     try:
-        frame = np.asarray(get_capture().grab(box))
+        capture = get_capture()
+        if isinstance(capture, ProbeStrip) and not _possible_marker(capture, box):
+            return False
+        frame = np.asarray(capture.grab(box))
         if frame.ndim != 3 or frame.shape[:2] != (box['height'], box['width']) or frame.shape[2] < 3:
             return False
-        b, g, r = cv2.resize(frame, (120,36), interpolation=cv2.INTER_LINEAR)[:,:,:3].astype(np.int16).transpose(2,0,1)
+        small = cv2.resize(frame, (120,36), interpolation=cv2.INTER_LINEAR)
+        b, g, r = small[:,:,:3].astype(np.int16).transpose(2,0,1)
     except (OSError, ValueError, RuntimeError, ScreenShotError, cv2.error):
         return False
-    gold = (r>88) & (r-b>24) & (g>60) & (g-b>9)
+    gold = _score_gold(b, g, r)
     rails = gold[13:19]
     if not ((rails[:,:43].mean(axis=1)>.72) & (rails[:,-43:].mean(axis=1)>.72)).any():
         return False
@@ -168,6 +213,17 @@ class ScoreboardProbe:
         self.next_check = 0.
         self._last_visible = False
 
+    @staticmethod
+    def joint_capture(get_capture, rect):
+        """Only the two overlapping checks in this tick share a capture."""
+        probe = None
+        def get_strip():
+            nonlocal probe
+            if probe is None:
+                probe = ProbeStrip(get_capture(), (shop_lane_box(rect),))
+            return probe
+        return get_strip
+
     def poll(self, target, enabled, held, get_capture, now, *, closed_interval=.115, open_interval=.10):
         if not enabled or held:
             self.target = None
@@ -182,11 +238,24 @@ class ScoreboardProbe:
         return visible
 
 
-def wait_tab_edge(delay, key_state, down):
-    """Wake the normal overlay loop on a Tab transition, without running it at 100 Hz."""
+def wait_tab_edge(delay, key_state, down, *, book_down=None, check_tab=True, active=None):
+    """Return False on focus loss, 'book_released' on key-up, else wake normally."""
     deadline = time.monotonic() + delay
     while (left := deadline - time.monotonic()) > 0:
-        if bool(key_state(0x09) & 0x8000) != down:
+        # A lost foreground must abort the wait before either global key read.
+        if active is not None and not active():
+            return False
+        changed = check_tab and bool(key_state(0x09) & 0x8000) != down
+        if changed:
+            if not book_down:
+                return
+            # Tab can change on the same sample as a release. Check only
+            # a previously held book key, and only while still in game.
+            if active is not None and not active():
+                return False
+        if book_down is not None and bool(key_state(BOOK_KEY) & 0x8000) != book_down:
+            return 'book_released' if book_down else None
+        if changed:
             return
         time.sleep(min(.010, left))
 
@@ -241,7 +310,9 @@ def frame_for(scene, size, frames=()):
         columns = tuple((left-x, card_width) for left,_,card_width,_ in frames)
         return 'pick-strip', x, 0, width, limit, columns
     if scene == 'book':
-        width = min(round(1520*h/1080), round(w * .94))
+        # Keep the manual centered and proportional across resolutions. Only
+        # narrow viewports need the side cap. Tab, shop and pick size separately.
+        width = min(round(1440*h/1080), round(w * .89))
         return 'rail', (w-width)//2, round(.07*h), width, round(.86*h), ()
     if scene != 'tab':
         return None
@@ -285,8 +356,10 @@ def _pick_samples(owner, get_capture, x, width, frames):
 class PlaybookHUD:
     settings = GamePreferences()
 
-    def __init__(self, log, *, insights=()):
+    def __init__(self, log, *, insights=(), source_log=None):
         self.log = log
+        self._source_log = source_log
+        self._shown_source = None
         self._insights = insights
         self._route_revision = None
         self.panel = None
@@ -325,7 +398,7 @@ class PlaybookHUD:
         current_revision = revision(), personal_revision(hero)
         if self.identity!=key or current_revision != self._route_revision:
             previous = self.progress if self.identity == key else None
-            self.hide()
+            self.hide(commit_tab=False)
             self._tab_frame = None
             self._ambient_visit = self._ambient_samples = None
             self.identity=key
@@ -377,6 +450,26 @@ class PlaybookHUD:
         self._sync_choice()
         self.drawer = None
 
+    def step_tab_route(self, direction):
+        """Mouse and keyboard share the same selection, including a locked build."""
+        routes = self.progress.routes
+        base = self.progress.main if self.progress.main is not None else self.route
+        for distance in range(1, len(routes)):
+            target = (base + direction * distance) % len(routes)
+            if tab_route_available(routes[target]):
+                self._select_route(target)
+                return
+
+    def _take_tab_actions(self):
+        # Never interpret a stale pick/shop/manual action as a scoreboard click.
+        actions = self.panel.take_actions()
+        if not actions or not self._tab_frame:
+            return
+        _, (_, arrows) = self._tab_frame
+        for action in actions:
+            if action in arrows and action in ('tab-prev', 'tab-next'):
+                self.step_tab_route(1 if action == 'tab-next' else -1)
+
     def _take_book_actions(self):
         """Commit tab clicks in order, even if close was in the same message batch."""
         controls = []
@@ -396,7 +489,7 @@ class PlaybookHUD:
     def invalidate_tab(self):
         self._tab_frame = None
         if self.context and self.context[1] == 'tab':
-            self.hide()
+            self.hide(commit_tab=False)
 
     def apply_settings(self, settings):
         self.settings = settings
@@ -463,24 +556,31 @@ class PlaybookHUD:
             anchor=tooltip=None
         probe=(target,anchor)
         # Require two positive observations. A miss immediately withdraws.
-        self.shop_anchor=anchor if self.probe==probe else None
+        confirmed = anchor if self.probe == probe else None
+        if self._source_log is not None and confirmed is not None and self.shop_anchor is None:
+            self._source_log(f'商店右栏已定位 触发=画面二次确认 时间={time.time():.3f}')
+        self.shop_anchor=confirmed
         self.shop_tooltip=tooltip
         self.probe=probe
         self.next_probe=now+(.032 if anchor else .22)
         return self.shop_anchor is not None
 
-    def hide(self):
+    def hide(self, *, commit_tab=True):
         self._pick_sparks = None
         if self.identity is None:
             self._ambient_visit = self._ambient_samples = None
         if self.panel and self.panel.desired:
-            # Releasing ~ or opening Tab can hide the manual before its next
-            # show(). The native panel discards queued clicks when hidden.
-            if (self.context and self.context[:2] == (self.identity, 'book')
+            # A completed click and key release can arrive in the same tick.
+            # Hiding the native panel clears its action queue.
+            if (self.context and self.context[0] == self.identity
                     and self.context[-1] and self.panel.visible and not self.panel.disabled):
-                self._take_book_actions()
+                if self.context[1] == 'book':
+                    self._take_book_actions()
+                elif self.context[1] == 'tab' and commit_tab and self.settings.tab_strip_enabled:
+                    self._take_tab_actions()
             self.panel.hide()
         self.context = self.signature = None
+        self._shown_source = None
         self._shop_regions = {}
         self._shop_over = None
         self.drawer=None
@@ -547,14 +647,28 @@ class PlaybookHUD:
             return True
         return False
 
+    def _record_source(self, scene, state, visit):
+        # Only after a visible commit. Ignore repaints, paging and ordinary
+        # heartbeats. Never log player identifiers, item IDs or raw API data.
+        if self._source_log is None:
+            return
+        bag = self.progress.inventory
+        key = (scene, visit, state.get('heroId'), bag)
+        if key == self._shown_source:
+            return
+        self._shown_source = key
+        status = '缺失或无效' if bag is None else ('空' if not bag else '有效')
+        at = state.get('wall')
+        stamp = f'{at:.3f}' if type(at) in (float, int) else '未知'
+        self._source_log(f'面板取数 场景={scene} 状态源=2999 状态时间={stamp} '
+                         f'英雄={state["heroId"]} 装备={status} 推荐=本地 提交时间={time.time():.3f}')
+
     def show(self, owner, scene, state, shortcuts, key_state, frames=(), *, visit=0,
              offer=None, observed=(), interactive=True, get_capture=None, tab_active=None):
         if ((scene == 'tab' and not self.settings.tab_strip_enabled)
                 or (scene == 'shop' and not self.settings.shop_panel_enabled)):
             self.hide()
             return False
-        if scene=='tab':
-            interactive=False
         if self.panel and self.panel.disabled:
             return False
         hero = state.get('heroId')
@@ -596,7 +710,7 @@ class PlaybookHUD:
                 self.route = self.followed
             self.route_visit = route_visit
         if self.context != context:
-            self.hide()
+            self.hide(commit_tab=interactive)
             self.context = context
             if scene == 'book':
                 self.expanded = True
@@ -604,7 +718,10 @@ class PlaybookHUD:
         visible = bool(panel and panel.visible and not panel.disabled)
         clicks = []
         if visible and interactive:
-            clicks = self._take_book_actions() if scene == 'book' else panel.take_actions()
+            if scene == 'tab':
+                self._take_tab_actions()
+            else:
+                clicks = self._take_book_actions() if scene == 'book' else panel.take_actions()
         saved_visit, hidden = self.dismissed.get(scene,(None,set()))
         if saved_visit != visit_key:
             hidden = set()
@@ -638,7 +755,7 @@ class PlaybookHUD:
         insight_patch=None
         if scene=='book' and progress.insights and state.get('gameMode')=='KIWI':
             insight_patch=build_patch(state.get('gameBuild') or (state.get('headliner') or {}).get('gameBuild'))
-        step = self.keys.poll(scene != 'book' and interactive and visible and shortcuts and count > 1, key_state)
+        step = self.keys.poll(scene in ('pick','shop') and interactive and visible and shortcuts and count > 1, key_state)
         for action in clicks + ([step] if step else []):
             if action in ('prev', 'next'):
                 if scene == 'book':
@@ -679,9 +796,6 @@ class PlaybookHUD:
                 self._sync_choice()
                 self.route=progress.main if progress.main is not None else 0
                 self.drawer=None
-            elif scene=='tab' and action.startswith('held-'):
-                progress.mark(int(action[5:]))
-                self._sync_choice()
             elif (action=='swap' and scene=='shop' and SWAPS.keys()<=progress.held
                   and progress.routes[self.route]['id']=='draven-home-office'
                   and progress.routes[self.route].get('swaps') is None):
@@ -789,5 +903,7 @@ class PlaybookHUD:
             self.hover_rect=spots.hover_rect
             self.detail_pages=spots.detail_pages
             self.signature = signature
+            if panel.visible and live_panel_state(state):
+                self._record_source(scene, state, visit)
             return panel.visible
         return False

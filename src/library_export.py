@@ -1,5 +1,6 @@
 """Read-only desktop projection of the same local snapshot used by the HUD."""
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -13,6 +14,17 @@ TIERS = {'prismatic': '棱彩', 'gold': '金色', 'silver': '银色'}
 ROLES = {'fighter': '战士', 'mage': '法师', 'assassin': '刺客',
          'tank': '坦克', 'marksman': '射手', 'support': '辅助'}
 UNRESOLVED = re.compile(r'@|%i:|[<>{}]|https?://')
+
+
+def snapshot_beijing(value):
+    """Use the same UTC+08:00 cutoff as the data page, independent of the PC time zone."""
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if stamp.utcoffset() is not None:
+            return stamp.astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+    return '统计截止时间未知'
 
 
 def encode(value):
@@ -210,7 +222,7 @@ def export(desktop=False):
             routes.append(route_view(row, missing))
     equipment = [dict(Id=key, Name=name) for key, name in items.items()]
     result = dict(Revision=meta.get('knowledgeBaseRevision', ''),
-                  Patch=meta['patch'], Snapshot=meta['snapshotAt'][:16].replace('T', ' '),
+                  Patch=meta['patch'], Snapshot=snapshot_beijing(meta['snapshotAt']),
                   Sequence=meta['sourceSeq'], Threshold=meta['lowSampleThreshold'], Heroes=heroes,
                   Runes=runes, Historical=list(historical.values()), Items=equipment, Routes=routes, Pairs=pairs)
     if desktop:

@@ -5,6 +5,47 @@ import panel_design
 import panel_tactical
 
 class ChoiceLayout(unittest.TestCase):
+    def test_default_symbol_grows_without_resizing_other_content(self):
+        import card_presets as cp
+        rows = panel_design.normalize(self.event((3004, 3071, 2091)), 'popup')['rows']
+        for i, row in enumerate(rows):
+            row.update(portraitHeroId=800, low=i == 2)
+            for compact, h, end in ((False, 180, 81), (True, 90, 34)):
+                before = cp.render(row, 'signOnly', compact, symbol_size=0)
+                after = cp.render(row, 'signOnly', compact)
+                self.assertEqual(after.size, (644, h))
+                if i < 2:
+                    self.assertEqual(before.tobytes(), after.tobytes())
+                else:
+                    self.assertGreater(cp.footer_symbol_size(row['id'], compact), 28 if compact else 48)
+                    self.assertNotEqual(before.tobytes(), after.tobytes())
+                    for rect in ((0,end,644,h), (0,0,288,end), (356,0,644,end)):
+                        self.assertEqual(before.crop(rect).tobytes(), after.crop(rect).tobytes())
+        self.assertEqual(cp.footer_symbol_size(None, False), 48)
+        self.assertFalse(cp._symbol_span(Image.new('RGBA', (48,48), (255,255,255,0))))
+
+    def test_enlarging_default_icon_cannot_change_card_location_or_grade(self):
+        import card_presets as cp
+        rows = panel_design.normalize(self.event((2091, 2091, 2091)), 'popup')['rows']
+        frame = Image.new('RGB', (1954, 1058))
+        frames = [(i*655, 0, 644, 1058) for i in range(3)]
+        initial = choice_layout.place_footers(frames, frame.size, (None,)*3)
+        # End the middle card's last line four pixels above the original icon.
+        old = cp.render(rows[1], 'signOnly', symbol_size=0)
+        y = old.getchannel('A').point(lambda x: 255 if x>4 else 0).getbbox()[1]
+        ImageDraw.Draw(frame).rectangle((855, 760, 1099, 790+y-5), fill='white')
+        result = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
+        self.assertEqual(result['footerHeights'], [180,180,180])
+        self.assertEqual(result['bands'], choice_layout.place_footers(frames,frame.size,[180]*3)['bands'])
+        sizes = result['footerSymbols']
+        self.assertEqual(sizes[0], sizes[2])
+        self.assertGreater(sizes[0], 48)
+        self.assertGreaterEqual(sizes[1], 48)
+        self.assertLess(sizes[1], sizes[0])
+        preview, pos = choice_layout.render_presets(result, rows, 'signOnly', rank_above=True)
+        self.assertEqual(pos, (0,790))
+        self.assertEqual(preview.crop((655,0,1299,180)).tobytes(),old.tobytes())
+
     def test_reroll_checks_current_geometry_and_recomputes_footer_heights(self):
         from unittest.mock import Mock, patch
         import overlay
@@ -16,15 +57,57 @@ class ChoiceLayout(unittest.TestCase):
         with (patch.object(shower, 'choice_capture', return_value=Mock()),
               patch.object(overlay, 'choice_visibility_occlusions', return_value=([], [])),
               patch.object(choice_layout, 'still_visible', return_value=True) as rails,
-              patch.object(choice_layout, 'captured_detail_lane', return_value='below')):
+              patch.object(choice_layout, 'captured_detail_lane', return_value='blocked')):
             result = shower.reroll_layout(key, rect, (90, None, 180))
             self.assertEqual(result['frames'], frames)
             self.assertEqual(result['footerHeights'], [90, None, 180])
-            self.assertEqual(shower.choice_detail_lane, 'below')
+            self.assertEqual(shower.choice_detail_lane, 'blocked')
             self.assertIsNone(shower.reroll_layout(('another-offer', 42, rect, 3), rect, (180,)*3))
             rails.assert_called_once()
             rails.return_value = False
             self.assertIsNone(shower.reroll_layout(key, rect, (180,)*3))
+
+    def test_detail_over_card_blocks_even_when_space_under_cards_is_clear(self):
+        from unittest.mock import Mock
+        import numpy as np
+
+        for width, height, count in ((1280, 720, 3), (1920, 1080, 4)):
+            frames = choice_layout.viewport_frames(width, height, count)
+            x, y, w, h = frames[-1]
+            left, top = -width, 37
+            rect = (left, top, left + width, top + height)
+            pixels = np.zeros((height, width, 3), dtype=np.uint8)
+            reads = []
+
+            def line(start, row, end):
+                reads.append(row)
+                return pixels[row, start:end]
+
+            def grab(box):
+                self.assertEqual(box['height'], 1)
+                start = box['left'] - left
+                rgb = line(start, box['top'] - top, start + box['width'])
+                return rgb[None, :, ::-1]
+
+            capture = Mock(grab=grab)
+            witness = (x + w//4, y + round(h*.82), w//2, w//2)
+            for fraction in (.70, .82, .94):
+                with self.subTest(count=count, fraction=fraction):
+                    reads.clear()
+                    row = y + round(h*fraction)
+                    # Isolate one native tooltip scanline. The old fallback strip stays empty.
+                    pixels[row, x:x+w] = (8, 12, 16)
+                    pixels[row, (x, x+w-1)] = (165, 125, 60)
+                    self.assertEqual(choice_layout.detail_lane((width, height), frames, line), 'blocked')
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames), 'blocked')
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames, witness),
+                                     ('blocked', False))
+                    self.assertTrue(all(y <= scan < y+h for scan in reads))
+                    pixels[row] = 0
+                    self.assertIsNone(choice_layout.detail_lane((width, height), frames, line))
+                    self.assertIsNone(choice_layout.captured_detail_lane(capture, rect, frames))
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames, witness),
+                                     (None, True))
 
     def event(self, identifiers):
         from card_presets import official_cards
@@ -48,7 +131,7 @@ class ChoiceLayout(unittest.TestCase):
         layout = choice_layout.place_footers(frames, (1954, 1058), (180, 90, None))
         self.assertEqual(layout['bands'], [(0, 790, 644, 970), (655, 880, 1299, 970), None])
 
-    def test_unreviewed_cards_share_a_compact_line_above_native_badges(self):
+    def test_side_badges_in_transparent_margins_keep_original_sizes_and_positions(self):
         frames = [(0, 0, 644, 1058), (655, 0, 644, 1058), (1310, 0, 644, 1058)]
         frame = Image.new('RGB', (1954, 1058))
         native = ImageDraw.Draw(frame)
@@ -59,9 +142,38 @@ class ChoiceLayout(unittest.TestCase):
         measured = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
 
         self.assertFalse(measured['needsFooterProbe'])
-        self.assertEqual(measured['footerHeights'], [90, 90, 90])
-        self.assertEqual([box[1] for box in measured['bands']], [843, 843, 843])
-        self.assertTrue(all(box[3] < 952 for box in measured['bands']))
+        self.assertEqual(measured['footerHeights'], [180, 180, 180])
+        self.assertEqual([box[1] for box in measured['bands']], [790, 790, 790])
+        self.assertFalse(measured['tightSides'])
+
+    def test_zed_offer_keeps_all_three_original_icons_during_a_small_vertical_shift(self):
+        import card_presets
+        frames = [(x, 384, 645, 1053) for x in (858, 1599, 2340)]
+        frame = Image.new('RGB', (3840, 2160), '#061218')
+        native = ImageDraw.Draw(frame)
+        for x, _, _, _ in frames[:2]:
+            native.rectangle((x+143,1322,x+254,1357), fill='gold')
+        native.rectangle((970,1163,1395,1188), fill='white')
+        # Add one final line on the third card to exercise downward clearance.
+        native.rectangle((2540,1199,2780,1209), fill='white')
+        rows = panel_design.normalize(dict(self.event((3088,1326,2119)),heroId=238,
+                                           showCardChampionPortrait=True),'popup')['rows']
+        for row in rows:
+            row.update(otherDiff=-.013, deltaTierMean=-.017)
+        initial = choice_layout.place_footers(frames, frame.size, (None,)*3)
+        layout = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
+        self.assertEqual(layout['footerHeights'], [180,180,180])
+        self.assertFalse(layout['tightSides'])
+        self.assertEqual(layout['bands'][1][1],1170)
+        self.assertGreater(layout['bands'][2][1],1170)
+        art, (left,top) = choice_layout.render_presets(layout,rows,'signOnly',rank_above=True)
+        for row, (l,t,r,b) in zip(rows,layout['bands']):
+            expected = card_presets.render(row,'signOnly',compact=False,rank_above=True)
+            expected = expected.resize((r-l,b-t), Image.Resampling.LANCZOS)
+            actual = art.crop((l-left,t-top,r-left,b-top))
+            layer = Image.new('RGBA', expected.size)
+            layer.alpha_composite(expected)
+            self.assertTrue(actual.tobytes() == layer.tobytes(), row['name'])
 
     def compact_layout_between_body_and_badge(self, body_bottom):
         frames = [(0, 0, 644, 1058), (655, 0, 644, 1058), (1310, 0, 644, 1058)]
@@ -80,11 +192,164 @@ class ChoiceLayout(unittest.TestCase):
         self.assertFalse(measured['needsFooterProbe'])
         self.assertTrue(all(measured['bands']))
 
-    def test_unreviewed_compact_rejects_tight_gap_between_body_and_native_badge(self):
-        # The original 71-row gap would overlap the middle card's native text.
+    def test_side_badge_does_not_block_center_below_the_last_line(self):
+        # The central icon and rate can extend below a badge on the left.
         measured = self.compact_layout_between_body_and_badge(866)
-        self.assertTrue(measured['needsFooterProbe'])
-        self.assertIsNone((measured['bands'] or [None] * 3)[1])
+        self.assertEqual(measured['footerHeights'], [180,90,180])
+        self.assertGreater(measured['bands'][1][1], 866)
+        self.assertGreater(measured['bands'][1][3], 938)
+        blocked = self.compact_layout_between_body_and_badge(918)
+        self.assertTrue(blocked['needsFooterProbe'])
+        self.assertIsNone(blocked['bands'][1])
+
+    def test_blocked_geometry_is_local_and_has_no_pixels(self):
+        for body in (852, 918):
+            result = self.compact_layout_between_body_and_badge(body)
+            reason = result['_fullSizeBlocked'][2]
+            self.assertIn(reason[0], ('collision', 'gap'))
+            self.assertEqual(reason[1:3], (644,1058))
+            self.assertTrue(all(isinstance(n,int) for n in reason[1:]))
+            self.assertFalse(any(i in result['_fullSizeBlocked'] for i,h in
+                                 enumerate(result['footerHeights'],1) if h==180))
+        frames = [(i*655, 0, 644, 1058) for i in range(3)]
+        layout = choice_layout.place_footers(frames, (1954,1058), (None,)*3)
+        layout['_fullSizeBlocked'] = {2: ('collision', 1, 1, 0, 1)}
+        rows = panel_design.normalize(self.event((1211, 1301, 3132)), 'popup')['rows']
+        result = choice_layout.fit_live_footers(Image.new('RGB',(1954,1058)),layout,rows,'signOnly')
+        self.assertNotIn('_fullSizeBlocked', result)
+
+    def test_visible_badge_measured_per_card_even_after_partial_upload(self):
+        import numpy as np
+        import cv2
+        for count in (3, 4):
+            frames = [(i * 741, 0, 645, 1053) for i in range(count)]
+            frame = Image.new('RGB', (count*741, 1053))
+            native = ImageDraw.Draw(frame)
+            # 4K: body through y=1278, side tags starting at y=1322.
+            for x, _, _, _ in frames[1:]:
+                native.rectangle((x+143, 938, x+254, 974), fill='gold')
+            native.rectangle((741+98, 869, 741+544, 894), fill='white')
+            native.rectangle((1482+89, 747, 1482+549, 774), fill='white')
+            if count == 4:
+                native.rectangle((2223+87, 790, 2223+555, 974), fill='white')
+            rows = panel_design.normalize(self.event((2087, 3048, 1079, 1054)[:count]), 'popup')['rows']
+            for row in rows:
+                row.update(portraitHeroId=4, otherDiff=-.081, deltaTierMean=-.066)
+            for first in (None, 180):
+                initial = choice_layout.place_footers(frames, frame.size, [first]+[None]*(count-1))
+                result = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
+                self.assertEqual(result['footerHeights'], [180,90,180,None][:count])
+                self.assertEqual(result['needsFooterProbe'], count == 4)
+                if first:
+                    self.assertEqual(result['bands'][0], initial['bands'][0])
+                art, (l,t) = choice_layout.render_presets(result, rows, 'signOnly', rank_above=True)
+                native_mask = choice_layout._bright_footer_pixels(np.asarray(frame))
+                guard = cv2.dilate(native_mask, np.ones((9,9), np.uint8))
+                self.assertFalse(np.any(guard[t:t+art.height,l:l+art.width] &
+                                        (np.asarray(art.getchannel('A'))>4)))
+                self.assertIn(1, art.info['rate_anchors'])
+                self.assertIn(2, art.info['rate_anchors'])
+
+    def test_extra_reward_lines_move_intact_groups_only_on_the_blocked_card(self):
+        import cv2
+        import numpy as np
+
+        rows = panel_design.normalize(self.event((2087, 2107, 1079, 3048)), 'popup')['rows']
+        for row in rows:
+            row.update(portraitHeroId=4, otherDiff=.029, deltaTierMean=-.066)
+        frames = [(i*741, 0, 645, 1053) for i in range(4)]
+        frame = Image.new('RGB', (741*4, 1053))
+        brush = ImageDraw.Draw(frame)
+        for i, (x, _, w, h) in enumerate(frames[1:], 1):
+            # Original task/reward, optional broad or narrow extra line,
+            # left badge, Poro and the sloping bottom corners.
+            for y in (810, 870):
+                brush.rectangle((x+146,y,x+498,y+24), fill='white')
+            if i == 2:
+                brush.rectangle((x+146,900,x+498,924), fill='white')
+            if i == 3:
+                brush.rectangle((x+260,930,x+384,954), fill='white')
+            brush.rectangle((x+143,938,x+254,973), fill='white')
+            brush.rectangle((x,918,x+99,990), fill='white')
+            brush.polygon([(x,980),(x+110,980),(x+322,1006),(x+w-110,980),
+                           (x+w-1,980),(x+w-1,h-1),(x,h-1)],fill='white')
+        initial = choice_layout.place_footers(frames,frame.size,(180,None,None,None))
+        fit = choice_layout.fit_live_footers(frame,initial,rows,'signOnly')
+        self.assertEqual(fit['footerHeights'], [180,90,90,90])
+        self.assertEqual(fit['bands'][0], initial['bands'][0])
+        self.assertEqual({j:len(parts) for j,parts in fit['footerParts'].items()}, {1:3,2:5,3:5})
+        image, (left,top) = choice_layout.render_presets(fit,rows,'signOnly',rank_above=True)
+        guard = cv2.dilate(choice_layout._bright_footer_pixels(np.asarray(frame)),
+                           np.ones((9,9),np.uint8))
+        self.assertFalse((guard[top:top+image.height,left:left+image.width] &
+                          (np.asarray(image.getchannel('A')) > 4)).any())
+        def visible_pixels(art):
+            rgba = np.asarray(art)
+            return np.sort(rgba.view(np.uint32).reshape(rgba.shape[:2])[rgba[:,:,3] > 4])
+        for j in range(1,4):
+            l,t,r,b = fit['bands'][j]
+            original = choice_layout._live_art(rows[j],'signOnly',90,True,r-l,b-t,
+                                               'sides',symbol_size=28)
+            actual = image.crop((l-left,t-top,r-left,b-top))
+            np.testing.assert_array_equal(visible_pixels(original),visible_pixels(actual))
+            self.assertIn(j,image.info['rate_anchors'])
+        self.assertEqual(choice_layout.fit_live_footers(frame,fit,rows,'signOnly'),fit)
+
+    def test_compact_reflow_refuses_connected_ink_and_unknown_slots(self):
+        import numpy as np
+        row = panel_design.normalize(self.event((1079,)), 'popup')['rows'][0]
+        row.update(portraitHeroId=4, otherDiff=.029, deltaTierMean=-.066)
+        art = choice_layout._live_art(row,'signOnly',90,True,644,90,'sides',symbol_size=28)
+        occupied = np.zeros((300,644),dtype=np.uint8)
+        occupied[140:160,146:499] = 1
+        occupied[185:210,146:499] = 1
+        lines = np.flatnonzero(occupied[:,322])
+        def recover(image):
+            return choice_layout._compact_parts(image,occupied,214,290,lines,4)
+        self.assertIsNotNone(recover(art))
+        for box in ((224,1,226,20),(310,32,312,34),(330,56,332,58)):
+            crossed = art.copy()
+            ImageDraw.Draw(crossed).rectangle(box,fill='white')
+            self.assertIsNone(recover(crossed))
+        frame = Image.new('RGB',(644,1058))
+        layout = choice_layout.place_footers([(0,0,644,1058)],frame.size,[None])
+        unknown = choice_layout.fit_live_footers(frame,layout,[dict(row,id=None)],'signOnly')
+        self.assertIsNone(unknown['bands'])
+        self.assertNotIn('footerParts',unknown)
+
+    def test_original_compact_icon_name_hero_and_rate_survive_down_to_720p(self):
+        import numpy as np
+        import cv2
+        original = Image.new('RGB', (3840, 2160))
+        brush = ImageDraw.Draw(original)
+        brush.rectangle((1697, 1253, 2143, 1278), fill='white')
+        brush.rectangle((1742, 1322, 1853, 1357), fill='gold')
+        rows = panel_design.normalize(self.event((2087, 3048, 1079)), 'popup')['rows']
+        rows[1].update(portraitHeroId=4, otherDiff=-.081, deltaTierMean=-.066)
+        for h in (720, 900, 1080, 1440, 1800, 2160):
+            with self.subTest(height=h):
+                frame = original.resize((round(h*16/9), h), Image.Resampling.LANCZOS)
+                frames = [tuple(round(v*h/720) for v in f)
+                          for f in choice_layout.viewport_frames(1280,720,3)]
+                initial = choice_layout.place_footers(frames, frame.size, (180,None,180))
+                result = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
+                self.assertEqual(result['footerHeights'], [180,90,180])
+                art, (l,t) = choice_layout.render_presets(result, rows, 'signOnly', rank_above=True)
+                mask = choice_layout._bright_footer_pixels(np.asarray(frame.crop((l,t,l+art.width,t+art.height))))
+                pad = round(h/540)
+                guard = cv2.dilate(mask, np.ones((2*pad+1, 2*pad+1), np.uint8))
+                self.assertFalse(np.any(guard & (np.asarray(art.getchannel('A'))>4)))
+                self.assertIn(1, art.info['rate_anchors'])
+
+    def test_centered_copy_must_not_be_treated_as_side_badge(self):
+        frames = [(i*655, 0, 644, 1058) for i in range(3)]
+        frame = Image.new('RGB', (1954, 1058))
+        ImageDraw.Draw(frame).rectangle((655+128, 920, 655+490, 970), fill='white')
+        initial = choice_layout.place_footers(frames, frame.size, (180, None, 180))
+        rows = panel_design.normalize(self.event((2087, 3048, 1079)), 'popup')['rows']
+        result = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
+        self.assertEqual(result['footerHeights'], [180, None, 180])
+        self.assertTrue(result['needsFooterProbe'])
 
     def test_unreviewed_compact_does_not_cover_long_native_description(self):
         frames = [(0, 0, 644, 1058), (655, 0, 644, 1058), (1310, 0, 644, 1058)]
@@ -125,7 +390,10 @@ class ChoiceLayout(unittest.TestCase):
                     if initial['bands']:
                         brush.rectangle(initial['bands'][2-long_card], fill='white')
                     result = choice_layout.fit_live_footers(frame, initial, rows, 'signOnly')
-                    self.assertEqual(result['footerHeights'], expected)
+                    wanted = expected.copy()
+                    if held[2] and not previous[2]:
+                        wanted[2] = 180  # can slide a normal footer under the short last line
+                    self.assertEqual(result['footerHeights'], wanted)
                     self.assertFalse(result['needsFooterProbe'])
                     self.assertTrue(all(result['bands']))
                     if initial['bands']:
@@ -259,7 +527,9 @@ class ChoiceLayout(unittest.TestCase):
                 for i, height in ((1, 180), (2, 90)):
                     band = choice_layout.place_footers([frames[i]], picture.size, [height])['bands'][0]
                     x = (band[0]+band[2])//2
-                    brush.rectangle((x-25, band[1]+3, x+25, band[1]+7), fill='white')
+                    # Block downward movement too. A thin line at the top
+                    # of the band can now be cleared by translating it.
+                    brush.rectangle((x-25, band[1]+3, x+25, band[1]+(34 if i==1 else 27)), fill='white')
 
                 capture = Mock()
                 def feed(im):
@@ -296,7 +566,7 @@ class ChoiceLayout(unittest.TestCase):
                             ImageDraw.Draw(covered).rectangle((x+w//3, y+round(h*.77),
                                                                x+2*w//3, y+round(h*.91)), fill='white')
                         feed(covered)
-                        shower.show(dict(event, offerId='second'))
+                        shower.show(dict(event, offerId='second'), retry_footer=True, retry_only=True)
                         self.assertIsNone(shower.choice_probe['bands'])
                         self.assertFalse(shower.inline_placed)
                         self.assertEqual(side.show_image.call_count, 3)
@@ -452,7 +722,7 @@ class ChoiceLayout(unittest.TestCase):
             self.assertGreater(side.inline_anchor[0], shower.choice_probe['frames'][0][0] +
                                shower.choice_probe['frames'][0][2])
 
-            # A tall native tooltip covers both safe placements; retain the probe for recovery.
+            # Keep the measured card geometry while a native tooltip hides the overlay.
             inline.hide.reset_mock()
             shower.choice_detail_lane = 'blocked'
             self.assertTrue(shower.show(occluded))
@@ -500,11 +770,25 @@ class ChoiceLayout(unittest.TestCase):
                 self.assertTrue(shower.inline_placed)
                 self.assertEqual(shower.choice_probe['footerHeights'], [90, 180, 180])
                 layouts.append(shower.choice_probe['bands'])
-                shower.choice_detail_lane = 'below'
+                initial_anchor = inline.inline_anchor
+                initial_pixels = inline.show_image.call_args.args[0].tobytes()
+                inline.reset_mock()
+                side.reset_mock()
+                shower.choice_detail_lane = 'blocked'
                 self.assertTrue(shower.show(self.event((2102, 1048, 1058))))
+                self.assertFalse(shower.inline_placed)
+                inline.hide.assert_called_once()
+                side.hide.assert_called_once()
+                inline.show_image.assert_not_called()
+                side.show_image.assert_not_called()
                 self.assertEqual(shower.choice_probe['footerHeights'], [90, 180, 180])
                 shower.choice_detail_lane = None
                 self.assertTrue(shower.show(self.event((2102, 1048, 1058))))
+                self.assertTrue(shower.inline_placed)
+                inline.show_image.assert_called_once()
+                side.show_image.assert_called_once()
+                self.assertEqual(inline.inline_anchor, initial_anchor)
+                self.assertEqual(inline.show_image.call_args.args[0].tobytes(), initial_pixels)
                 self.assertEqual(shower.choice_probe['bands'], layouts[-1])
                 capture.grab.assert_called_once()
         self.assertEqual(layouts[0], layouts[1])
@@ -516,6 +800,98 @@ class ChoiceLayout(unittest.TestCase):
         retry.record('same-choice', False, .2)
         self.assertEqual(retry.attempt, 1)
         self.assertTrue(retry.due('same-choice', .5))
+
+    def test_transient_footer_retry_preserves_partial_row_until_gap_opens(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import overlay
+
+        # Replay the observed missing/missing/filled sequence with controlled
+        # pixels and a synthetic clock. Never open a window or capture a screen.
+        monitor = dict(left=0, top=0, width=1280, height=720)
+        frames = choice_layout.viewport_frames(1280, 720, 3)
+        clear = Image.new('RGB', (1280, 720), (5, 17, 21))
+        for x, y, w, h in frames:
+            ImageDraw.Draw(clear).rectangle((x, y, x+w-1, y+h-1), outline=(220,190,145), width=6)
+        event = self.event((1048, 1058, 2102))
+        event.update(offerId='anonymity-check', headliner={'gameBuild': 'unreviewed'})
+        for n in (1, 3):
+            blocked = clear.copy()
+            for x, y, w, h in frames[:n]:
+                ImageDraw.Draw(blocked).rectangle((x+w//3, y+round(h*.74), x+2*w//3,
+                                                    y+round(h*.92)), fill='white')
+            side = Mock(mon=monitor, target_kind='game', target_hwnd=42,
+                        target_rect=(0,0,1280,720), visible=False)
+            mini = Mock(visible=True)
+            retry = choice_layout.LayoutRetry()
+            with (self.subTest(occupied=n),
+                  patch.object(overlay, 'monitors', return_value=[monitor]),
+                  patch.object(overlay, 'Panel', return_value=mini),
+                  patch.object(overlay, 'log') as logger,
+                  patch.object(overlay, 'game_visible', return_value=True)):
+                sh = overlay.Shower()
+                sh.panel, sh.last_idx = side, 0
+                sh.panel_for = Mock(return_value=side)
+                sh._choice_capture = Mock()
+                for idx,(frame, at) in enumerate(((blocked,0.),(blocked,.101),(clear,.302))):
+                    if idx:
+                        self.assertTrue(retry.due('offer', at))
+                    sh._choice_capture.grab.return_value = SimpleNamespace(size=frame.size, rgb=frame.tobytes())
+                    self.assertTrue(sh.show(event, retry_footer=bool(idx), retry_only=bool(idx)))
+                    side.visible = True
+                    with patch.object(overlay.time, 'monotonic', return_value=at):
+                        overlay._record_footer(retry, 'offer', sh, False, at)
+                    if idx < 2:
+                        self.assertEqual(sh.choice_probe['footerHeights'], [None]*n + [180]*(3-n))
+                        self.assertEqual(side.show_image.call_count, 1)
+                        self.assertEqual(mini.show_image.call_count, int(n < 3))
+                self.assertEqual(sh.choice_probe['footerHeights'], [180]*3)
+                self.assertTrue(sh.inline_placed)
+                self.assertFalse(retry.due('offer', 100))
+                records = [json.loads(call.args[0].split(' ', 1)[1]) for call in logger.call_args_list
+                           if call.args[0].startswith('卡底补位 ')]
+                self.assertEqual([r['reason'] for r in records], ['no_safe_gap']*2 + ['ready'])
+                self.assertEqual([r['missing'] for r in records], [list(range(1, n+1))]*2 + [[]])
+                self.assertEqual([r['nextMs'] for r in records], [100, 200, None])
+                self.assertEqual([r['elapsedMs'] for r in records], [0, 101, 302])
+                self.assertNotIn('anonymity-check', str(records))
+
+    def test_footer_retries_are_bounded_and_do_not_cross_offers(self):
+        retry = choice_layout.LayoutRetry()
+        at = 0.
+        for i in range(6):
+            diagnostic = retry.record('first', False, at, footer=True)
+            self.assertEqual(diagnostic['attempt'], i)
+            self.assertFalse(retry.due('other', 100))
+            self.assertIsNone(retry.record('first', False, at+.01, footer=True))
+            at = retry.at
+        self.assertAlmostEqual(at, 4.2)
+        self.assertIsNone(retry.record('first', False, at, footer=True)['nextMs'])
+        self.assertFalse(retry.due('first', 100))
+        self.assertIsNone(retry.record('first', False, 101, footer=True))
+        self.assertEqual(retry.record('second', False, 102, footer=True)['nextMs'], 100)
+        self.assertEqual(retry.record('second', True, 102.2)['elapsedMs'], 200)
+        self.assertFalse(retry.due('second', 200))
+
+    def test_missing_frames_and_tooltips_never_use_the_fast_footer_path(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import overlay
+
+        for lane, state, reason in ((None, None, 'frame_missing'),
+                                    ('blocked', {'needsFooterProbe':True}, 'detail')):
+            sh = SimpleNamespace(choice_probe=state, choice_detail_lane=lane,
+                                 inline_placed=False, choice_glow_input=({}, [{'id':1048}]*3))
+            with patch.object(overlay, 'log') as logger:
+                retry = choice_layout.LayoutRetry()
+                overlay._record_footer(retry, 'hidden', sh, False, overlay.time.monotonic())
+                data = json.loads(logger.call_args.args[0].split(' ', 1)[1])
+                self.assertEqual((data['reason'],data['nextMs']), (reason,500))
+                overlay._record_footer(retry, 'hidden', sh, True, overlay.time.monotonic())
+                self.assertFalse(retry.due('hidden', float('inf')))
+                logger.assert_called_once()
 
     def test_retry_stops_after_three_attempts_and_resets_for_new_choice(self):
         retry=choice_layout.LayoutRetry()
@@ -641,7 +1017,16 @@ class ChoiceLayout(unittest.TestCase):
             expected=panel_tactical.choice(ev,1,embedded=True).crop((16,177+i*136,345,300+i*136))
             self.assertEqual(image.crop((x,0,x+329,123)).tobytes(),expected.tobytes())
 
-    def test_card_keeps_comparable_numbers_in_tooltip_lane_and_breakdown_in_sidebar(self):
+    def test_stale_detail_flag_cannot_crop_rows_or_paint_a_dark_strip(self):
+        event = {'slots': [['a'], ['b'], ['c']]}
+        layout = {'bands': [(x, 0, x+329, 123) for x in (0, 400, 800)]}
+        expected, anchor = choice_layout.render(event, layout)
+        actual, position = choice_layout.render(event, dict(layout, detailLane=True))
+        self.assertEqual(position, anchor)
+        self.assertEqual(actual.size, expected.size)
+        self.assertTrue(actual.tobytes() == expected.tobytes())
+
+    def test_card_keeps_comparable_numbers_in_embedded_rows_and_breakdown_in_sidebar(self):
         event={'winrate':{'rows':[
             {'id':2099,'name':'飞升仪式','rankInTier':35,'tierTotal':45,
              'stat':{'wr':.512,'games':65812,'sample':{'currentGames':5144,'previousGames':60668,'previousPatch':'16.22'}}},

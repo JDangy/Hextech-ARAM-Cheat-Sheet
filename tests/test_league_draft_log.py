@@ -30,11 +30,182 @@ class DraftLogTest(unittest.TestCase):
         with self.path.open('ab') as f:
             f.write(b'000035.001|   OKAY|    '+line.encode()+ (b'\n' if ending else b''))
 
-    def session(self,hero,cell=7,ending=True):
+    def session(self,hero,cell=7,ending=True,**extra):
         row=dict(myTeam=[dict(cellId=5,championId=53),dict(cellId=7,championId=hero,gameName='hidden')],
                  localPlayerCellId=cell,benchEnabled=True,benchChampions=[dict(championId=29)],
                  allowSubsetChampionPicks=True,actions=[[dict(actorCellId=7,type='pick',completed=bool(hero))]])
+        row.update(extra)
         self.write('rcp-be-lol-champ-select| /lol-champ-select/v1/session: '+json.dumps(row),ending)
+
+    def queued_select(self, mode='KIWI', custom=False, create=True, ready=True, refresh=None):
+        self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterQueue 'Gameflow::Matchmaking'")
+        self.write('rcp-be-lol-gameflow| UpdateQueueData: '+json.dumps(dict(gameMode=mode, isCustom=custom)))
+        if ready:
+            self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterReadyCheck 'Gameflow::ReadyCheck'")
+        if refresh:
+            self.write('rcp-be-lol-gameflow| UpdateQueueData: '+json.dumps(dict(gameMode=refresh, isCustom=False)))
+        if create:
+            self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterChampSelect 'Gameflow::ChampSelect'")
+
+    def test_phase_available_session_down_needs_a_live_confirmed_event(self):
+        self.session(23, queueId=2400)
+        self.phase.return_value = 'ChampSelect'
+        with patch.object(gs, 'lcu_draft', return_value=None), patch.object(gs, '_refresh_champions'):
+            cold = self.tracker.poll()
+            self.assertNotIn('gameMode', cold)
+            self.assertNotIn('draft', cold)
+            self.session(11, queueId=2400)
+            row = self.tracker.poll()
+            self.assertEqual((row['source'], row['heroId'], row['gameMode']),
+                             ('client-log-champ-select', 11, 'KIWI'))
+            self.assertNotIn('hidden', str(row))
+            self.reader.session_at -= 13
+            self.write("other| session unrelated")
+            self.assertNotIn('gameMode', self.tracker.poll())
+            self.session(11, queueId=2400)
+            self.assertEqual(self.tracker.poll()['heroId'], 11)
+            self.write("rcp-be-lol-champ-select| Deleting champ select session.")
+            self.assertNotIn('gameMode', self.tracker.poll())
+
+    def test_ready_check_primes_fallback_without_accepting_preview_or_old_draft(self):
+        self.session(23, queueId=2400)
+        self.phase.return_value = 'ReadyCheck'
+        self.assertIsNone(self.tracker.poll())
+        self.phase.return_value = 'ChampSelect'
+        with patch.object(gs, 'lcu_draft', return_value=None):
+            self.queued_select()
+            self.assertNotIn('draft', self.tracker.poll())
+            self.session(0, queueId=2400)
+            row = self.tracker.poll()
+            self.assertEqual(row['gameMode'], 'KIWI')
+            self.assertTrue(row['draft']['readInitialTitles'])
+            self.assertIsNone(row['heroId'])
+            self.session(23, queueId=450, gameMode='ARAM')
+            self.assertNotIn('gameMode', self.tracker.poll())
+
+    def test_direct_data_supersedes_log_and_old_session_cannot_return(self):
+        self.phase.return_value = 'ChampSelect'
+        self.session(23, queueId=2400)
+        active = dict(kiwiConfirmed=True, selfChampionId=11)
+        with patch.object(gs, 'lcu_draft', side_effect=[active, None, None]), \
+                patch.object(gs, '_refresh_champions'):
+            self.assertEqual(self.tracker.poll()['heroId'], 11)
+            self.assertNotIn('gameMode', self.tracker.poll())
+            with patch.object(gs, '_lcu_client_presence',return_value=(22,)):
+                self.session(23, queueId=2400)
+                self.assertIsNone(self.tracker.poll())
+            self.phase.return_value = None
+            self.assertIsNone(self.tracker.poll())
+
+    def test_explicit_non_kiwi_session_blocks_partial_endpoint_failures(self):
+        self.phase.return_value = 'ChampSelect'
+        direct = dict(kiwiConfirmed=False, selfChampionId=11)
+        with patch.object(gs, 'lcu_draft', side_effect=[direct, None, None]), \
+                patch.object(gs, '_refresh_champions'):
+            self.assertNotIn('gameMode', self.tracker.poll())
+            self.tracker.poll()
+            self.session(23, queueId=2400)
+            self.assertIsNone(self.tracker.poll())
+            self.phase.return_value = None
+            self.assertIsNone(self.tracker.poll())
+            self.queued_select()
+            self.session(11, queueId=2400)
+            self.assertEqual(self.tracker.poll()['gameMode'], 'KIWI')
+
+    def test_priming_never_retains_an_earlier_draft_or_its_queue(self):
+        self.session(23, queueId=2400)
+        self.phase.return_value = 'ReadyCheck'
+        self.assertIsNone(self.tracker.poll())
+        self.session(23, queueId=2400)
+        self.phase.return_value = 'ChampSelect'
+        with patch.object(gs, 'lcu_draft', return_value=None):
+            self.assertNotIn('gameMode', self.tracker.poll())
+            self.queued_select()
+            self.session(0, queueId=2400)
+            self.assertEqual(self.tracker.poll()['gameMode'], 'KIWI')
+
+    def test_live_kiwi_previews_only_visible_titles_before_session(self):
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        with patch.object(gs,'_refresh_champions',side_effect=AssertionError('No champion yet')):
+            event=self.tracker.poll()
+        self.assertIsNone(event['heroId'])
+        d=event['draft']
+        self.assertTrue(d['initialSelectionPending'] and d['readInitialTitles'] and d['initialPreview'])
+        self.assertTrue(0 < d['initialPreviewUntil']-time.time() <= logs._PREVIEW_SECONDS)
+        self.assertTrue({'bench','team','selfChampionId','initialChoices'}.isdisjoint(d))
+        self.assertIsNone(self.tracker.poll())
+        self.session(0)
+        self.assertNotIn('initialPreview',self.tracker.poll()['draft'])
+        self.session(901)
+        self.assertEqual(self.tracker.poll()['heroId'],901)
+
+    def test_startup_nonkiwi_custom_and_incomplete_sequences_never_preview(self):
+        self.queued_select()
+        self.assertIsNone(self.tracker.poll())
+        for options in (dict(mode='ARAM'),dict(custom=True),dict(create=False),dict(ready=False),
+                        dict(refresh='ARAM'),dict(mode='ARAM',refresh='KIWI')):
+            with self.subTest(options=options):
+                self.queued_select(**options)
+                self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        with patch.object(gs,'_lcu_client_presence',return_value=(7,)):
+            self.assertIsNone(self.tracker.poll())
+
+    def test_late_create_can_only_confirm_a_pending_kiwi_game(self):
+        self.tracker.poll()
+        self.queued_select(create=False, refresh='KIWI')
+        self.assertIsNone(self.tracker.poll())
+        self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.assertTrue(self.tracker.poll()['draft']['initialPreview'])
+        self.queued_select(create=False)
+        self.session(901)
+        self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.assertEqual(self.tracker.poll()['heroId'],901)
+
+    def test_preview_expires_even_if_log_stops_and_session_always_wins(self):
+        self.tracker.poll()
+        self.queued_select()
+        deadline=self.tracker.poll()['draft']['initialPreviewUntil']
+        self.reader.poll((1,),(2,),now=deadline)
+        self.assertIsNone(self.reader.draft)
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.session(11,cell=4)
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.write('rcp-be-lol-champ-select| Deleting champ select session.')
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.phase.return_value='ChampSelect'
+        with patch.object(gs,'lcu_draft',return_value={'selfChampionId':11}):
+            self.assertEqual(self.tracker.poll()['heroId'],11)
+        self.phase.return_value=None
+        self.assertIsNone(self.tracker.poll())
+
+    def test_read_failure_holds_search_backoff_only_for_the_same_client(self):
+        self.session(23, queueId=2400)
+        now = time.time()
+        self.reader.poll((1,), (2,), now)
+        self.assertIsNotNone(self.reader.draft)
+        with patch.object(self.reader, 'read', side_effect=PermissionError()):
+            self.reader.poll((1,), (2,), now)
+            self.assertIsNone(self.reader.draft)
+            self.assertIsNone(self.reader.path)
+            logs.locate.reset_mock()
+            for i in range(1, 8):
+                self.reader.poll((1,), (2,), now + i * .4)
+            logs.locate.assert_not_called()
+            self.reader.poll((1,), (2,), now + 3)
+            logs.locate.assert_called_once_with(1, 2)
+        self.reader.poll((1,), (3,), now + 3.1)
+        self.assertEqual(logs.locate.call_count, 2)
+        logs.locate.assert_called_with(1, 3)
+        self.assertIsNotNone(self.reader.draft)
 
     def test_initial_pick_swap_and_exit(self):
         self.session(0)

@@ -331,9 +331,9 @@ class GameStatusBadge:
             self.entry_panel = Panel({}, over_game=True, decorative=True)
         # A valid route set may still be in auto mode with no rune selected.
         self.entry_enabled = bool(live and focused and self.route is not None
-                                  and policy.state.get('gameMode') == 'KIWI' and not policy.suppressed)
+                                  and policy.state.get('gameMode') == 'KIWI')
         frame = None
-        if (self.entry_enabled and rune_id and progress is not None and progress.held
+        if (self.entry_enabled and not policy.suppressed and rune_id and progress is not None and progress.held
                 and policy.window != 'OPEN' and policy.pick is None and policy.close_at is None):
             if self._completion and self._completion[:3] != (progress, progress.main, rune_id):
                 self._completion = None

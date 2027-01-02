@@ -341,6 +341,51 @@ class TestObservedChoices(unittest.TestCase):
         self.assertEqual(p.recommendation_visit.observe(1, 904, offer, rows, p.window_slots), 1)
         self.assertEqual(p.choose(11.01), 'pick')
 
+    def test_blank_after_reroll_keeps_new_stats_without_confirming_light(self):
+        from choice_results import current_offer
+        p = DisplayPolicy()
+        old = [['虚幻武器'], ['命运之武器'], ['尖端发明家']]
+        new = old[:2] + [['缩小引擎']]
+        def light(right):
+            rows = [{'id': i, 'tier': 'gold'} for i in (1029, 3081, right)]
+            return p.recommendation_visit.observe(
+                1, 904, p.pick, rows, p.window_slots, evidence_time=p.window_at,
+                evidence_complete=p.choice_evidence_complete)
+
+        for stamp, generation in ((41.268, None), (41.552, 1)):
+            p.observe_choice(self.page(stamp, 'round', old))
+            p.advice(self.stats(stamp, 'round', old), stamp)
+            self.assertEqual(light(1002), generation)
+        p.observe_choice(self.page(41.935, 'round', old[:2] + [[]]))
+        self.assertEqual(p.window_slots, old)
+        p.observe_choice(self.page(42.076, 'round', new))
+        p.advice(self.stats(42.076, 'round', new), 42.166)
+        self.assertIsNone(light(1373))
+        self.assertFalse(p.observe_choice(self.page(42.428, 'round', [[], [], []])))
+        self.assertEqual(current_offer(p.pick, p.window_slots, complete=True)['slots'], new)
+        self.assertFalse(p.choice_evidence_complete)
+        self.assertIsNone(light(1373))
+        self.assertEqual(p.recommendation_visit.generation, 1)
+        self.assertEqual(p.choose(42.503), 'pick')
+        self.assertIsNone(p.choose(42.549))
+        p.observe_choice(dict(self.page(43.288, 'round', [], state='NONE'), confirmedClose=True))
+        self.assertIsNone(p.pick)
+
+    def test_reroll_gap_never_restores_a_conflicting_light_or_unresolved_stats(self):
+        old = [['甲'], ['乙'], ['丙'], ['丁']]
+        new = old[:3] + [['新卡']]
+        for has_stats, gap in ((False, [[], [], [], []]), (True, [[], *old[1:]])):
+            p = DisplayPolicy()
+            p.observe_choice(self.page(10., 'round', old))
+            p.advice(self.stats(10., 'round', old), 10.)
+            p.recommendation_visit.observe(1, 904, p.pick,
+                [{'id': i, 'tier': 'gold'} for i in (1, 2, 3, 4)], old)
+            p.observe_choice(self.page(11., 'round', new))
+            if has_stats:
+                p.advice(self.stats(11., 'round', new), 11.)
+            self.assertTrue(p.observe_choice(self.page(11.1, 'round', gap)))
+            self.assertEqual(p.window_slots, gap)
+
     def test_blank_grace_never_masks_a_changed_title_or_new_page(self):
         def confirmed():
             p = DisplayPolicy()

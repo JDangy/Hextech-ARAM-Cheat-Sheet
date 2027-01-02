@@ -133,7 +133,7 @@ def kda_reward_visible(capture, rect, frames):
     import numpy as np
     if len(frames)!=3:return False
     votes=0
-    for x,y,cw,ch in frames:
+    for index,(x,y,cw,ch) in enumerate(frames):
         box={'left':rect[0]+x+round(cw*.172),'top':rect[1]+y-round(ch*.111),
              'width':round(cw*.656),'height':round(ch*.097)}
         bgr=np.asarray(capture.grab(box))[:,:,:3].astype(np.float32)
@@ -143,6 +143,11 @@ def kda_reward_visible(capture, rect, frames):
         padded=cv2.copyMakeBorder(edges,2,2,3,3,cv2.BORDER_CONSTANT)
         if cv2.matchTemplate(padded,kda_mark(),cv2.TM_CCOEFF_NORMED).max()>.54:
             votes+=1
+        # With two matching or two absent badges, card three cannot change
+        # the majority. Only a split vote requires the third read.
+        if index==1 and votes!=1:
+            return votes==2
+        del bgr,score
     return votes>=2
 
 
@@ -162,18 +167,25 @@ def read_announcements(target, expected_pid=None):
     # The lower left includes player chat and the bottom rows contain the HUD.
     regions=((.02,.02,.80,.33),(.24,.33,.79,.67),(.29,.66,.74,.91))
     texts=[]
-    with mss.MSS() as capture:
-        for x0,y0,x1,y1 in regions:
+    for x0,y0,x1,y1 in regions:
+        x,y=left+round(w*x0),top+round(h*y0)
+        bounds={'left':x,'top':y,'width':round(w*(x1-x0)),'height':round(h*(y1-y0))}
+        # Each region needs a different DIB anyway. MSS returns an owned
+        # bytearray, so free the capture surface before RGB conversion and OCR.
+        with mss.MSS() as capture:
             if not visible():return []
-            x,y=left+round(w*x0),top+round(h*y0)
-            bounds={'left':x,'top':y,'width':round(w*(x1-x0)),'height':round(h*(y1-y0))}
             shot=capture.grab(bounds)
-            if not visible():return []
-            image=Image.frombytes('RGB',shot.size,shot.bgra,'raw','BGRX')
-            draw=ImageDraw.Draw(image)
-            for l,t,r,b in visible_panel_rects():
-                draw.rectangle((l-x,t-y,r-x,b-y),fill='black')
-            if image.width>1600:
-                image=image.resize((1600,round(image.height*1600/image.width)),Image.Resampling.LANCZOS)
-            texts.extend(line['text'] for line in ocr_lines(image))
+        if not visible():return []
+        image=Image.frombytes('RGB',shot.size,shot.raw,'raw','BGRX')
+        del shot
+        draw=ImageDraw.Draw(image)
+        for l,t,r,b in visible_panel_rects():
+            draw.rectangle((l-x,t-y,r-x,b-y),fill='black')
+        # ImageDraw keeps the original unscaled surface alive. Release it
+        # before recognition and before the next full-width capture.
+        del draw
+        if image.width>1600:
+            image=image.resize((1600,round(image.height*1600/image.width)),Image.Resampling.LANCZOS)
+        texts.extend(line['text'] for line in ocr_lines(image))
+        del image
     return texts

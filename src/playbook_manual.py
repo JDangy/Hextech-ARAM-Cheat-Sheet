@@ -4,7 +4,7 @@ from PIL import Image, ImageDraw
 
 from champion_titles import champion_title
 from draft_attached import _strip
-from game_playbook import _Buttons, _Section, _chevron, _distinct_runes, _gear_icon, _mark_owned, _wrapped, route_snapshot
+from game_playbook import _Buttons, _Section as _PlaybookSection, _chevron, _distinct_runes, _gear_icon, _mark_owned, _wrapped, route_snapshot
 from player_overview import hero_stats
 from route_progress import bought_slots, credit_label, held_rate, primary_rune_id
 from single_line import fit_label
@@ -17,6 +17,16 @@ GEAR_TOP, LINES_PER_PAGE = 586, 10
 GOLD, DIM, TEAL, LINE = '#e9cd94', '#a2b8c1', '#80dec7', '#253f49'
 CORE_ICON, BACKUP_ICON = 54, 44
 OWNED_TEXT = '#9da9ad'
+
+
+class _Section(_PlaybookSection):
+    def rect(self,box,fill=ui.RAISED,radius=8,outline=None):
+        # Square corners use the same inclusive physical edges. A thick outlined
+        # polygon would allocate a full-sheet mask even for a small rune row.
+        if radius==0 and outline is not None and self.s(1)>1:
+            self.draw.rectangle(tuple(map(self.s,box)),fill=fill,outline=outline,width=self.s(1))
+            return
+        super().rect(box,fill,radius,outline)
 
 
 def _byline(c, value, room, size):
@@ -369,7 +379,9 @@ def render_manual(progress, index, width, limit, *, page=0, hidden=(), held=Fals
     topics={} if 'play' in hidden or 'runes' in hidden else _insights(
         route,progress.insights,insight_patch,snapshot.get('meta',{}))
     scale=min(width/WIDTH,limit/HEIGHT)
-    c=_Section(WIDTH,HEIGHT,max(1,scale))
+    # At 1080p draw at the target pixel size. Keep the supersampled path
+    # for smaller viewports where the helper text needs subpixel detail.
+    c=_Section(WIDTH,HEIGHT,scale if scale>=.94 else 1)
     topics=_topic_pages(c,topics)
     c.rect((0,0,WIDTH-1,HEIGHT-1),'#04151f',0,'#ad9054')
     buttons=_Buttons()
@@ -405,5 +417,7 @@ def render_manual(progress, index, width, limit, *, page=0, hidden=(), held=Fals
             buttons[key]=(left,top,right,bottom)
     buttons.tips=[physical(tip[0]) for tip in tips]
     size=(round(WIDTH*scale),round(HEIGHT*scale))
-    return (c.image if c.image.size==size else c.image.resize(size,Image.Resampling.LANCZOS)),buttons
+    image=c.image if c.image.size==size else c.image.resize(size,Image.Resampling.LANCZOS)
+    image.info['playbook_manual']=True
+    return image,buttons
 

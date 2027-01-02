@@ -85,6 +85,8 @@ if __name__ == '__main__':
     try:
         main(sys.argv[1], int(sys.argv[2]), sys.argv[3])
     except OSError as error:
+        if getattr(error, 'winerror', 0) in (225, 226):
+            sys.exit(error.winerror)
         if getattr(error, 'winerror', 0) in (39,112) or error.errno == 28:
             sys.exit(112)
         raise

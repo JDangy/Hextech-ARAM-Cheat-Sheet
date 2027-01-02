@@ -10,8 +10,10 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import sys
+import threading
 import time
 from perf_runtime import HEAVY_WORK
+from playbook_interaction import BOOK_KEY
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from panel_plan import VisibilityWatch, bg_ratio
@@ -72,7 +74,6 @@ _sig(u32.TranslateMessage, wt.BOOL, ctypes.POINTER(MSG))
 _sig(u32.DispatchMessageW, LRESULT, ctypes.POINTER(MSG))
 _sig(u32.DestroyWindow, wt.BOOL, wt.HWND)
 _sig(u32.GetForegroundWindow, wt.HWND)
-_sig(u32.SetForegroundWindow, wt.BOOL, wt.HWND)
 _sig(u32.GetDC, wt.HDC, wt.HWND)
 _sig(u32.ReleaseDC, ctypes.c_int, wt.HWND, wt.HDC)
 _sig(u32.UpdateLayeredWindow, wt.BOOL, wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
@@ -85,9 +86,11 @@ _sig(u32.ClientToScreen, wt.BOOL, wt.HWND, ctypes.POINTER(wt.POINT))
 _sig(u32.GetCursorPos, wt.BOOL, ctypes.POINTER(wt.POINT))
 _sig(u32.GetCursorInfo, wt.BOOL, ctypes.POINTER(CURSORINFO))
 _sig(u32.WindowFromPoint, wt.HWND, wt.POINT)
+_sig(u32.IsChild, wt.BOOL, wt.HWND, wt.HWND)
+_sig(u32.GetCursor, wt.HANDLE)
 _sig(u32.SetCursor, wt.HANDLE, wt.HANDLE)
-_sig(u32.LoadCursorW, wt.HANDLE, wt.HINSTANCE, ctypes.c_void_p)
-SYSTEM_ARROW = u32.LoadCursorW(None, 32512)  # shared IDC_ARROW, compare only
+_sig(u32.CopyImage, wt.HANDLE, wt.HANDLE, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT)
+_sig(u32.DestroyCursor, wt.BOOL, wt.HANDLE)
 _sig(u32.IsWindowVisible, wt.BOOL, wt.HWND)
 _sig(u32.IsWindow, wt.BOOL, wt.HWND)
 _sig(u32.GetWindow, wt.HWND, wt.HWND, wt.UINT)
@@ -131,13 +134,16 @@ def visible_panel_rects(*, include_decoration=True):
 def choice_visibility_occlusions():
     """Separate weak tails from the windows that can cover native rail evidence."""
     return _visible_panel_rects((PANEL_TITLE, GLOW_TITLE)), _visible_panel_rects((TAIL_TITLE,))
-_sig(u32.SwitchToThisWindow, None, wt.HWND, wt.BOOL)
 _sig(u32.GetWindowThreadProcessId, wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD))
 _sig(g32.CreateCompatibleDC, wt.HDC, wt.HDC)
 _sig(g32.CreateDIBSection, wt.HBITMAP, wt.HDC, ctypes.POINTER(BITMAPINFO), ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD)
 _sig(g32.SelectObject, wt.HGDIOBJ, wt.HDC, wt.HGDIOBJ)
 _sig(g32.DeleteObject, wt.BOOL, wt.HGDIOBJ)
 _sig(g32.DeleteDC, wt.BOOL, wt.HDC)
+_sig(u32.GetWindowDC, wt.HDC, wt.HWND)
+_sig(g32.BitBlt, wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+     wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD)
+_sig(g32.GdiFlush, wt.BOOL)
 
 _ENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 _sig(u32.EnumWindows, wt.BOOL, _ENUM, wt.LPARAM)
@@ -145,6 +151,7 @@ _sig(u32.EnumWindows, wt.BOOL, _ENUM, wt.LPARAM)
 _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _sig(_k32.OpenProcess, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
 _sig(_k32.CloseHandle, wt.BOOL, wt.HANDLE)
+_sig(_k32.CreateEventW, wt.HANDLE, ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)
 _sig(_k32.QueryFullProcessImageNameW, wt.BOOL, wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD))
 PROCESS_QUERY_LIMITED_INFORMATION, ERROR_ACCESS_DENIED = 0x1000, 5
 
@@ -192,6 +199,345 @@ _class_seq = [0]
 _panels = []
 
 
+# All Panel instances share a single Windows UI thread. Keep at most the
+# currently selected private copy alive. Never destroy a game-owned cursor.
+_button_copy = None
+
+
+def _release_button_copy():
+    global _button_copy
+    if _button_copy and u32.GetCursor() != _button_copy[2]:
+        u32.DestroyCursor(_button_copy[2])
+        _button_copy = None
+
+
+def _button_cursor(owner, native):
+    if native and _button_copy and _button_copy[:2] == (owner, native):
+        return _button_copy[2]
+    return native
+
+
+def _cursor_target_active(owner, control, inside=None):
+    info = CURSORINFO()
+    info.cbSize = ctypes.sizeof(info)
+    return (u32.GetCursorInfo(ctypes.byref(info))
+            and info.flags in (0, CURSOR_SHOWING)
+            and (not info.flags or info.hCursor)
+            and u32.WindowFromPoint(info.ptScreenPos) == control
+            and (inside is None or inside(owner[0], info.ptScreenPos))
+            and not u32.IsIconic(owner[0])
+            and foreground() == owner[0] and _window_pid(owner[0]) == owner[1])
+
+
+def _use_button_cursor(owner, native, control, *, allow_copy=True, inside=None):
+    """Apply a sampled game cursor and verify the result, not the return value."""
+    global _button_copy
+    target = _button_cursor(owner, native)
+    u32.SetCursor(target)
+    if u32.GetCursor() == target:
+        _release_button_copy()
+        return 'direct' if target == native else 'reused'
+    if not native or not allow_copy:
+        return 'unavailable'
+    if target != native:
+        # A previously selected private copy may no longer be accepted.
+        # Recheck the sampled handle before allocating a replacement. Keep
+        # the old copy until we know a different cursor was selected.
+        if not _cursor_target_active(owner, control, inside):
+            return 'left'
+        u32.SetCursor(native)
+        if u32.GetCursor() == native:
+            _release_button_copy()
+            return 'direct'
+    # A foreign HCURSOR may be observable but rejected by SetCursor (1402).
+    # CopyImage preserves the game's cursor dimensions, animation and hotspot.
+    copy = u32.CopyImage(native, 2, 0, 0, 0)  # IMAGE_CURSOR, native size, independent
+    if not copy or copy == native or (_button_copy and copy == _button_copy[2]):
+        return 'unavailable'
+    try:
+        if not _cursor_target_active(owner, control, inside):
+            return 'left'
+        u32.SetCursor(copy)
+        if u32.GetCursor() != copy:
+            return 'unavailable'
+        _release_button_copy()
+        _button_copy = (owner, native, copy)
+        copy = None
+        return 'copied'
+    finally:
+        if copy:
+            u32.DestroyCursor(copy)
+
+
+# The panel never takes keyboard focus. While the manual is usable in a
+# foreground match, supplement the usual held key check with WM_INPUT.
+# No hotkey reservation, legacy input suppression, hook or input forwarding.
+WM_INPUT = 0x00FF
+_RID_INPUT, _RIDEV_INPUTSINK, _RIDEV_REMOVE = 0x10000003, 0x100, 1
+
+
+class _RawDevice(ctypes.Structure):
+    _fields_ = [('page', wt.USHORT), ('usage', wt.USHORT), ('flags', wt.DWORD), ('target', wt.HWND)]
+
+
+class _RawHeader(ctypes.Structure):
+    _fields_ = [('kind', wt.DWORD), ('size', wt.DWORD), ('device', wt.HANDLE), ('wp', wt.WPARAM)]
+
+
+class _KeyPacket(ctypes.Structure):
+    _fields_ = [('header', _RawHeader), ('scan', wt.USHORT), ('flags', wt.USHORT),
+                ('reserved', wt.USHORT), ('vk', wt.USHORT), ('message', wt.UINT), ('extra', wt.DWORD)]
+
+
+class _KeyBuffer(_KeyPacket):
+    # The header and RAWKEYBOARD prefix have a fixed layout. Allow a bounded
+    # trailer, never allocate based on a device-supplied length.
+    _fields_ = [('padding', ctypes.c_ubyte * 64)]
+
+
+_sig(u32.RegisterRawInputDevices, wt.BOOL, ctypes.POINTER(_RawDevice), wt.UINT, wt.UINT)
+_sig(u32.GetRawInputData, wt.UINT, wt.HANDLE, wt.UINT, wt.LPVOID, ctypes.POINTER(wt.UINT), wt.UINT)
+
+
+class PlaybookSession:
+    """Two aligned x64 words. The native side can report only this shortcut."""
+    def __init__(self):
+        self.words = self.wake = None
+        self.owner = self.sequence = self.block_sequence = None
+        self.needs_up = self.last_down = False
+        self.last_wake = None
+        self.live = False
+        key = os.environ.get('HAIDOU_PLAYBOOK_SESSION', '')
+        if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+            return
+        name = 'Local\\HaiDou.Playbook.' + key
+        k = self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        _sig(k.OpenFileMappingW, wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
+        _sig(k.MapViewOfFile, ctypes.c_void_p, wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t)
+        _sig(k.CloseHandle, wt.BOOL, wt.HANDLE)
+        _sig(k.OpenEventW, wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
+        _sig(k.SetEvent, wt.BOOL, wt.HANDLE)
+        _sig(k.GetTickCount, wt.DWORD)
+        _sig(k.UnmapViewOfFile, wt.BOOL, ctypes.c_void_p)
+        shared = k.OpenFileMappingW(6, False, name)
+        if not shared:
+            return
+        try:
+            addr = k.MapViewOfFile(shared, 6, 0, 0, 16)
+        finally:
+            k.CloseHandle(shared)
+        if not addr:
+            return
+        self.wake = k.OpenEventW(2, False, name+'.wake')
+        if not self.wake:
+            k.UnmapViewOfFile(addr)
+            return
+        self.words = (ctypes.c_uint64 * 2).from_address(addr)
+
+    def reset(self):
+        if self.words is not None and self.owner is not None:
+            self.words[0] = 0
+            self.words[1] = 0
+            self.kernel.SetEvent(self.wake)
+        if self.last_down:
+            self.needs_up = True
+        self.owner = self.sequence = self.last_wake = self.block_sequence = None
+        self.live = self.last_down = False
+
+    def close(self):
+        if self.words is not None:
+            self.reset()
+            self.kernel.UnmapViewOfFile(ctypes.addressof(self.words))
+            self.kernel.CloseHandle(self.wake)
+            self.wake = self.words = None
+
+    def sample(self, pid, hwnd):
+        if self.words is None:
+            return None, False
+        if (pid, hwnd) != self.owner:
+            self.reset()
+            self.owner = (pid, hwnd)
+            self.words[1] = 0
+        now = self.kernel.GetTickCount()
+        self.words[0] = (pid << 32) | now
+        reply = self.words[1]
+        if reply >> 32 != pid or ((now - (reply & 0xfffffff0)) & 0xffffffff) > 120:
+            if self.last_wake is None or (now-self.last_wake) & 0xffffffff >= 200:
+                self.kernel.SetEvent(self.wake)
+                self.last_wake = now
+            if self.live and self.last_down:
+                self.block_sequence = self.sequence
+            self.live = False
+            return None, False
+        seq = reply & 14
+        changed = self.sequence is not None and self.sequence != seq
+        self.sequence = seq
+        self.live = True
+        down = bool(reply & 1)
+        if not down:
+            self.block_sequence = None
+            self.needs_up = False
+        elif changed:
+            self.block_sequence = None
+        self.last_down = down and not self.needs_up and self.block_sequence != seq
+        return self.last_down, changed
+
+
+class ManualHold:
+    """One transient bit for the playbook. Bound to the panel's UI thread."""
+    def __init__(self):
+        self.receiver = self.game = self.pid = None
+        self.down = self.released = False
+        self.retry_at = 0.
+        self.report = None
+        self.book_vk = BOOK_KEY
+        self.session = PlaybookSession()
+        self.presses = self.frames = self.raw_presses = self.poll_hits = 0
+        self.raw_book_key = False
+        self._reset_signal()
+
+    def set_book_key(self, vk, book):
+        if self.book_vk == vk:
+            return
+        # Drop stale raw, polled and helper edges without disturbing a pinned
+        # manual, Tab navigation or the existing passive input subscription.
+        self.session.reset()
+        self.session.needs_up = False
+        self.down = self.released = self.raw_book_key = False
+        self._reset_signal()
+        book.previous.discard(BOOK_KEY)
+        book.held = book.deferred = False
+        self.book_vk = vk
+
+    def _reset_signal(self):
+        self.poll_confirmed = self.poll_low = False
+        self.observed = False
+        self.makes = self.breaks = self.channels = 0
+        self.decision = None
+        self.edge_times = []
+
+    def observe(self, down, channel):
+        # UI thread only. Merge auto-repeat and duplicate poll/raw observations.
+        # No IO, key codes, packet payloads or unrelated key state in the log.
+        if self.observed != down:
+            self.observed = down
+            self.channels |= channel
+            # Local receipt time, not hardware key time. Retain only the latest
+            # foreground playbook transitions until the next render decision.
+            if len(self.edge_times) == 16:
+                del self.edge_times[0]
+            self.edge_times.append((time.time_ns() // 1_000_000, down))
+            if down:
+                self.presses += 1
+                self.makes += 1
+            else:
+                self.breaks += 1
+
+    @staticmethod
+    def _register(hwnd):
+        dev = _RawDevice(1, 6, _RIDEV_INPUTSINK if hwnd else _RIDEV_REMOVE, hwnd)
+        return u32.RegisterRawInputDevices(ctypes.byref(dev), 1, ctypes.sizeof(dev))
+
+    def close(self, *, retry=False):
+        if not retry:
+            self.session.reset()
+        self.down = self.released = False
+        if not retry:
+            self._reset_signal()
+        self.game = self.pid = None
+        self.raw_book_key = False
+        self.retry_at = 0.
+        if self.receiver and self._register(None):
+            self.receiver = None
+
+    def sync(self, receiver, game):
+        if not receiver or not game or foreground() != game:
+            self.close()
+            return False
+        if self.receiver == receiver and self.game == game:
+            # HWNDs can be recycled without another raw input packet.
+            if _window_pid(game) == self.pid:
+                return True
+            self.close()
+            return False
+        if time.monotonic() < self.retry_at:
+            return False
+        # Re-attempting registration does not interrupt polling. Keep the
+        # observed edge so one long hold isn't counted again every 5 seconds.
+        self.close(retry=bool(self.retry_at))
+        pid = _window_pid(game)
+        if self.receiver or not pid or not self._register(receiver):
+            self.retry_at = time.monotonic() + 5
+            return False
+        self.receiver, self.game, self.pid = receiver, game, pid
+        return True
+
+    def receive(self, hwnd, handle):
+        if hwnd != self.receiver or not self.game:
+            return
+        if foreground() != self.game or _window_pid(self.game) != self.pid:
+            self.close()
+            return
+        data = _KeyBuffer()
+        size = wt.UINT(ctypes.sizeof(data))
+        n = u32.GetRawInputData(handle, _RID_INPUT, ctypes.byref(data),
+                                ctypes.byref(size), ctypes.sizeof(_RawHeader))
+        if (ctypes.sizeof(_KeyPacket) <= n <= ctypes.sizeof(data)
+                and data.header.size == n and data.header.kind == 1
+                and not (data.flags & 6) and data.vk != 255
+                and (data.vk == self.book_vk or (self.book_vk == BOOK_KEY and data.scan == 0x29))):
+            # Preserve a physical break across same-frame key repeats.
+            # Never queue a completed tap or treat repeated makes as edges.
+            if (self.down or self.observed) and data.flags & 1:
+                self.released = True
+            if not self.down or data.flags & 1:
+                self.poll_confirmed = self.poll_low = False
+            self.raw_book_key = data.vk == self.book_vk
+            if not self.down and not data.flags & 1:
+                self.raw_presses += 1
+            self.down = not bool(data.flags & 1)
+            self.observe(self.down, 1)
+
+    def key_state(self, key):
+        if key == BOOK_KEY and self.game:
+            # Drain only our own input messages even during wait_tab_edge.
+            # No frame render, extra thread, or polling of unrelated keys.
+            msg = MSG()
+            while self.game and u32.PeekMessageW(ctypes.byref(msg), self.receiver, WM_INPUT, WM_INPUT, 1):
+                u32.DispatchMessageW(ctypes.byref(msg))
+            if not self.game or foreground() != self.game:
+                self.close()
+                return 0
+            if self.down:
+                # wait_tab_edge can read the hold before the next sync.
+                if _window_pid(self.game) != self.pid:
+                    self.close()
+                    return 0
+                # Repair a lost raw break only if polling independently
+                # confirmed this hold. A permanently unavailable poll, a
+                # non-US physical key or one low sample cannot cancel it.
+                if not self.raw_book_key:
+                    return 0x8000
+                if u32.GetAsyncKeyState(self.book_vk) & 0x8000:
+                    self.poll_hits += 1
+                    self.poll_confirmed, self.poll_low = True, False
+                elif self.poll_confirmed:
+                    if self.poll_low:
+                        self.down = self.poll_confirmed = self.poll_low = False
+                        self.released = True
+                        self.observe(False, 2)
+                        return 0
+                    self.poll_low = True
+                return 0x8000
+        value = u32.GetAsyncKeyState(self.book_vk if key == BOOK_KEY else key)
+        if key == BOOK_KEY and value & 0x8000:
+            self.poll_hits += 1
+        return value
+
+
+_manual_hold = ManualHold()
+
+
 def _playbook_samples(image):
     """Use solid, dark surface pixels from the uploaded bitmap, skipping gaps and glyph edges."""
     width, height = image.size
@@ -217,6 +563,17 @@ def _playbook_visible_ratio(bgra, samples):
     return matching / len(samples)
 
 
+def _visibility_sample(shot):
+    """Resize directly from BGRX, preserving the exact RGB filter without full-size copies."""
+    from PIL import Image
+    raw = getattr(shot, 'raw', None)
+    if raw is None:
+        raw = shot.bgra
+    view = Image.frombuffer('RGBX', shot.size, raw, 'raw', 'RGBX', 0, 1)
+    small = view.resize((48, 32))
+    return Image.frombytes('RGB', small.size, small.tobytes(), 'raw', 'BGRX')
+
+
 def foreground():
     return u32.GetForegroundWindow()
 
@@ -237,8 +594,18 @@ def _owner_bounds(hwnd, kind):
     if kind != 'client':
         return window_bounds(hwnd)
     rect, origin = wt.RECT(), wt.POINT()
-    if (hwnd and u32.GetClientRect(hwnd, ctypes.byref(rect)) and rect.right >= 500 and rect.bottom >= 300
-            and u32.ClientToScreen(hwnd, ctypes.byref(origin))):
+    if not hwnd or not u32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    if rect.right <= 0 or rect.bottom <= 0:
+        return None
+    if rect.right < 500 or rect.bottom < 300:
+        # Below the historic size filter, accept the actual compact lobby,
+        # not a tooltip, helper window or zero-sized surface of the same PID.
+        cls = ctypes.create_unicode_buffer(128)
+        u32.GetClassNameW(hwnd, cls, len(cls))
+        if cls.value != 'RCLIENT' or rect.right <= rect.bottom:
+            return None
+    if u32.ClientToScreen(hwnd, ctypes.byref(origin)):
         return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
 
 
@@ -296,6 +663,29 @@ def passive_draft_target(target, pid):
     bounds = _owner_bounds(hwnd, 'client')
     if bounds:
         return hwnd, bounds, 'client'
+
+
+class TeamRowsAuto:
+    """Expose the temporary narrow-client fallback, never a saved preference."""
+    name = r'Local\HaidouTeamRowsAuto'
+
+    def __init__(self):
+        self.handle = None
+        self.active = False
+
+    def set(self, active):
+        if active == self.active:
+            return
+        # One best-effort notification per edge, including on access denial.
+        self.active = active
+        try:
+            if active:
+                self.handle = _k32.CreateEventW(None, True, True, self.name)
+            elif self.handle:
+                handle, self.handle = self.handle, None
+                _k32.CloseHandle(handle)
+        except OSError:
+            pass
 
 
 class DraftWindow:
@@ -401,11 +791,11 @@ def foreground_target():
     if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None
     bounds = (rect.left, rect.top, rect.right, rect.bottom)
-    if rect.right-rect.left < 500 or rect.bottom-rect.top < 300:
-        return None
     cls = ctypes.create_unicode_buffer(128)
     u32.GetClassNameW(hwnd, cls, 128)
     if cls.value == 'RiotWindowClass':
+        if rect.right-rect.left < 500 or rect.bottom-rect.top < 300:
+            return None
         return hwnd, bounds, 'game'
     if _is_league_client_pid(_window_pid(hwnd)):
         client_bounds = _owner_bounds(hwnd, 'client')
@@ -445,6 +835,116 @@ def find_game():
     return found[0] if found else (None, None)
 
 
+_glow_uploads = threading.local()
+
+
+class CardLayoutCapture:
+    """Read one layout snapshot without duplicating the GDI bitmap into a bytearray.
+
+    Only for the synchronous, full-layout paths in overlay. Keep the MSS path
+    for any unsupported capture or GDI failure. Each call owns its own bitmap:
+    a later grab cannot invalidate a previous NumPy, PIL or memoryview reader.
+    """
+    def __init__(self, fallback):
+        self.fallback = fallback
+
+    def grab(self, box):
+        try:
+            return self._read(box)
+        except (OSError, ValueError, MemoryError, OverflowError):
+            return self.fallback.grab(box)
+
+    @staticmethod
+    def _read(box):
+        from types import SimpleNamespace
+        from weakref import finalize
+        w, h = box['width'], box['height']
+        if w <= 0 or h <= 0 or w*h > 8192*8192:
+            raise ValueError('Invalid card capture size')
+        surface = SimpleNamespace(_memdc=None, _hbmp=None)
+        src = u32.GetWindowDC(None)
+        if not src:
+            raise OSError('GetWindowDC failed')
+        try:
+            # Same top-down 32-bit DIB, capture flags and native coordinates
+            # as the MSS Windows backend. No screen read after this call.
+            surface._memdc = g32.CreateCompatibleDC(src)
+            if not surface._memdc:
+                raise OSError('CreateCompatibleDC failed')
+            Panel._ensure_bitmap(surface, w, h)
+            try:
+                if not surface._bits.value:
+                    raise OSError('Missing bitmap storage')
+                if not g32.BitBlt(surface._memdc, 0, 0, w, h, src,
+                                  box['left'], box['top'], 0x00CC0020 | 0x40000000):
+                    raise OSError('BitBlt failed')
+                if not g32.GdiFlush():
+                    raise OSError('GdiFlush failed')
+            finally:
+                g32.SelectObject(surface._memdc, surface._stock_bitmap)
+            pixels = (ctypes.c_ubyte * (w*h*4)).from_address(surface._bits.value)
+            # Retain ownership on the actual buffer exporter, not this shot.
+            # np.frombuffer() keeps it alive even after the shot disappears.
+            finalize(pixels, g32.DeleteObject, surface._hbmp)
+            surface._hbmp = None
+            return SimpleNamespace(raw=memoryview(pixels).cast('B').toreadonly(), size=(w,h))
+        finally:
+            if surface._memdc:
+                g32.DeleteDC(surface._memdc)
+            if surface._hbmp:
+                g32.DeleteObject(surface._hbmp)
+            u32.ReleaseDC(None, src)
+
+
+class _GlowSurface:
+    """A full-frame scratch DIB, never a retained window image or a decoder destination."""
+    def __init__(self, pool, size):
+        self.pool = pool
+        self._memdc = self._hbmp = self._bits = self._stock_bitmap = self._bitmap_size = None
+        self.users = 0
+        self.writing = False
+        try:
+            Panel._ensure_bitmap(self, *size)
+        except BaseException:
+            if self._memdc:
+                g32.DeleteDC(self._memdc)
+            raise
+
+    @classmethod
+    def acquire(cls, panel, size):
+        pool = getattr(_glow_uploads, 'pool', None)
+        if pool is None:
+            pool = _glow_uploads.pool = {}
+        current = getattr(panel, '_glow_surface', None)
+        if current and current.pool is not pool:
+            raise RuntimeError('光效上传必须在原窗口线程执行')
+        target = pool.get(size)
+        if target and target.writing:
+            raise RuntimeError('光效上传尚未完成')
+        if current is not target or target is None:
+            if current or panel._hbmp:
+                panel._free_bitmap()
+            if target is None:
+                target = pool[size] = cls(pool, size)
+            target.users += 1
+            panel._glow_surface = target
+        return target
+
+    def release(self):
+        if self.pool is not getattr(_glow_uploads, 'pool', None):
+            raise RuntimeError('光效上传必须在原窗口线程释放')
+        self.users -= 1
+        if not self.users and not self.writing:
+            self.close()
+
+    def close(self):
+        del self.pool[self._bitmap_size]
+        g32.SelectObject(self._memdc, self._stock_bitmap)
+        g32.DeleteDC(self._memdc)
+        g32.DeleteObject(self._hbmp)
+        self._memdc = self._hbmp = self._bits = self._stock_bitmap = self._bitmap_size = None
+
+
 class Panel:
     """一块一直存在、平时隐藏的分层窗口; show_image() 换图并贴到屏幕右上角。"""
 
@@ -479,6 +979,7 @@ class Panel:
         self._memdc = self._hbmp = self._bits = None
         self._stock_bitmap = None
         self._bitmap_size = None
+        self._glow_surface = None
         self._controls = {}   # HWND -> (action, local pixel rectangle)
         self._interactive_hotspots = {}  # action -> (l, t, r, b) for direct non-activating interactive window
         self.preserve_game_cursor = False
@@ -512,57 +1013,122 @@ class Panel:
             raise OSError('无法更新推荐光层窗口')
         self._choice_tail = enabled
 
-    def _update_game_cursor(self, control=None):
-        """Sample only over the game. Restore only for our own foreground game buttons."""
+    def _cursor_peers(self, owner):
+        # Panels are on one UI thread. Never retain a global cursor across
+        # games, client restarts, hidden panels, or foreground changes.
+        for p in _panels:
+            if (p is not self and p.visible and not p.disabled and not p.backgrounded
+                    and not p.hidden_by_focus and p._painted_owner == owner
+                    and getattr(p, 'target_kind', None) == self.target_kind
+                    and getattr(p, 'target_hwnd', None) == owner[0]):
+                yield p
+
+    @staticmethod
+    def _inside_client(hwnd, point):
+        rect, origin = wt.RECT(), wt.POINT()
+        return (u32.GetClientRect(hwnd, ctypes.byref(rect))
+                and u32.ClientToScreen(hwnd, ctypes.byref(origin))
+                and 0 <= point.x - origin.x < rect.right
+                and 0 <= point.y - origin.y < rect.bottom)
+
+    def _share_cursor(self, owner, sample):
+        # Keep active buttons on this game in sync even when their ticks
+        # straddle a cursor change. No cross-game or desktop cursor cache.
+        self._game_cursor = sample
+        for panel in self._cursor_peers(owner):
+            if panel.preserve_game_cursor:
+                panel._game_cursor = sample
+
+    def _update_game_cursor(self, control=None, *, sample_only=False):
+        """Mirror only an observed game pointer. Never choose a replacement."""
         owner = self._painted_owner
-        if (not self.visible or self.disabled or self.backgrounded or self.hidden_by_focus
-                or not self.over_game or getattr(self, 'target_kind', None) != 'game'
+        if (not self.preserve_game_cursor or self.disabled or not self.over_game
+                or (not sample_only and (not self.visible or self.backgrounded or self.hidden_by_focus))
+                or getattr(self, 'target_kind', None) != 'game'
                 or not owner or not owner[1] or owner[0] != self.game
-                or getattr(self, 'target_hwnd', None) != self.game or foreground() != self.game
-                or u32.IsIconic(self.game) or _window_pid(self.game) != owner[1]):
+                or getattr(self, 'target_hwnd', None) != self.game):
             self._game_cursor = None
+            return False
+        if foreground() != self.game or u32.IsIconic(self.game) or _window_pid(self.game) != owner[1]:
+            # A peer may receive WM_SETCURSOR before its next visibility tick.
+            self._share_cursor(owner, None)
             return False
         info = CURSORINFO()
         info.cbSize = ctypes.sizeof(info)
         if not u32.GetCursorInfo(ctypes.byref(info)):
-            self._game_cursor = None
+            self._share_cursor(owner, None)
             return True
         hit = u32.WindowFromPoint(info.ptScreenPos)
         if foreground() != self.game:
-            self._game_cursor = None
+            self._share_cursor(owner, None)
             return False
-        if info.flags != CURSOR_SHOWING or not info.hCursor:
-            # A game drawing its own pointer keeps the OS cursor hidden. Only
-            # learn this directly over the game, never from a suppressed input.
-            if info.flags == 0 and hit == self.game:
-                self._game_cursor = (owner, None)
-            elif (info.flags != 0 or hit not in self._controls
-                  or self._game_cursor != (owner, None)):
-                self._game_cursor = None
+        if info.flags not in (0, CURSOR_SHOWING) or (info.flags and not info.hCursor):
+            self._share_cursor(owner, None)
             return True
-        sample = self._game_cursor
-        if hit == self.game:
-            # A newly exposed game window may still report the previous
-            # thread's arrow. Don't replace this game's last good sample.
-            if info.hCursor != SYSTEM_ARROW or not sample or sample[0] != owner:
-                self._game_cursor = (owner, info.hCursor)
-        elif hit not in self._controls:
-            # The passive artwork has no button of its own. Keep the sample
-            # across a redraw or transfer between panels of the same game.
-            peer = next((p for p in _panels if (hit == p.hwnd or hit in p._controls)
-                         and p.visible and p.preserve_game_cursor and not p.backgrounded
-                         and not p.hidden_by_focus and not p.disabled
-                         and p._painted_owner == owner), None)
+        if control is not None and hit != control:
+            return True  # stale WM_SETCURSOR after a move or a redraw
+
+        if hit in self._controls:
+            if sample_only:
+                return True
+            if not self._inside_client(self.game, info.ptScreenPos):
+                self._share_cursor(owner, None)
+                return True
+            sample = self._game_cursor
+            if not sample or sample[0] != owner:
+                sample = next((p._game_cursor for p in self._cursor_peers(owner)
+                               if p.preserve_game_cursor and p._game_cursor
+                               and p._game_cursor[0] == owner), None)
+                self._game_cursor = sample
+            # GetCursorInfo reports the *global* cursor. During WM_SETCURSOR
+            # it may still be the game's while this thread has a desktop
+            # pointer (or none). An overlay transition cannot invalidate a
+            # sample taken on the actual game window, including a native hide.
+            if sample is None:
+                return True
+            native = sample[1]
+            target = _button_cursor(owner, native)
+            if (u32.GetCursor() != target
+                    or (info.flags == CURSOR_SHOWING and info.hCursor != target)):
+                # The control can lose the mouse while reading the local handle.
+                # Check the immediate application as well as the copy fallback.
+                if not _cursor_target_active(owner, hit, self._inside_client):
+                    if foreground() != self.game or u32.IsIconic(self.game) or _window_pid(self.game) != owner[1]:
+                        self._share_cursor(owner, None)
+                        return False
+                    return True
+                # WM_SETCURSOR can arrive on every mouse move. Throttle
+                # failed or repeated allocations, never a working cursor.
+                retry = getattr(self, '_cursor_copy_retry', None)
+                allow_copy = (not retry or retry[:2] != (owner, native)
+                              or time.monotonic() >= retry[2])
+                result = _use_button_cursor(owner, native, hit, allow_copy=allow_copy, inside=self._inside_client)
+                if allow_copy and (result == 'unavailable' or (result == 'copied' and target != native)):
+                    self._cursor_copy_retry = (owner, native, time.monotonic() + .25)
+                if result in ('copied', 'unavailable') and getattr(self, 'log_path', None):
+                    if getattr(self, '_cursor_report', None) != (owner, result):
+                        self._cursor_report = (owner, result)
+                        self._log('游戏光标副本已启用' if result == 'copied' else '游戏光标未能应用')
+            return True
+
+        if hit == self.game or (hit and u32.IsChild(self.game, hit) and _window_pid(hit) == owner[1]):
+            if not self._inside_client(hit, info.ptScreenPos) or foreground() != self.game:
+                self._share_cursor(owner, None)
+                return True
+            # Both stock and custom handles are valid when chosen by the game.
+            if _button_copy and info.hCursor == _button_copy[2]:
+                return True  # transition back to the game, never learn our own copy
+            sample = (owner, info.hCursor if info.flags == CURSOR_SHOWING else None)
+            if self._game_cursor != sample:
+                self._share_cursor(owner, sample)
+            return True
+        if hit != self.hwnd:
+            peer = next((p for p in self._cursor_peers(owner)
+                         if hit == p.hwnd or hit in p._controls), None)
             if peer is None:
-                self._game_cursor = None
-            elif peer._game_cursor and peer._game_cursor[0] == owner:
+                self._share_cursor(owner, None)
+            elif peer.preserve_game_cursor and peer._game_cursor and peer._game_cursor[0] == owner:
                 self._game_cursor = peer._game_cursor
-        elif sample and sample[0] == owner:
-            # A stationary pointer may get reset without a new WM_SETCURSOR.
-            # Repair only the system arrow on our own live game hit window.
-            reset = control is None and info.hCursor == SYSTEM_ARROW and sample[1] != info.hCursor
-            if control == hit or reset:
-                u32.SetCursor(sample[1])
         return True
 
     def hit_test_local(self, x, y):
@@ -589,6 +1155,9 @@ class Panel:
 
     # ---- 消息 ----
     def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == WM_INPUT:
+            _manual_hold.receive(hwnd, lp)
+            return u32.DefWindowProcW(hwnd, msg, wp, lp)
         if hwnd in self._controls:
             if (msg == WM_SETCURSOR and self.preserve_game_cursor and wp == hwnd
                     and (lp & 0xffff) == HTCLIENT and self._update_game_cursor(hwnd)):
@@ -853,7 +1422,10 @@ class Panel:
 
     def _log(self, msg):
         line = time.strftime('%F %T') + ' ' + msg
-        print(line, flush=True)
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError):
+            pass
         if self.log_path:
             try:
                 with open(self.log_path, 'a', encoding='utf-8') as f:
@@ -862,26 +1434,7 @@ class Panel:
                 pass
 
     # ---- 画面 ----
-    def _upload(self, img):
-        """把 RGBA 图按 ULW_ALPHA 要求 (预乘 alpha) 传到分层窗口。"""
-        upload_started=time.perf_counter()
-        w, h = img.size
-        from layer_pixels import LayerPixels, premultiplied_bgra
-        def pixels():
-            if isinstance(img, LayerPixels):
-                return img.bgra
-            if getattr(self, 'decorative_alpha', None) is not None:
-                # One native conversion for the frequently updated alpha layer.
-                rgba = img if img.mode == 'RGBA' else img.convert('RGBA')
-                return rgba.convert('RGBa').tobytes('raw', 'BGRa')
-            return premultiplied_bgra(img)
-        # Telemetry is owned by the overlay worker, not this reusable window.
-        import sys
-        metrics=getattr(sys.modules.get('overlay'),'METRICS',None)
-        if metrics is None:metrics=getattr(sys.modules.get('__main__'),'METRICS',None)
-        if metrics is not None:
-            with metrics.span('pixels_premultiply'):data=pixels()
-        else:data=pixels()
+    def _ensure_bitmap(self, w, h):
         bi = BITMAPINFO()
         bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bi.bmiHeader.biWidth, bi.bmiHeader.biHeight = w, -h   # 负高度 = 自上而下
@@ -903,8 +1456,42 @@ class Panel:
                 g32.DeleteObject(self._hbmp)
             else:self._stock_bitmap=previous
             self._hbmp,self._bits,self._bitmap_size=bitmap,bits,(w,h)
-        ctypes.memmove(self._bits,data,len(data))
-        self._commit_bitmap(w, h)
+
+    def _upload(self, img):
+        """把 RGBA 图按 ULW_ALPHA 要求 (预乘 alpha) 传到分层窗口。"""
+        upload_started=time.perf_counter()
+        w, h = img.size
+        from layer_pixels import LayerPixels, InsetLayer, write_layer
+        decorative = getattr(self, 'decorative_alpha', None) is not None
+        # Telemetry is owned by the overlay worker, not this reusable window.
+        metrics=getattr(sys.modules.get('overlay'),'METRICS',None)
+        if metrics is None:metrics=getattr(sys.modules.get('__main__'),'METRICS',None)
+        if (decorative and getattr(self, '_stream_glow', False) and isinstance(img, (LayerPixels, InsetLayer))
+                and getattr(self, 'view_kind', None) is None):
+            dest = _GlowSurface.acquire(self, (w,h))
+            dest.writing = True
+        else:
+            if getattr(self, '_glow_surface', None):
+                self._free_bitmap()
+            Panel._ensure_bitmap(self, w, h)
+            dest = self
+        try:
+            if metrics is not None:
+                with metrics.span('pixels_premultiply'):write_layer(dest._bits,img,decorative)
+            else:write_layer(dest._bits,img,decorative)
+            self._commit_bitmap(w, h)
+            # UpdateLayeredWindow has copied the complete image. Static card
+            # surfaces are never patched in place (unlike playbook lights).
+            # Keep the DC for the next upload, not its full-size source DIB.
+            if (dest is self and not decorative and
+                    getattr(self, 'view_kind', None) in ('inline', 'choice-ranks') and
+                    w*h >= 131072):
+                self._free_bitmap()
+        finally:
+            if dest is not self:
+                dest.writing = False
+                if not dest.users:
+                    dest.close()
         self._playbook_samples = _playbook_samples(img) if getattr(self, 'view_kind', None) == 'playbook' else []
         if metrics is not None:metrics.record('window_upload',time.perf_counter()-upload_started)
 
@@ -924,6 +1511,7 @@ class Panel:
         self._commit_bitmap(w, h)
 
     def _commit_bitmap(self, w, h):
+        source = getattr(self, '_glow_surface', None) or self
         blend = BLENDFUNCTION(AC_SRC_OVER, 0, getattr(self, 'decorative_alpha', 255), AC_SRC_ALPHA)
         pt_dst = wt.POINT(self.pos[0], self.pos[1])
         sz = wt.SIZE(w, h)
@@ -931,7 +1519,7 @@ class Panel:
         hdc = u32.GetDC(None)
         try:
             ok = u32.UpdateLayeredWindow(self.hwnd, hdc, ctypes.byref(pt_dst), ctypes.byref(sz),
-                                         self._memdc, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA)
+                                         source._memdc, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA)
         finally:
             u32.ReleaseDC(None, hdc)
         if not ok:
@@ -960,6 +1548,12 @@ class Panel:
         bounds=_owner_bounds(getattr(self,'target_hwnd',None), getattr(self,'target_kind',None))
         if not bounds:return False
         previous = getattr(self, '_painted_bounds', None)
+        if (previous and getattr(self,'view_kind',None)=='draft'
+                and (bounds[2]-bounds[0],bounds[3]-bounds[1]) != (previous[2]-previous[0],previous[3]-previous[1])):
+            # Never carry a larger rank bitmap or stale buttons across a DPI
+            # change. The owner repaints against the new client on this tick.
+            self.hide()
+            return False
         if previous and (bounds[2]-bounds[0],bounds[3]-bounds[1]) == (previous[2]-previous[0],previous[3]-previous[1]):
             self._painted_bounds = bounds
         self.target_rect=bounds
@@ -1030,8 +1624,8 @@ class Panel:
         self.game = (getattr(self, 'target_hwnd', None) or find_game()[0]) if self.over_game else None
         self.backgrounded = False
         self._painted_owner = (self.game, _window_pid(self.game)) if self.game else None
-        # Make this a window policy, including decorative panels with a real
-        # button. Passive pixels and League's out-of-game client stay untouched.
+        # Only live in-game buttons mirror the game. Lobby controls keep
+        # ordinary Windows dispatch and never read or restore game samples.
         self.preserve_game_cursor = bool(self.over_game and hotspots
                                          and getattr(self, 'target_kind', None) == 'game')
         if (not self.preserve_game_cursor or self.game != fg_before
@@ -1056,6 +1650,11 @@ class Panel:
                                and previous_owner == self._painted_owner)
         if sampled_before_hide:
             self._update_game_cursor()
+        elif (self.preserve_game_cursor and not passive and not stable_buttons
+              and self._game_cursor is None):
+            # On first show the transparent bitmap can already be the hit by
+            # the time it is promoted. Observe the game before painting too.
+            self._update_game_cursor(sample_only=True)
         if self._controls and not stable_buttons:
             self._hide_controls()
         self._upload(img)
@@ -1107,7 +1706,7 @@ class Panel:
         self.last_check = now + 0.8
         self.watch.reset()
         if self.over_game and foreground() != fg_before:
-            # 我们从不抢焦点 (没有 SetForegroundWindow), 所以这里变的是用户自己切走了; 不拦, 只记一笔
+            # 用户在绘制过程中切走，仅记录焦点变化。
             self._log('显示面板时前台已经不是游戏了 (用户自己切走了), 等在回到游戏时再贴上去')
         return True
 
@@ -1125,23 +1724,16 @@ class Panel:
             return False
         return bool(passive_choice_target((self.game, self._painted_bounds, 'game'), self._painted_owner[1]))
 
-    def _restore(self, fg_before):
-        if self.game:
-            u32.ShowWindow(self.game, 9)
-            u32.SwitchToThisWindow(self.game, True)
-            u32.SetForegroundWindow(self.game)
-        elif fg_before:
-            u32.SetForegroundWindow(fg_before)
-        self.hide()
-        self.disabled = True
-
     def _check_visible(self, now):
         """盖在游戏上时每秒看一眼: 面板真的画出来了吗。连续两次看不到就停用, 不反复弹。"""
-        # Draft bench readings are transparent lettering over the native portraits.
-        # They deliberately have no solid panel background to sample.
+        # Team ranks are sparse lettering over the five animated client portraits.
+        # Sampling this rectangle would score the portraits and restart every overlay.
+        # Keep owner, focus, bounds and z-order checks in tick for all layouts.
         view_kind = getattr(self, 'view_kind', None) or ''
-        if (view_kind in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks',
-                          'loading-reading')
+        if (view_kind == 'draft'
+                and getattr(self, 'draft_rail_slot', None) == 'ranks'):
+            return
+        if (view_kind in ('status', 'draft-bench', 'draft-right', 'inline', 'choice-ranks', 'loading-reading')
                 or str(view_kind).startswith('ranked-')
                 or not self.over_game
                 or self.disabled or now < self.last_check or not HEAVY_WORK.allow()):
@@ -1160,8 +1752,7 @@ class Panel:
             if is_playbook:
                 ratio = _playbook_visible_ratio(sh.raw, self._playbook_samples)
             else:
-                from PIL import Image
-                im = Image.frombytes('RGB', sh.size, sh.bgra, 'raw', 'BGRX').resize((48, 32))
+                im = _visibility_sample(sh)
                 ratio = bg_ratio(list(im.getdata()), BG)
         except Exception as e:
             self._log(f'自检失败 (不影响显示): {e}')
@@ -1170,7 +1761,9 @@ class Panel:
             self._logged_at = self.shown_at
             self._log(f'面板显示自检，底色匹配率 {ratio:.2f}')
         if self.watch.feed(ratio) == 'lost':
-            self._log(f'面板画面上看不到 (底色占比 {ratio:.2f}), 停用叠加层')
+            view = getattr(self, 'view_kind', None)
+            slot = getattr(self, 'draft_rail_slot', None) if view == 'draft' else None
+            self._log(f'面板画面上看不到 (底色占比 {ratio:.2f}), 停用叠加层 视图={view} 布局={slot}')
             self.hide()
             self.disabled = True
 
@@ -1266,7 +1859,10 @@ class Panel:
             fg = foreground()
             # 只要没选完就一直挂着: 别人挡在前面时先收起来 (不让面板压着别人的窗口), 回到游戏立刻贴回去
             if game and (not self._focus_matches_game(fg) or u32.IsIconic(game)):
-                self._game_cursor = None
+                if self.preserve_game_cursor and self._painted_owner:
+                    self._share_cursor(self._painted_owner, None)
+                else:
+                    self._game_cursor = None
                 if allow_background and self._retain_background(game):
                     return
                 if self.visible:
@@ -1281,7 +1877,10 @@ class Panel:
                 if self.backgrounded and _owner_bounds(game, getattr(self,'target_kind',None)) != self._painted_bounds:
                     self.hide()
                     return
+                if self.preserve_game_cursor:
+                    self._update_game_cursor(sample_only=True)
                 if not self._present_foreground():
+                    self._game_cursor = None
                     return  # Keep the painted bitmap pending until the next tick.
                 self.backgrounded = False
                 self.visible, self.hidden_by_focus = True, False
@@ -1294,10 +1893,12 @@ class Panel:
         if self.preserve_game_cursor:
             self._update_game_cursor()
         self.follow_target(now)
+        if not self.desired:
+            return
         if now - self.last_top >= KEEP_TOP_S:
             self.last_top = now
-            # Static loading rows and settled ranked/decorative overlays are siblings.
-            # Do not continually call SetWindowPos when already visible, TOPMOST, and above the game.
+            # A settled badge, loading row, or ranked overlay does not need to be promoted
+            # above its siblings again every half second.
             vk = getattr(self, 'view_kind', None) or ''
             is_settled_kind = (
                 vk == 'loading-reading'
@@ -1320,6 +1921,7 @@ class Panel:
     def hide(self):
         self.preserve_game_cursor = False
         self._game_cursor = None
+        self._cursor_copy_retry = None
         self._hide_controls()
         if self.visible:
             u32.ShowWindow(self.hwnd, 0)
@@ -1327,8 +1929,27 @@ class Panel:
         self.desired = False
         self.hidden_by_focus = False
         self.backgrounded = False
+        # An explicitly dismissed panel is always repainted on its next show.
+        # Focus/background transitions keep desired=True and retain their DIB.
+        if (getattr(self, '_glow_surface', None)
+                or (getattr(self,'_hbmp',None) and self._bitmap_size[0]*self._bitmap_size[1] >= 131072)):
+            self._free_bitmap()
+        if getattr(self,'_sct',None) is not None:
+            self._sct.close()
+            self._sct=None
+
+    def _free_bitmap(self):
+        if getattr(self, '_glow_surface', None):
+            self._glow_surface.release()
+            self._glow_surface = None
+        if self._hbmp:
+            if self._stock_bitmap and self._memdc:g32.SelectObject(self._memdc,self._stock_bitmap)
+            g32.DeleteObject(self._hbmp)
+        self._hbmp=self._bits=self._stock_bitmap=self._bitmap_size=None
 
     def close(self):
+        if self.hwnd and _manual_hold.receiver == self.hwnd:
+            _manual_hold.close()
         self.hide()
         for hwnd in list(self._controls):
             del self._controls[hwnd]
@@ -1336,16 +1957,12 @@ class Panel:
         if self.hwnd:
             u32.DestroyWindow(self.hwnd)
             self.hwnd = None
-        if self._hbmp:
-            if self._stock_bitmap and self._memdc:g32.SelectObject(self._memdc,self._stock_bitmap)
-            g32.DeleteObject(self._hbmp)
+        self._free_bitmap()
         if self._memdc:
             g32.DeleteDC(self._memdc)
-        self._hbmp = self._memdc = None
-        self._bits=self._stock_bitmap=self._bitmap_size=None
-        if self._sct is not None:
-            self._sct.close();self._sct=None
+        self._memdc = None
         if self in _panels:_panels.remove(self)
+        _release_button_copy()
 
 
 def pump(seconds):

@@ -20,6 +20,21 @@ def panel_scale(mon, rect=None, kind='game', height=342, design_width=430, view=
     return max(.5, min(mon['height']/1080, available/design_width, vertical/height))
 
 
+def draft_rail_layout(mon, rect, scale, folded=False):
+    """Fit the complete dock outside the client or use noninteractive ranks."""
+    l,t,r,b = rect
+    top,left = mon['top'],mon['left']
+    # Use the renderer's true limits, especially for narrow clients.
+    scale = max(.45, min(4.,scale))
+    width,height = round(360*scale),round(720*scale)
+    if width<=l-left<=mon['width'] and height<=mon['height']:
+        dy = max(top,min(t,top+mon['height']-height))-t
+        if folded:
+            return 'tab',(-round(88*scale),dy),scale
+        return 'left',(-width,dy),scale
+    return 'ranks',None,scale
+
+
 def panel_position(mon, rect, kind, width, height, view=None):
     left, top = mon['left'], mon['top']
     right, bottom = left+mon['width'], top+mon['height']
@@ -27,8 +42,6 @@ def panel_position(mon, rect, kind, width, height, view=None):
     gap = max(8, round((r-l)*.014))
     if kind == 'client' and l-left >= width:
         x = l-width
-    elif kind == 'client' and view == 'draft':
-        x = l
     elif kind == 'client' and right-r >= width:
         x = r
     elif kind=='game' and view=='loading':
@@ -43,32 +56,102 @@ def panel_position(mon, rect, kind, width, height, view=None):
 
 class JsonTail:
     """Tail complete JSONL records; retain partial writes until completed."""
-    def __init__(self, path):
+    def __init__(self, path, *, from_start=False):
         self.path = path
-        self.pos = os.path.getsize(path) if os.path.exists(path) else 0
+        self.pos = 0
+        self._file = self._seen = None
+        self._suffix = b''
+        if not from_start:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                return
+            self._file = stat.st_dev, stat.st_ino
+            self.pos = stat.st_size
+            self._seen = self._file, self.pos, stat.st_mtime_ns
 
-    def read(self):
+    def snapshot(self, *, latest=False):
+        """Recover a bounded suffix, without consuming concurrent appends."""
+        if not self.pos:
+            return []
+        # Include one preceding byte to distinguish a boundary from the
+        # middle of a line, including a cut through a UTF-8 character.
+        start = max(0, self.pos - 262144 - 1)
         try:
-            size=os.path.getsize(self.path)
-            if size < self.pos:
-                self.pos = 0
-            if size==self.pos:return []
-            records = []
             with open(self.path, 'rb') as stream:
-                stream.seek(self.pos)
+                stat = os.fstat(stream.fileno())
+                if (stat.st_dev, stat.st_ino) != self._file or stat.st_size < self.pos:
+                    return []
+                stream.seek(start)
+                block = stream.read(self.pos - start)
+        except OSError:
+            return []
+        if len(block) != self.pos - start:
+            return []
+        end = block.rfind(b'\n') + 1
+        if end or not start:
+            self.pos = start + end
+            self._suffix = block[max(0, end-64):end]
+        if end != len(block):
+            # A close or a different mode may be in flight. Leave the partial
+            # line for read() instead of reviving earlier display authority.
+            return []
+        rows = []
+        lines = block.split(b'\n')
+        for line in reversed(lines[1 if start else 0:-1]):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                break  # Corruption is a boundary, not permission to go further back.
+            if not isinstance(row, dict):
+                break
+            rows.append(row)
+            if latest:
+                break
+        rows.reverse()
+        return rows
+
+    def read(self, *, limit=None):
+        records = []
+        try:
+            stat = os.stat(self.path)
+            stamp = (stat.st_dev, stat.st_ino), stat.st_size, stat.st_mtime_ns
+            if stamp == self._seen:
+                return records
+            with open(self.path, 'rb') as stream:
+                stat = os.fstat(stream.fileno())
+                identity = stat.st_dev, stat.st_ino
+                # A replacement can already be larger than the old file.
+                # Check a short suffix for truncation and regrowth in place.
+                restart = identity != self._file or stat.st_size < self.pos
+                if not restart:
+                    stream.seek(self.pos - len(self._suffix))
+                    restart = stream.read(len(self._suffix)) != self._suffix
+                if restart:
+                    self.pos = 0
+                    self._suffix = b''
+                    stream.seek(0)
+                self._file = identity
+                self._seen = None
                 while True:
                     line = stream.readline()
                     if not line or not line.endswith(b'\n'):
+                        self._seen = identity, stat.st_size, stat.st_mtime_ns
                         break
                     self.pos = stream.tell()
+                    self._suffix = line[-64:]
                     try:
                         value = json.loads(line)
                         if isinstance(value, dict): records.append(value)
-                    except (ValueError, UnicodeError):
+                    except (ValueError, UnicodeError, RecursionError):
                         continue
-            return records
+                    if limit is not None and len(records) >= limit:
+                        break
         except OSError:
-            return []
+            pass
+        return records
 
 
 class ChoiceOfferVisit:
@@ -96,6 +179,7 @@ class ChoiceOfferVisit:
 
     def cancel_pending(self):
         self.first_read = None
+        self.reroll_probe = None
         self.pending_signature = self.pending_observation = None
         self.pending_since = self.pending_last = self.pending_gap_at = None
         self.pending_blank_at = None
@@ -107,6 +191,8 @@ class ChoiceOfferVisit:
 
     def note_observation(self, state, offer_id, slots, stamp):
         """Pause an unconfirmed candidate on brief OCR gaps; never infer evidence from time alone."""
+        probe, self.reroll_probe = self.reroll_probe, None
+        interrupted = self.interrupted_opening
         self._update_pending(state, offer_id, slots, stamp)
         # A slow footer or stats lookup may finish after the second capture.
         # Record the first read *after* revoking any contradictory candidate.
@@ -114,10 +200,22 @@ class ChoiceOfferVisit:
                 and all(len(slot) == 1 and slot[0] for slot in slots)
                 and (self.evidence_floor is None or stamp > self.evidence_floor)):
             key = offer_id, tuple(tuple(slot) for slot in slots)
+            if probe and probe[0] == stamp and probe[1][0] == key:
+                # The same screenshot's final OCR verified the new hand.
+                # Retain its *earlier* independent read, never count the
+                # provisional gap as a capture or forgive a previous gap.
+                self.first_read, self.interrupted_opening = probe[1:]
             if (self.first_read is None or self.first_read[0] != key
                     or stamp-self.first_read[1] > self.MAX_EVIDENCE_GAP):
                 self.first_read = key, stamp
         else:
+            if (state == 'OPEN' and self.first_read and self.observation
+                    and offer_id == self.observation[0] == self.first_read[0][0]
+                    and len(slots) == len(self.observation[1]) == len(self.first_read[0][1])
+                    and sum(not slot for slot in slots) == 1
+                    and all((tuple(slot) == new == old if slot else new != old)
+                            for slot,new,old in zip(slots,self.first_read[0][1],self.observation[1]))):
+                self.reroll_probe = stamp, self.first_read, interrupted
             self.first_read = None
 
     def _update_pending(self, state, offer_id, slots, stamp):
@@ -272,6 +370,98 @@ class ChoiceOfferVisit:
         return self.generation
 
 
+class _SameRim:
+    """One provisional display only. Never advance the accepted hand or start a clip."""
+    def __init__(self):
+        self.key = self.gap = self.ready = None
+
+    def observe(self, event):
+        if not self.key:
+            return
+        t, slots = event['t'], event.get('visible_slots') or ()
+        if (event['state'] != 'OPEN' or len(slots) != self.key[7]
+                or event.get('offerId') != self.key[3] or event.get('choiceKind') != self.key[6]
+                or (event.get('liveSession'), event.get('liveRecovery')) != self.key[:2]
+                or not 0 < t-self.at <= 1.25):
+            self.key = None
+            return
+        names = tuple(s[0] if len(s) == 1 else None for s in slots)
+        self.at = t
+        if self.gap is None and names == self.names:
+            return
+        if self.ready is not None and self.ready[1] not in self.used:
+            self.key = None
+            return
+        if self.gap is None and names.count(None) == 1 and sum(map(len, slots)) == len(slots)-1:
+            i = names.index(None)
+            if (i != self.item[0] and i not in self.used and
+                    all(a == b for j,(a,b) in enumerate(zip(names,self.names)) if j != i)):
+                self.gap, self.ready = (t, i), None
+                return
+        if self.gap is not None and all(names):
+            start,i = self.gap
+            if (.12 <= t-start <= .6 and len(set(names)) == len(names)
+                    and all((a != b) == (j == i) for j,(a,b) in enumerate(zip(names,self.names)))):
+                self.ready, self.gap = (t, i, names), None
+                return
+        self.key = None
+
+    def admit(self, policy, glow, key, offer, rows, choices, visit, now):
+        if not self.key and visit is None:
+            return False
+        admitted = policy.recommendation_visit
+        if (visit is not None and self.key and self.key == key and self.ready is None
+                and self.gap is None and self.at == policy.window_at and choices == (self.item,)):
+            return False
+        if (not key or key[-1] != 'full' or key[6] == 'stat_shard' or not key[0] or key[1] is None
+                or not key[4] or not key[5] or key != glow.offer_key or not policy.choice_evidence_complete
+                or not policy.matches_hand(offer) or offer.get('heroId') != key[5]
+                or (offer.get('liveSession'), offer.get('liveRecovery')) != key[:2]
+                or not admitted.same_owner(*key[4:6]) or not admitted.observation
+                or admitted.observation[0] != key[3]
+                or not offer.get('choiceComplete') or offer.get('recognizing')
+                or offer.get('statisticsCurrent') is False or offer.get('slots') != policy.window_slots):
+            self.key = None
+            return False
+        if (len(choices) != 1 or choices[0][3] != 'win' or glow.delivered != {choices[0]}
+                or len(rows) != key[7] or len(rows) not in (3,4)):
+            self.key = None
+            return False
+        item = choices[0]
+        cards = tuple((r.get('id'), r.get('tier')) for r in rows)
+        if (not 0 <= item[0] < len(cards) or cards[item[0]] != item[1:3]
+                or len(set(c[0] for c in cards)) != len(cards)
+                or any(not c or tier not in ('silver','gold','prismatic') for c,tier in cards)):
+            self.key = None
+            return False
+        if visit is not None:
+            self.key, self.item, self.cards, self.at = key, item, cards, policy.window_at
+            self.names = tuple(s[0] for s in policy.window_slots)
+            self.used, self.gap, self.ready = set(), None, None
+            self.floor = admitted.evidence_floor
+            return False
+        if key != self.key or item != self.item or glow.entry_items or not glow.sound_visit:
+            self.key = None
+            return False
+        if not self.ready or self.gap is not None:
+            return False
+        t,i,names = self.ready
+        if (not 0 <= now-self.at <= 1.25 or (i not in self.used and now-t > .5)
+                or offer.get('capturedAt') != t
+                or tuple(s[0] for s in policy.window_slots) != names
+                or self.floor != admitted.evidence_floor):
+            self.key = None
+            return False
+        if i not in self.used:
+            if (self.cards[i][0] == cards[i][0] or any(a != b for j,(a,b) in
+                    enumerate(zip(self.cards,cards)) if j != i)):
+                self.key = None
+                return False
+            self.used.add(i)
+            self.names, self.cards = names, cards
+        return cards == self.cards
+
+
 class DisplayPolicy:
     PICK_TTL = 40
     STATE_TTL = 12
@@ -300,9 +490,11 @@ class DisplayPolicy:
         self.headliner = None
         self.native_tracking = False
         self.offer_id = None
+        self.live_session = self.live_recovery = None
         self.choice_kind = None
         self.appearance_at = None
         self.recommendation_visit = ChoiceOfferVisit(log)
+        self.same_rim = _SameRim()
         self.choice_detection_gap = False
         self.choice_partial_at = None
         self.choice_blank_at = None
@@ -321,6 +513,7 @@ class DisplayPolicy:
         slots = event.get('visible_slots') or []
         if state == 'OPEN' and (not offer_id or len(slots) not in (3, 4)):
             return False
+        self.same_rim.observe(event)
         self.recommendation_visit.note_observation(state, offer_id, slots, stamp)
         self.choice_evidence_complete = state == 'OPEN' and all(slots)
         kind = event.get('choiceKind')
@@ -330,7 +523,13 @@ class DisplayPolicy:
             closed = self.recommendation_visit.closed_hand
             if closed and (kind != closed[2] or kind == 'stat_shard'):
                 self.recommendation_visit.closed_hand = None
-        new_page = (not self.native_tracking or self.offer_id != offer_id or self.window != state)
+        session, recovery = event.get('liveSession'), event.get('liveRecovery')
+        new_page = (not self.native_tracking or self.offer_id != offer_id or self.window != state
+                    or (session is not None and self.live_session is not None and session != self.live_session))
+        if new_page or session is not None:
+            self.live_session = session
+        if new_page or recovery is not None:
+            self.live_recovery = recovery
         retired = new_page or (kind == 'stat_shard' and kind != self.choice_kind)
         same_hand = (not new_page and state == 'OPEN' and kind == self.choice_kind and kind != 'stat_shard'
                      and self.recommendation_visit.agrees_with_observation(offer_id, slots))
@@ -338,7 +537,11 @@ class DisplayPolicy:
         # hand while its other titles still agree. Bound the grace from the
         # first missing observation, even when no more detector events arrive.
         partial = same_hand and sum(bool(slot) for slot in slots) == len(slots)-1
-        blank = same_hand and not any(slots)
+        # A pressure suspension is explicit, unlike an intermittent OCR
+        # miss. Mask slots at once, retaining statistics only for a later
+        # fresh, matching offer and position in this same game.
+        suspended = event.get('sourceUnavailable') and event.get('sourceUnavailableReason') == 'low-commit'
+        blank = same_hand and not any(slots) and not suspended
         if blank and self.choice_blank_at is None:
             self.choice_blank_at = stamp
         elif not blank:
@@ -349,8 +552,16 @@ class DisplayPolicy:
             self.choice_partial_at = None
         keep_confirmed = ((partial and stamp-self.choice_partial_at <= self.PARTIAL_OCR_GRACE)
                           or (blank and stamp-self.choice_blank_at <= self.BLANK_OCR_GRACE))
-        effective_slots = ([list(slot) for slot in self.recommendation_visit.observation[1]]
-                           if keep_confirmed else slots)
+        if keep_confirmed:
+            # Statistics can already show a reroll while the light still awaits
+            # its second read. Never restore titles from that older light.
+            previous = self.window_slots
+            keep_confirmed = (len(previous) == len(slots)
+                              and all(len(old) == 1 and (not new or new == old)
+                                      for old, new in zip(previous, slots))
+                              and ((self.pick or {}).get('slots') == previous
+                                   or self.recommendation_visit.agrees_with_observation(offer_id, previous)))
+        effective_slots = self.window_slots if keep_confirmed else slots
         changed = new_page or self.window_slots != effective_slots or self.choice_kind != kind
         # A contradictory name must cancel a pause even if the last observation was all blank.
         invalidated = (retired or (self.choice_detection_gap and not same_hand)
@@ -377,6 +588,13 @@ class DisplayPolicy:
             self.revision += 1
         return invalidated
 
+    def matches_hand(self, event):
+        # Earlier replies have only the per-hand UUID. Where the producer
+        # supplies a session or recovery token, the detector must agree.
+        return (self.window == 'OPEN' and event.get('offerId') == self.offer_id
+                and (event.get('liveSession') is None or event['liveSession'] == self.live_session)
+                and (event.get('liveRecovery') is None or event['liveRecovery'] == self.live_recovery))
+
     def advice(self, event, now):
         if event.get('event') == 'game_end':
             self.recommendation_visit.retire()
@@ -385,8 +603,7 @@ class DisplayPolicy:
         if self.native_tracking:
             # A delayed worker reply has no authority over what is on screen.
             stamp = event.get('capturedAt')
-            if (self.window == 'OPEN' and self.choice_kind != 'stat_shard'
-                    and event.get('offerId') == self.offer_id
+            if (self.matches_hand(event) and self.choice_kind != 'stat_shard'
                     and isinstance(stamp, (int, float)) and stamp >= self.pick_at
                     and (event.get('winrate') or (event.get('slots') and 'candidates' in event))):
                 self.pick, self.pick_at = event, stamp
@@ -448,6 +665,29 @@ class DisplayPolicy:
         return self.offer_changed_at is not None and (
             not isinstance(captured, (int, float)) or captured < self.offer_changed_at)
 
+    @classmethod
+    def confirmed_kiwi(cls, event, now):
+        """Only the state worker can authorize a mode. Reading an old row does not renew it."""
+        if not isinstance(event, dict) or event.get('gameMode') != 'KIWI':
+            return False
+        stamp = event.get('wall')
+        return (event.get('state') in ('champ_select', 'loading', 'waiting', 'in_game', 'death')
+                and type(stamp) in (float, int) and now-cls.STATE_TTL <= stamp <= now+.001)
+
+    def clear_choice(self, now):
+        self.recommendation_visit.retire()
+        self.choice_detection_gap = self.choice_evidence_complete = False
+        self.choice_partial_at = self.choice_blank_at = self.appearance_at = None
+        self.headliner = self.pick = self.close_at = None
+        self.pick_at = 0
+        self.manual = False
+        self.window = self.offer_changed_at = None
+        self.window_slots = []
+        self.offer_id = self.choice_kind = None
+        self.live_session = self.live_recovery = None
+        if self.native_tracking:
+            self.window_at = max(self.window_at, now)
+
     def update_state(self, event, now):
         old = self.state
         state = event.get('state')
@@ -458,18 +698,7 @@ class DisplayPolicy:
                       and current_t < previous_t-10)
         current_window = self.window == 'OPEN' and now-self.window_at <= self.STATE_TTL
         if (state == 'offline' and not current_window) or new_game or reset_time:
-            self.recommendation_visit.retire()
-            self.choice_detection_gap = False
-            self.choice_partial_at = None
-            self.choice_blank_at = None
-            self.headliner=None
-            self.pick = None
-            self.manual = False
-            self.window = None
-            self.offer_changed_at = None
-            self.offer_id = self.choice_kind = None
-            if self.native_tracking:
-                self.window_at = max(self.window_at, now)
+            self.clear_choice(now)
         self.state, self.state_at = event, now
         if state != old.get('state'):self.suppressed=False
         if ((state, event.get('heroId')) != (old.get('state'), old.get('heroId'))

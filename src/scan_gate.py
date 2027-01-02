@@ -7,6 +7,9 @@ NODES=(3,7,11,15)
 PAGE_CLOSE_PROBES=2
 # Longer than the 146 ms tooltip interruption in the Draven collapse replay.
 BUTTON_GONE_SECONDS = .20
+# In the Draven replay the shared level trailed the first card rails by 420 ms.
+# Allow one feed refresh and a fresh page check, never a whole open hand.
+LEVEL_LAG_SECONDS = .75
 
 
 class ScanWindow:
@@ -77,6 +80,7 @@ class ScanGate:
         # Losing sight of an offer revokes its readings without consuming a level node.
         self.open = False
         self.cur = None
+        self._late_node = None
         self.button_seen = self.ordinary_seen = False
         self.interrupt()
         self.bright_until = self.burst_until = 0.
@@ -86,7 +90,7 @@ class ScanGate:
         self.page_misses = 0
         self.missing_since = self.last_missing = None
 
-    def page(self, now, visible, *, button=None):
+    def page(self, now, visible, *, button=None, bonus=False):
         """Return a confirmed end only after a previously seen opener disappears.
 
         A folded hand keeps its identity. Never OCR the scene behind it.
@@ -97,8 +101,22 @@ class ScanGate:
             self.cur = min(self.pending) if self.pending else None
             self.button_seen = self.button_present(now)
             self.open = True
+            if (self.cur is None and self.dead and self.nodes == NODES and
+                    self.lv + 1 in NODES and button is False and not self.button_seen):
+                self._late_node = (self.lv + 1, now)
         if not self.open:
             return False
+        if bonus:
+            # A separately identified reward cannot discharge a level offer.
+            self.cur = self._late_node = None
+        if self._late_node is not None:
+            node, start = self._late_node
+            if (self.hidden or not visible or not self.dead or self.nodes != NODES or
+                    not 0 <= now - start <= LEVEL_LAG_SECONDS or self.lv not in (node-1, node)):
+                self._late_node = None
+            elif self.lv == node and self.ordinary_seen and node in self.pending:
+                # Bind only after another visible frame. Normal close rules still apply.
+                self.cur, self._late_node = node, None
         if button is True:
             self.button_seen = True
         if visible or button is not False:

@@ -1,4 +1,4 @@
-"""Tab 38 candidate. Paint only, with the existing Progress and game_playbook API."""
+"""Scoreboard guide. Only the two painted route arrows have mouse targets."""
 from functools import lru_cache
 from math import ceil
 import re
@@ -33,10 +33,13 @@ _BARS = (5, 8, 12, 10, 15, 19, 14, 16, 10, 11, 7, 4)
 
 def tab_banner_area(w, h):
     """Top-aligned native HUD coordinates. Do not reuse the old two-wing y offset."""
-    if h < 600 or w < 800:
-        return None
     z = h / 1080
     width = min(round(_VISIBLE_W * z), w - 2*ceil(_RECAP_CLEARANCE*z))
+    # Compact landscape viewports may have more usable pixels than
+    # 800x600 after leaving room for the death recap. Preserve all older
+    # placements and require enough rows for the native divider probe.
+    if (w < 800 or h < 600) and (width < 514 or round(36*z) < 16):
+        return None
     if width <= 0:
         return None
     return 'score-top', (w - width) // 2, 0, width, round(_H * z), ()
@@ -73,18 +76,18 @@ def _feather(t):
     return 1 - v*v*(3 - 2*v)
 
 
-def _native_cutout(alpha, x, y):
+def _native_cutout(alpha, x, y, offset):
     """Knock out just the game's dial and lit bars, in the 2x paint buffer."""
     x0 = (3840 - _p(_W)) // 2
     cx, cy, radius = _DIAL
     # Only the centre of the cached backdrop intersects the game artwork.
-    disk = slice(int(cx-x0-radius-3), int(cx-x0+radius+4))
+    disk = slice(int(cx-x0-radius-3)-offset, int(cx-x0+radius+4)-offset)
     r = np.hypot(x[None, disk]*2 + x0 - cx, y*2 - cy)
     alpha[:, disk] *= 1 - _feather((r - radius)/2)
     # Each solid stem stays clear all the way to its foot. The glow weakens
     # above the measured tip, without making the space between stems transparent.
     for left, right, tip in _SPECTRUM:
-        strip = slice(left-x0-1, right-x0+1)
+        strip = slice(left-x0-1-offset, right-x0+1-offset)
         local = x[strip]*2 + x0 + .5
         edge = np.minimum(local-left, right-local)
         side = 1 - _feather((edge + .75)/1.5)
@@ -92,41 +95,71 @@ def _native_cutout(alpha, x, y):
         alpha[:, strip] *= 1 - side * light
 
 
-@lru_cache(maxsize=3)
-def _background(paint):
-    shade, base, outer, mid, inner = map(ImageColor.getrgb, _PAINT[paint])
+@lru_cache(maxsize=1)
+def _backdrop_mask():
+    # Only the dial and the bars vary vertically. All three paints share
+    # these exact alpha samples. Keep one row for the two flat wings.
     width = _p(_W)
     x = np.arange(width, dtype=np.float32) / 2
     y = np.arange(70, _H, .5, dtype=np.float32)[:, None]
     u = np.minimum(x, _W-x) / _W * 100
     edge = _feather((np.abs(x-_W/2)-_WING_W/2)/_FADE)
     veil = np.interp(u, [0, 6, 18, 30, 39, 46, 50], [0, .73, .90, .89, .77, .65, .59])
-    radius = np.hypot(x-760, y-184)
-    alpha = np.interp(radius, [0,55,100], [0,.06,1]) * veil
+    # Outside the title feather (55+142.5) and dial mask (100),
+    # the existing formulas leave exactly the original veil in every row.
+    center = slice(_p(760-200), _p(760+200))
+    radius = np.hypot(x[center]-760, y-184)
+    alpha = np.interp(radius, [0,55,100], [0,.06,1]) * veil[center]
     # Kill announcements share the route title's baseline. Feather the same
     # background under the label and arrows, stopping at the native dial rim.
-    across = np.interp(u, [33, 40], [0, 1])
+    across = np.interp(u[center], [33, 40], [0, 1])
     down = np.interp(y, [70, 85, 92, 117, 121, 140, 160], [.15, .82, .96, .96, .91, .35, 0])
     title = across * down * np.interp(radius, [61, 62, 64], [0, .05, 1])
     # 整行渐隐: feather just the extra title shading. The review mask uses
     # 2x canvas pixels; x and y here are in logical 1080p units.
-    row = .76 * _feather((np.abs(y-103)-11.5)/34) * _feather((np.abs(x-760)-55)/142.5)
+    row = .76 * _feather((np.abs(y-103)-11.5)/34) * _feather((np.abs(x[center]-760)-55)/142.5)
     alpha += (1 - alpha) * title * row
     # Preserve the existing announcement dimming behind the title. Restore the
     # continuous veil at the dial shoulders before cutting out the exact artwork.
-    alpha += (veil - alpha) * (1 - _feather((y-120)/16))
-    distance = np.abs(x-760)
-    # Continue the fill between the stems down to the scoreboard's native gold
-    # rule. Ease into that baseline outside the first stem on each side.
+    alpha += (veil[center] - alpha) * (1 - _feather((y-120)/16))
+    del radius, row, title
+    # The foot reaches 235 logical pixels either side of the middle.
+    half = _p(235)
+    left = width//2 - half
+    band = slice(left, left+2*half)
+    middle = np.broadcast_to(veil[band], (len(y), 2*half)).copy()
+    middle[:, center.start-left:center.stop-left] = alpha
+    del alpha
+    distance = np.abs(x[band]-760)
     foot = 222 + 13 * _feather((distance-170)/65)
-    alpha *= np.clip((foot-y)*2, 0, 1)
-    _native_cutout(alpha, x, y)
-    bg = np.empty((len(y), width, 4), dtype=np.uint8)
+    lower = np.searchsorted(y[:, 0], 221.5)
+    middle[lower:] *= np.clip((foot-y[lower:])*2, 0, 1)
+    _native_cutout(middle, x[band], y, left)
+    middle *= edge[band]
+    middle *= 255
+    row = Image.fromarray((veil*edge*255).astype('uint8')[None, :])
+    return row, Image.fromarray(middle.astype('uint8')), left
+
+
+def _background(paint):
+    shade, base, outer, mid, inner = map(ImageColor.getrgb, _PAINT[paint])
+    width = _p(_W)
+    x = np.arange(width, dtype=np.float32) / 2
+    y = np.arange(70, _H, .5, dtype=np.float32)[:, None]
+    distance = np.abs(x-760)
+    u = np.minimum(x, _W-x) / _W * 100
+    edge = _feather((np.abs(x-_W/2)-_WING_W/2)/_FADE)
+    # Expand the original row colours without filtering. The returned
+    # canvas is owned by this render, never the cached final Tab frame.
+    column = np.zeros((_p(_H), 1, 4), dtype=np.uint8)
     for i in range(3):
-        bg[:,:,i] = np.interp(y, [70,222], [shade[i],base[i]])
-    bg[:,:,3] = alpha * edge * 255
-    result = Image.new('RGBA', (width, _p(_H)))
-    result.paste(Image.fromarray(bg), (0, _p(70)))
+        column[_p(70):,:,i] = np.interp(y, [70,222], [shade[i],base[i]])
+    result = Image.fromarray(column).resize((width, _p(_H)), Image.Resampling.NEAREST)
+    row, center, left = _backdrop_mask()
+    mask = Image.new('L', result.size)
+    mask.paste(row.resize((width, _p(222-70)), Image.Resampling.NEAREST), (0, _p(70)))
+    mask.paste(center, (left, _p(70)))
+    result.putalpha(mask)
     colors = np.empty((width,4), dtype=np.uint8)
     for i in range(3):
         colors[:,i] = np.interp(u,[8,27,50],[outer[i],mid[i],inner[i]])
@@ -377,8 +410,12 @@ def _slots(values, *, runes=False):
     return result if any(slot['id'] or slot['name'] for slot in result) else []
 
 
-def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
-    image=_background(paint).copy()
+def tab_route_available(route):
+    return _valid(route) and bool(_display_text(route.get('title'),18))
+
+
+def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME,arrows=None):
+    image=_background(paint)
     draw=ImageDraw.Draw(image)
     metal,inner=_PAINT[paint][-2:]
     core=_slots(r['runes'],runes=True)
@@ -411,10 +448,12 @@ def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
         _text(draw,760,title_y,title,ts,'#e6d2a0',True)
         if byline:
             ui.draw_credit(draw, (_p(760),_p(112)), byline, _font(13), credit_color)
-        if sum(_valid(v) for v in progress.routes)>1:
-            for side in (-1,1):
+        if sum(tab_route_available(v) for v in progress.routes)>1:
+            for side,action in ((-1,'tab-prev'),(1,'tab-next')):
                 x=760+side*151
                 _line(draw,[(x-side*4,title_y-8),(x+side*4,title_y),(x-side*4,title_y+8)],'#cdbe91')
+                if arrows is not None:
+                    arrows[action]=(x,title_y)
     fs=(0,21,17,16,16)[count]
     for i,a in enumerate(core):
         # Only long labels in a four-rune row can reach the raised heading.
@@ -433,30 +472,49 @@ def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
 
 
 def render_tab_banner(progress,index,width,limit,columns,scale,paint='gold'):
-    """Return a passive RGBA overlay and an empty game_playbook hit map."""
+    """Return the pixels and arrow targets in final panel-local coordinates."""
     from game_playbook import _Buttons
-    blank=Image.new('RGBA',(width,limit))
+    def empty():
+        return Image.new('RGBA',(width,limit))
     try:
         if not 0<=index<len(progress.routes):
-            return blank,_Buttons()
+            return empty(),_Buttons()
         route=progress.route(index)
         if not _valid(route):
-            return blank,_Buttons()
-        image=_render(progress,route,paint if paint in _PAINT else 'gold',show_credit=True)
+            return empty(),_Buttons()
+        arrows={}
+        image=_render(progress,route,paint if paint in _PAINT else 'gold',show_credit=True,arrows=arrows)
     except (ValueError,KeyError,TypeError,AttributeError):
-        return blank,_Buttons()
+        return empty(),_Buttons()
     z=min(width/_VISIBLE_W,limit/_H,scale)
     size=(min(width,round(_VISIBLE_W*z)),min(limit,round(_H*z)))
     # Skip only the transparent margins of the 2x canvas.
     inset=_W-_VISIBLE_W
     box=(inset,0,image.width-inset,image.height)
     visible=image.crop(box)
+    del image
     if visible.size != size:
         visible=visible.resize(size,Image.Resampling.LANCZOS)
     # Narrow clients limit the width first. Keep the disc at the native
     # HUD height so the portrait stays below the healing timers.
     top=round((limit-size[1])*_DIAL[1]/_p(_H))
-    blank.alpha_composite(visible,((width-size[0])//2,top))
+    # On a transparent destination the source wins even at alpha=1.
+    # Preserve zero RGB in all fully transparent pixels.
+    if size == (width,limit):
+        blank = visible
+        blank.paste((0,0,0,0), mask=visible.getchannel('A').point([255]+[0]*255))
+    else:
+        blank = empty()
+        blank.alpha_composite(visible,((width-size[0])//2,top))
     # The resampling halo around the raised portrait must not reach the timers.
     blank.paste((0,0,0,0), (round(width*.44),0,round(width*.56),round(45*z)))
-    return blank,_Buttons()
+    # Apply the same crop, rounded resize and vertical offset as the bitmap.
+    # A narrow window can be width-limited even on a tall display.
+    spots=_Buttons()
+    sx,sy=size[0]/_VISIBLE_W,size[1]/_H
+    dx,dy=max(8,round(13*sx)),max(10,round(15*sy))
+    for action,(x,y) in arrows.items():
+        cx=(width-size[0])//2+round((x-inset/2)*sx)
+        cy=top+round(y*sy)
+        spots[action]=(cx-dx,cy-dy,cx+dx,cy+dy)
+    return blank,spots

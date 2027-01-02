@@ -5,7 +5,8 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from functools import lru_cache
-if sys.stdout is not None:sys.stdout.reconfigure(encoding='utf-8')
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 from PIL import Image,ImageDraw,ImageFont
 try:
     import winocr
@@ -46,10 +47,9 @@ def refresh_catalog():
     """Keep OCR, the recognition gate and recommendation tiers on one batch."""
     global _revision, EXACT, NORMALIZED, NORM, KEYS
     try:
-        revision = data_snapshot.revision()
+        revision, cards = data_snapshot.worker_catalog('augments', _revision)
         if revision == _revision:
             return
-        cards = data_snapshot.resources().get('augments')
     except FileNotFoundError:
         revision, cards = 'offline', None
         if revision == _revision:
@@ -134,6 +134,17 @@ def recover_short_title(image):
     mask=roi.convert('L').point(lambda v:255 if v>180 else 0)
     box=mask.getbbox()
     if not box:return []
+    # A sliver of the rank above can double the measured glyph height. Only
+    # separate it across a large empty gap. Keep normal strokes and full rails.
+    if box[1]==0 and h>=24:
+        edge=h//16
+        top=mask.crop((0,0,mask.width,edge)).getbbox()
+        body=mask.crop((0,edge,mask.width,h)).getbbox()
+        if (top[2]-top[0]<mask.width*.75 and body and h*.30<=body[1]+edge<=h*.50
+                and body[3]-body[1]>=h*.25):
+            box=(body[0],body[1]+edge,body[2],body[3]+edge)
+            # Suppress the animated rank glow around the recovered glyphs.
+            roi=mask.convert('RGB')
     x0,y0,x1,y1=box
     if y1-y0<8 or not .6<(x1-x0)/(y1-y0)<3.6:return []
     margin=max(4,round((y1-y0)*.2))

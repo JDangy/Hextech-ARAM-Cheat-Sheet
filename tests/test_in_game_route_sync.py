@@ -52,6 +52,35 @@ class InGameRouteSync(unittest.TestCase):
             route = p.routes[index]
             self.assertEqual(self.hud.status_route(), (abbreviated(route), primary_rune_id(route)))
 
+    def test_only_live_state_authorizes_the_three_panels(self):
+        live = dict(self.state, source='lcu2999')
+        self.assertTrue(overlay.live_panel_state(live))
+        self.assertTrue(overlay.live_panel_state(dict(live,state='death')))
+        for override in ({'source':'client-log-gameflow'}, {'source':None}, {'gameMode':'ARAM'},
+                         {'state':'waiting'}, {'heroId':None}, {'heroId':True}, {'heroId':0}):
+            self.assertFalse(overlay.live_panel_state(dict(live,**override)))
+
+    def test_panel_source_audit_only_on_visible_commit_and_bag_changes(self):
+        logs=[]
+        self.hud._source_log = logs.append
+        self.state.update(source='lcu2999',wall=123.25, inventoryIds=[], riotId='never-log')
+        for i, scene in enumerate(('shop','tab','book')):
+            with self.subTest(scene=scene):
+                self.state.update(inventoryIds=[])
+                self.show(scene,0)
+                self.show(scene,0)
+                self.state.update(inventoryIds=[3006])
+                self.show(scene,0)
+                self.state.update(inventoryIds=None)
+                self.show(scene,0)
+                self.assertEqual(len(logs),3*(i+1))
+                for line, status in zip(logs[-3:],('空','有效','缺失或无效')):
+                    self.assertIn('场景='+scene+' 状态源=2999 状态时间=123.250 英雄=119 装备='+status,line)
+                    self.assertNotIn('never-log', line)
+        self.hud.hide()
+        self.show('shop',0)
+        self.assertEqual(len(logs),10)
+
     def test_tilde_tab_shop_circle_and_pick_share_selection(self):
         self.hud.prime_tab(self.owner)
         self.assertTrue(self.poll(0xC0))

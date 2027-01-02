@@ -18,24 +18,28 @@ def _switch_button_detector():
     return ButtonDetector()
 
 
-def _changed_count_visible(capture, rect, frames):
+def _changed_count_visible(capture, rect, frames, button_open=None):
+    if button_open is False:
+        return False
     if not any(choice_layout._visible_reroll(capture, rect, frame) for frame in frames):
         return False
     # The three- and four-slot rerolls occupy disjoint positions. Require their
     # native glyph and the open-page blue button when the previous light hides rails.
-    return _open_button_visible(capture, rect)
+    return button_open if button_open is not None else _open_button_visible(capture, rect)
 
 
 def _open_button_visible(capture, rect):
-    from button import button_box
+    from button import button_probe
     l,t,r,b = rect
-    box = button_box(r-l,b-t,l,t)
-    rgb = np.asarray(capture.grab(box))[:,:,:3][:,:,::-1]
-    return _switch_button_detector().similarity(Image.fromarray(rgb)) >= .86
+    box, samples = button_probe(r-l,b-t,l,t)
+    return _switch_button_detector().similarity_bgra(capture.grab(box), samples) >= .86
 
 
 def page_frames(capture,rect,preferred=3,occlusions=(),active_count=None, *,
-                tail_occlusions=(), button_visible=None):
+                tail_occlusions=(), button_visible=None, button_score=None):
+    # Reuse this tick's opener instead of sampling it again across a fold.
+    # The tail check uses rounded .87, retained geometry uses unrounded .86.
+    button_open = button_visible if button_score is None else bool(button_score >= .86)
     w,h=rect[2]-rect[0],rect[3]-rect[1]
     counts=sorted(choice_layout.SUPPORTED_COUNTS,key=lambda n:n!=preferred)
     candidates = {}
@@ -51,6 +55,11 @@ def page_frames(capture,rect,preferred=3,occlusions=(),active_count=None, *,
         if active_count in candidates and (button_visible if button_visible is not None
                                            else _open_button_visible(capture, rect)):
             if callable(getattr(capture, 'grab', None)):
+                # Test both layouts on the very same frame. Their seven
+                # reroll buttons occupy a single narrow horizontal strip.
+                boxes = [choice_layout.reroll_box(rect, f)
+                         for group in candidates.values() for f in group]
+                capture = choice_layout.ProbeStrip(capture, boxes)
                 current = sum(choice_layout._visible_reroll(capture,rect,frame)
                               for frame in candidates[active_count])
                 for count,frames in candidates.items():
@@ -68,17 +77,17 @@ def page_frames(capture,rect,preferred=3,occlusions=(),active_count=None, *,
     for count,frames in candidates.items():
         if choice_layout.still_visible(capture,rect,{'frames':frames},occlusions,retain=count==active_count):
             return frames
-        if (occlusions and active_count in counts and count != active_count
-                and _changed_count_visible(capture,rect,frames)):
+        if (occlusions and active_count in candidates and count != active_count
+                and _changed_count_visible(capture,rect,frames,button_open)):
             return frames
-    if active_count in counts and occlusions:
+    if active_count in candidates and occlusions:
         # A light window can hide both the rails and the small reroll buttons.
         # Only retain known geometry after checking the other possible card count.
-        frames = choice_layout.viewport_frames(w,h,active_count)
+        frames = candidates[active_count]
         l,t,_,_ = rect
         if any(intersects((l+x,t+y,l+x+width,t+y+height), window)
                for x,y,width,height in frames for window in occlusions):
-            if _open_button_visible(capture, rect):
+            if (button_open if button_open is not None else _open_button_visible(capture, rect)):
                 return frames
     return []
 
@@ -102,7 +111,10 @@ class ChoiceObservation:
         self.appeared_at = None
         self.confirm_initial = False
         self.confirm_change = False
+        self.changed_slot = None
+        self.same_frame_recheck = None
         self.last_change_at = None
+        self.rechecked_at = self.followup_gap = None
         self.known = []
         self.missing_since = []
 
@@ -125,7 +137,10 @@ class ChoiceObservation:
             self.appeared_at = now
             self.confirm_initial = kind != 'stat_shard'
             self.confirm_change = False
+            self.changed_slot = None
+            self.same_frame_recheck = None
             self.last_change_at = None
+            self.rechecked_at = self.followup_gap = None
             self.known = list(names)
             self.missing_since = [None]*len(names)
         else:
@@ -133,21 +148,43 @@ class ChoiceObservation:
                 # Forward one already captured title check. No new grab, OCR
                 # or stats lookup. Preserve the original heartbeat deadline
                 # for multi-slot changes that need the longer debounce.
-                interval = 1.
+                interval, since = 1., self.sent_at
                 if all(names):
                     if self.confirm_initial:
                         interval = ChoiceOfferVisit.FIRST_HAND_SECONDS
                     elif self.confirm_change:
                         interval = ChoiceOfferVisit.SINGLE_REROLL_SECONDS
-                if now-self.sent_at + 1e-6 < interval:
+                        since = self.last_change_at
+                if now-since + 1e-6 < interval:
                     return None
                 if all(names):
                     extra = self.confirm_change and not self.confirm_initial
                     self.confirm_initial = self.confirm_change = False
                     if extra and now-self.sent_at < 1.:
+                        self.rechecked_at = now
                         return self._event(now, 'OPEN', names, kind)
             else:
-                self.confirm_change = False
+                # The glyph check may revoke a title just before OCR verifies
+                # it on the same capture. Still publish the gap. Only resume
+                # the original one-shot check for the exact same new hand.
+                resume, self.same_frame_recheck = self.same_frame_recheck, None
+                if (self.confirm_change and names.count(None) == 1
+                        and names[self.changed_slot] is None
+                        and all(a is None or a == b for a,b in zip(names, self.last))):
+                    self.same_frame_recheck = now, self.last
+                self.confirm_change = (resume == (now, names) and
+                                       now-self.last_change_at < ChoiceOfferVisit.SINGLE_REROLL_SECONDS)
+            # The last isolated reroll already had two full reads. A *new*
+            # gap on another slot can start the same one-shot path without
+            # waiting for the rolling-refresh debounce. Never infer a card
+            # from elapsed time, an obscured neighbour or a same-frame gap.
+            gap, self.followup_gap = self.followup_gap, None
+            if (self.rechecked_at is not None and now > self.rechecked_at
+                    and self.sent_at != float('-inf') and names.count(None) == 1
+                    and names[self.changed_slot] is not None
+                    and all(a is None or a == b for a,b in zip(names, self.last))):
+                self.followup_gap = now
+            self.rechecked_at = None
             changed = []
             for i, name in enumerate(names):
                 if name is None:
@@ -167,7 +204,10 @@ class ChoiceObservation:
                     and self.last.count(None) == 1
                     and all(a is None or a == b for a, b in zip(self.last, names))
                     and (self.last_change_at is None
-                         or now-self.last_change_at >= ChoiceOfferVisit.STABLE_SECONDS))
+                         or now-self.last_change_at >= ChoiceOfferVisit.STABLE_SECONDS
+                         or (gap is not None and self.sent_at == gap < now)))
+                if self.confirm_change:
+                    self.changed_slot = self.last.index(None)
                 self.last_change_at = now
         self.last, self.kind, self.sent_at = names, kind, now
         return self._event(now, 'OPEN', names, kind)
@@ -188,11 +228,14 @@ class NameSchedule:
         self.captured_titles={}
         self.known_names={}
         self.visible_names=[]
+        self.covered = frozenset()
 
     def observe_titles(self, band, frames, offset=0, covered=()):
         """Report only verified title shapes currently visible in this capture."""
         self.captured_titles = {}
         previous_names = self.visible_names
+        revealed = self.covered.difference(covered)
+        self.covered = frozenset(covered)
         self.visible_names = [None]*len(frames)
         replaced = []
         for index, frame in enumerate(frames):
@@ -214,13 +257,19 @@ class NameSchedule:
                     self.known_names.pop(index, None)
         uncertain = any(previous and not new and index in self.captured_titles
                         for index, (previous, new) in enumerate(zip(previous_names, self.visible_names)))
-        if replaced or uncertain:
+        # A previously covered title can be new even if the downscaled
+        # fingerprint barely changes. Never wait out a masked audit on reveal.
+        if replaced or uncertain or any(i < len(frames) and not self.visible_names[i] for i in revealed):
             self.next=0.
             self.complete=False
             self.attempts=0
             self.key=None
             self.streak=0
         return replaced
+
+    def visible_verified(self):
+        return bool(self.visible_names) and all(name or i in self.covered
+                                               for i, name in enumerate(self.visible_names))
 
     def still_current(self, band, frames, offset, covered):
         """Compare a finished OCR job with titles captured immediately before publication."""
@@ -268,6 +317,10 @@ class NameSchedule:
                 self.verified_titles[index] = self.captured_titles[index]
                 self.known_names[index] = key[index][0]
                 self.visible_names[index] = key[index][0]
+        if self.covered and self.visible_verified():
+            # A masked slot cannot become readable until the next shape
+            # check. Audit its verified neighbours at the normal full rate.
+            self.next = now + max(2., duration*1.2)
 
     def forget_identities(self):
         self.verified_titles.clear()
@@ -284,6 +337,12 @@ def _energy(glyph):
 def _title_kernel(height):
     diameter = max(3, round(height / 3) // 2 * 2 + 1)
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
+
+
+@lru_cache(maxsize=64)
+def _title_levels(floor, light):
+    # Cache only the grayscale transfer curve, never a title or its pixels.
+    return bytes(max(0, min(255, round(255*(value-floor)/(light-floor)))) for value in range(256))
 
 
 def _title_ink(patch):
@@ -303,9 +362,9 @@ def _title_ink(patch):
     # Normalize the visible glyphs to ignore tint and antialiasing changes
     # from the game highlighting a card on hover.
     floor = dark+round((light-dark)*.10)
-    scaled = patch.point([max(0, min(255, round(255*(value-floor)/(light-floor)))) for value in range(256)])
-    ink = _energy(scaled)
-    return (scaled, ink) if 18*255 <= ink <= pixels*255*.4 else None
+    scaled = cv2.LUT(ink, np.frombuffer(_title_levels(floor, light), dtype=np.uint8))
+    energy = int(cv2.sumElems(scaled)[0])
+    return (Image.fromarray(scaled), energy) if 18*255 <= energy <= pixels*255*.4 else None
 
 
 def _title_difference(previous, current):

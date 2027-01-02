@@ -79,12 +79,24 @@ def font_file(path,size):
     except OSError:return ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',max(9,size))
 
 
+@lru_cache(maxsize=12)
+def _native_font_path(path):
+    # Bundled font files are immutable for the lifetime of this runtime.
+    # Never cache a miss during startup or after switching asset roots.
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return path
+
+
 def font(size,bold=False,numeric=False,text=''):
     if numeric or not re.search(r'[^\x00-\xff]',text):
         native=Path(os.environ.get('LOL_NATIVE_FONT_ROOT',str(asset_root()/'font')))
         name=('BeaufortforLOL-Bold.ttf' if bold else 'BeaufortforLOL-Regular.ttf') if numeric else ('Spiegel_TT_Bold.ttf' if bold else 'Spiegel_TT_Regular.ttf')
-        if (native/name).is_file():return font_file(native/name,size)
-        return font_file(asset_root()/'font'/f'HankenGrotesk-{600 if bold else 400}.woff2',size)
+        try:
+            path = _native_font_path(native/name)
+        except FileNotFoundError:
+            path = asset_root()/'font'/f'HankenGrotesk-{600 if bold else 400}.woff2'
+        return font_file(path,size)
     return font_file('C:/Windows/Fonts/msyhbd.ttc' if bold else 'C:/Windows/Fonts/msyh.ttc',size)
 
 
@@ -137,14 +149,16 @@ def splash(identifier,width,height):
 
 
 class Canvas:
-    def __init__(self,width,height,scale):
+    def __init__(self,width,height,scale,*,frame=True):
         self.w,self.h=width,height
         self.scale=max(.45,min(float(scale),4))
         self.image=Image.new('RGBA',(self.s(width),self.s(height)),(0,0,0,0))
         self.draw=ImageDraw.Draw(self.image)
+        self.bounds=[]
+        if not frame:
+            return
         self.draw.polygon(self.corners((0,0,width-1,height-1),10),fill=INK,outline=BRASS,width=max(1,self.s(1)))
         self.draw.polygon(self.corners((3,3,width-4,height-4),8),outline=RULE,width=max(1,self.s(1)))
-        self.bounds=[]
 
     def s(self,x):return round(x*self.scale)
 
@@ -219,9 +233,13 @@ class Canvas:
             self.draw.line((self.s(x+size*.32),self.s(y+size*.5),self.s(x+size*.68),self.s(y+size*.5)),fill=MUTED,width=max(1,self.s(1)))
 
     def finish(self):
-        # Reapply an outer mask so splash imagery retains transparent corners.
-        mask=Image.new('L',self.image.size);ImageDraw.Draw(mask).polygon(self.corners((0,0,self.w-1,self.h-1),10),fill=255)
-        self.image.putalpha(Image.composite(self.image.getchannel('A'),Image.new('L',self.image.size),mask))
+        # Clear just the outside of the cut corners, preserving every interior
+        # alpha value. No second full blank plane or composite copy is needed.
+        outside=Image.new('L',self.image.size,255)
+        ImageDraw.Draw(outside).polygon(self.corners((0,0,self.w-1,self.h-1),10),fill=0)
+        alpha=self.image.getchannel('A')
+        alpha.paste(0,mask=outside)
+        self.image.putalpha(alpha)
         CAPTURE_METRICS.append({'size':[self.w,self.h],'bounds':self.bounds})
         if len(CAPTURE_METRICS)>24:del CAPTURE_METRICS[:-24]
         return self.image
@@ -265,14 +283,6 @@ def dismiss_glyph(image, bounds):
     for direction in (-1,1):
         draw.line((center_x-s,center_y-direction*s,center_x+s,center_y+direction*s),
                   fill=IVORY,width=max(1,s//2))
-
-
-def key_hint(c,ev,y,text='展开玩法'):
-    label=ev.get('hotkeyLabel','Ctrl+Alt+K')
-    width=c.text_width(label,11,True)+16
-    c.rect((20,y,20+width,y+23),fill=RAISED,radius=4)
-    c.text(28,y+5,label,11,IVORY,True)
-    c.text(28+width,y+5,text,11,MUTED,max_width=c.w-width-50)
 
 
 def older_build_sample(ev):
@@ -363,7 +373,6 @@ def draw_card_stats(c,row,y):
         c.text(180-c.text_width(caption,15)/2,y+86,caption,15,MUTED)
         return
 
-    # The native detail popup leaves only the bottom 55 px of this row visible.
     ability=(row.get('choiceContext') or {}).get('abilityKey')
     main=str(int(row['rank'])) if row['ranked'] else ability or '—'
     denominator='/ '+str(int(row['total'])) if row['ranked'] else ''
@@ -456,7 +465,6 @@ def choice(ev,scale=1,embedded=False):
     c.text(20,137,detail,11,MUTED,max_width=320)
     for i,row in enumerate(model['rows']):
         draw_choice_row(c,row,177+i*136,theme,(model.get('choiceContext') or {}).get('mixed'),sum(r.get('best',False) for r in model['rows'])>1,any(r.get('low') for r in model['rows']))
-    key_hint(c,ev,height-54,'查看'+name+'的玩法')
     provenance(c,ev,height-18)
     return c.finish()
 
@@ -534,14 +542,14 @@ def guide_sheet(ev,scale=1):
     if not identifier:
         c.wrap(20,99,'等确认你的英雄，再给对应的玩法',18,IVORY,lines=2,bold=True)
         c.text(20,166,'不沿用上局英雄，也不拿队友替代',12,MUTED)
-        key_hint(c,ev,190,'收起');return c.finish()
+        return c.finish()
     if not ready:
         c.display(20,101,'先看这位英雄的三档目标',20,max_width=w-40)
         leaders(c,ev,153,True)
         c.line(310)
         c.text(20,333,'玩法资料还在补充',16,IVORY,True)
         c.wrap(20,363,'上方统计可用；装备和操作没有依据的部分不硬填。',13,MUTED,lines=2)
-        key_hint(c,ev,h-38,'收起');return c.finish()
+        return c.finish()
     c.wrap(20,92,clean_strategy_title(guide,hero),20,IVORY,width=w-40,lines=2,line_height=26,bold=True)
     source_line(c,guide,149)
     core_augments(c,guide,179,3)
@@ -593,7 +601,7 @@ def guide_sheet(ev,scale=1):
     unresolved=view['unresolved']
     if unresolved:c.text(20,h-81,'未核实：'+ '、'.join(unresolved)+'，不列入推荐',11,BRASS,max_width=w-40)
     provenance(c,ev,h-64)
-    key_hint(c,ev,h-38,'收起玩法');return c.finish()
+    return c.finish()
 
 
 def death_sheet(ev,scale=1):
@@ -621,7 +629,7 @@ def death_sheet(ev,scale=1):
         c.wrap(20,490,ops[0] if ops else clean_strategy_title(guide,hero),13,MUTED,lines=2,line_height=19)
         source_line(c,guide,544)
     else:c.text(20,490,'玩法资料待补充，统计照常可用',11,MUTED,max_width=w-40)
-    key_hint(c,ev,h-38,'展开装备与操作');return c.finish()
+    return c.finish()
 
 
 def loading_sheet(ev,scale=1):
@@ -637,5 +645,4 @@ def loading_sheet(ev,scale=1):
     guide=ev.get('strategy') or {}
     title=clean_strategy_title(guide,hero) if guide.get('status') not in (None,'placeholder') else '玩法资料待补充'
     c.wrap(20,326,title,15,IVORY,lines=2,line_height=21,bold=True)
-    key_hint(c,ev,383,'查看核心、装备与操作')
     provenance(c,ev,419);return c.finish()

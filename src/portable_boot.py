@@ -15,7 +15,11 @@ os.environ.setdefault('LOL_NODE',str(ROOT/'runtime/node/node.exe'))
 sys.path.insert(0,str(HERE))
 
 
-def self_check():
+def self_check(stage=None):
+    # Only the private desktop check receives stage codes. Detailed standalone
+    # diagnostics keep their original dictionary and no callback is required.
+    if stage is not None:
+        stage('E10')
     from PIL import Image,ImageDraw,ImageFont
     import mss,numpy,cv2
     import ocr_setup
@@ -23,15 +27,21 @@ def self_check():
     import panel_tactical
     import ocr_cards
     from runtime_paths import node_executable
+    if stage is not None:
+        stage('E11')
     request={'heroId':112,'slots':[['超负荷'],['超凡邪恶'],['虚幻武器']]}
     call=subprocess.run([node_executable(),str(ROOT/'mvp/advise.js')],input=json.dumps(request),
         capture_output=True,encoding='utf-8',timeout=20,creationflags=0x08000000)
     if call.returncode:raise RuntimeError('本地推荐组件没有正常返回')
     event=json.loads(call.stdout)
+    if stage is not None:
+        stage('E12')
     panel=panel_design.render(event,'popup',1)
     font=panel_tactical.font(32,True,text='中文识别')
     image=Image.new('RGB',(500,100),'white')
     ImageDraw.Draw(image).text((25,20),'海克斯强化选择',font=font,fill='black')
+    if stage is not None:
+        stage('E13')
     probe=ocr_setup.probe_ocr()
     recognized=[r['text'] for r in ocr_cards.ocr_lines(image)] if probe.ready else []
     return {'ready':probe.ready and bool(recognized),'ocr':probe.state,'recognized':recognized,

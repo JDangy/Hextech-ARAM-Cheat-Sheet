@@ -549,13 +549,16 @@ class TestP12PremultipliedBgraAndP13TailRotation(unittest.TestCase):
     def test_tail_event_32kb_seek_and_startup_rotation(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'states.jsonl'
-            # Write > 64 KB so tail_event must seek mid-file and drop truncated leading line
+            # Write > 64 KB so tail_event must seek via bounded suffix and drop truncated leading line
             with p.open('w', encoding='utf-8') as f:
                 for i in range(900):
                     f.write(json.dumps({'idx': i, 'state': 'in_game', 'pad': 'a' * 80}) + '\n')
-                f.write('{corrupt-trailing-line\n')
             last = overlay.tail_event(str(p))
             self.assertEqual(last['idx'], 899)
+            # Trailing garbage/partial line fails closed (upstream v0.2.54 test_tail213 restart safety)
+            with p.open('a', encoding='utf-8') as f:
+                f.write('{corrupt-trailing-line\n')
+            self.assertIsNone(overlay.tail_event(str(p)))
 
             # Empty / missing returns None
             empty = Path(tmp) / 'empty.jsonl'

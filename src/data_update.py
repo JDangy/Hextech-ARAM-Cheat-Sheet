@@ -12,7 +12,6 @@ import math
 import os
 import re
 import ssl
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -41,38 +40,11 @@ DATA_CHECKS = 5
 
 
 def installed_game_build():
-    """Read the on-disk game build independently of the statistics source."""
+    # Keep the updater usable on standalone data builds without a League install.
     if os.name != 'nt':
         return None
-    import ctypes
-    from ctypes import wintypes
-    from game_cfg import find_cfg
-
-    try:
-        config = find_cfg()
-        if not config:
-            return None
-        executable = str(Path(config).parent.parent / 'League of Legends.exe')
-        version = ctypes.WinDLL('version', use_last_error=True)
-        version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-        version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-        version.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
-        size = version.GetFileVersionInfoSizeW(executable, None)
-        if not size:
-            return None
-        buffer = ctypes.create_string_buffer(size)
-        fixed, length = ctypes.c_void_p(), wintypes.UINT()
-        if not version.GetFileVersionInfoW(executable, 0, size, buffer):
-            return None
-        if not version.VerQueryValueW(buffer, '\\', ctypes.byref(fixed), ctypes.byref(length)) or length.value < 16:
-            return None
-        signature, _, high, low = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD * 4)).contents
-        if signature == 0xFEEF04BD:
-            return '.'.join(map(str, (high >> 16, high & 65535, low >> 16, low & 65535)))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return None
+    from game_cfg import installed_game_build as read_build
+    return read_build()
 
 
 def atomic(path, value):
@@ -770,7 +742,10 @@ def _history_row(status, *, stored=False):
             if status.get('reason') == label or any(w in detail for w in words):
                 reason = label
                 break
-    return dict(at=at, state=code, patch=patch, seq=seq, reason=reason)
+    row = dict(at=at, state=code, patch=patch, seq=seq, reason=reason)
+    if code == 'updated' and status.get('change') in ('snapshot', 'metadata', 'revision', 'package'):
+        row['change'] = status['change']
+    return row
 
 
 def _write_history(cache, status, record):
