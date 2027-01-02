@@ -752,19 +752,22 @@ class PreReleaseDeepAuditV104Tests(unittest.TestCase):
     def test_p2_6_rebrand_monitor_exe_matching_and_desktop_shortcut_migration(self):
         import assistant_monitor as am
 
-        self.assertEqual(am.ROOT_NAME, '海克斯符文助手.exe')
-        self.assertTrue(am.is_assistant_root_name('海克斯符文助手.exe'))
+        self.assertEqual(am.ROOT_NAME, '海克斯助手.exe')
+        self.assertEqual(am.LINK_NAME, '海克斯助手联动.exe')
+        self.assertTrue(am.is_assistant_root_name('海克斯助手.exe'))
         self.assertTrue(am.is_assistant_root_name('HextechAssistant-0.1.104.exe'))
         self.assertTrue(am.is_assistant_root_name('hextechassistant.exe'))
-        self.assertTrue(am.is_assistant_root_name('海斗小抄.exe'))
+        self.assertFalse(am.is_assistant_root_name('海克斯符文助手.exe'))
+        self.assertFalse(am.is_assistant_root_name('海斗小抄.exe'))
         self.assertFalse(am.is_assistant_root_name('notepad.exe'))
         self.assertFalse(am.is_assistant_root_name('HextechAssistant-0.1.104.txt'))
 
         cs = (ROOT / 'desktop' / 'LeagueLinkSetup.cs').read_text(encoding='utf-8')
-        # Desktop legacy shortcut migration checks OwnedShortcut before moving & still guards !exists && !create
-        self.assertIn('var legacyCandidates = desktop', cs)
-        self.assertIn('PreviousShortcutName + ".lnk"', cs)
-        self.assertIn('OwnedShortcut(shell.CreateShortcut(legacy),old[1],installed)', cs)
+        # Strict coexistence: never touch upstream shortcuts
+        self.assertNotIn('PreviousShortcutName', cs)
+        self.assertNotIn('海斗小抄.lnk', cs)
+        self.assertNotIn('海克斯符文助手.lnk', cs)
+        self.assertIn('if (!OwnedShortcut(link,ShortcutName,installed)) return;', cs)
         self.assertIn('if (!exists && !create) return;', cs)
 
     # ------------------------------------------------------------------

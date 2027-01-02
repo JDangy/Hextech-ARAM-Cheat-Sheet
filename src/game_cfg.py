@@ -89,7 +89,7 @@ def _installed_configs():
     if os.name == 'nt':
         import winreg
         sources = (
-            (r'Software\LOLHextechAssistant\LeagueIntegration', ('LinkClientImage',)),
+            (r'Software\HextechAssistantJD\LeagueIntegration', ('LinkClientImage',)),
             (r'Software\Tencent\LOL', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
             (r'Software\Tencent\英雄联盟', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
             (r'Software\Microsoft\Windows\CurrentVersion\App Paths\LeagueClient.exe', ('', 'Path')),

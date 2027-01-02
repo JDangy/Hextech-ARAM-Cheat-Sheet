@@ -8,15 +8,15 @@ using System.Threading;
 using Microsoft.Win32;
 
 internal static partial class LeagueAutoStart {
-    const string LinkSource = "LOLHextechAssistant.LeagueLink.v2";
-    const string LinkMutex = @"Local\LOLHextechAssistant.LeagueLink.v2";
-    const string LinkStop = @"Local\LOLHextechAssistant.LeagueLink.Stop.v2";
+    const string LinkSource = "HextechAssistantJD.LeagueLink.v2";
+    const string LinkMutex = @"Local\HextechAssistantJD.LeagueLink.v2";
+    const string LinkStop = @"Local\HextechAssistantJD.LeagueLink.Stop.v2";
     const string LinkTarget = "LinkExecutable", LinkImage = "LinkClientImage";
-    const string MainFile = "海克斯符文助手.exe", LinkFile = "海克斯助手游戏联动.exe";
-    static string LinkName { get { return "LOLHextechAssistant.LeagueLink." + UserSid; } }
+    const string MainFile = "海克斯助手.exe", LinkFile = "海克斯助手联动.exe";
+    static string LinkName { get { return "HextechAssistantJD.LeagueLink." + UserSid; } }
     static string AppDir { get {
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LOLHextechAssistant", "app", FileVersionInfo.GetVersionInfo(Executable).ProductVersion);
+            "HextechAssistantJD", "app", FileVersionInfo.GetVersionInfo(Executable).ProductVersion);
     } }
     static string Installed { get { return Path.Combine(AppDir,MainFile); } }
     static string Helper { get { return Path.Combine(AppDir,LinkFile); } }
@@ -48,9 +48,7 @@ internal static partial class LeagueAutoStart {
         using (var stream=EmbeddedLink()) InstallFile(stream,Helper);
     }
     const string ShortcutName = "海克斯助手";
-    const string PreviousShortcutName = "海斗小抄";
     const string DesktopCreated = "DesktopShortcutCreated";
-    const string LegacyDescription = "海克斯符文助手 · 随游戏启动设置";
 
     static bool OwnedShortcut(dynamic link,string description,string installed) {
         // A matching filename alone does not establish ownership. Leave customized
@@ -69,40 +67,19 @@ internal static partial class LeagueAutoStart {
             && Version.TryParse(Path.GetFileName(dir),out prior)
             && Version.TryParse(Path.GetFileName(current),out version) && prior<=version;
     }
-    static void UpdateShortcut(string folder,string installed,bool desktop,bool create) {
+    internal static void UpdateShortcut(string folder,string installed,bool desktop,bool create) {
         if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return;
         string path=Path.Combine(folder,ShortcutName+".lnk");
         if (Directory.Exists(path)) return;
         bool exists=File.Exists(path);
-        dynamic shell=null;
-        if (!exists) {
-            var legacyCandidates = desktop
-                ? new[] { new[] { PreviousShortcutName + ".lnk", PreviousShortcutName } }
-                : new[] {
-                    new[] { PreviousShortcutName + ".lnk", PreviousShortcutName },
-                    new[] { "海克斯符文助手.lnk", LegacyDescription }
-                };
-            foreach (var old in legacyCandidates) {
-                string legacy=Path.Combine(folder,old[0]);
-                if (!File.Exists(legacy) || (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)!=0) continue;
-                if (shell==null) shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
-                if (OwnedShortcut(shell.CreateShortcut(legacy),old[1],installed)) {
-                    File.Move(legacy,path);
-                    exists=true;
-                    break;
-                }
-            }
-        }
         if (!exists && !create) return;
-        if (shell==null) shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+        dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
         if (exists && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return;
         string temp=exists ? null : Path.Combine(folder,Guid.NewGuid().ToString("N")+".lnk");
         try {
             dynamic link=shell.CreateShortcut(temp??path);
             if (exists) {
-                if (!OwnedShortcut(link,ShortcutName,installed)
-                    && !OwnedShortcut(link,PreviousShortcutName,installed)
-                    && (desktop || !OwnedShortcut(link,LegacyDescription,installed))) return;
+                if (!OwnedShortcut(link,ShortcutName,installed)) return;
                 if (SamePath((string)link.TargetPath,installed) && (string)link.Description==ShortcutName) return;
             }
             link.TargetPath=installed;
@@ -174,7 +151,7 @@ internal static partial class LeagueAutoStart {
                 Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
             }) {
                 if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) continue;
-                foreach (string name in new[] { ShortcutName + ".lnk", PreviousShortcutName + ".lnk", "海克斯符文助手.lnk" }) {
+                foreach (string name in new[] { ShortcutName + ".lnk" }) {
                     string lnkPath = Path.Combine(folder, name);
                     if (!File.Exists(lnkPath)) continue;
                     try {

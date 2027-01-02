@@ -8,26 +8,28 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-// Private GitHub Release auto-updater (Scheme A):
-// - Encrypted local token via Windows DPAPI (CurrentUser), never plaintext on disk or logs.
+// GitHub Release auto-updater:
+// - Public zero-token primary path: 302 redirect from /releases/latest -> direct SHA256SUMS.txt & EXE download (zero API quota).
+// - Optional encrypted GitHub token (Windows DPAPI CurrentUser) for private repos or REST API fallback.
 // - Two-step private asset download: Authorization is NEVER sent to redirect targets.
 // - Mandatory SHA256SUMS.txt + PE header verification (no skip switch).
 // - In-match protection: never interrupts or restarts during active matches.
 internal static class AssistantUpdate {
-    internal const string DefaultRepo = "JDangy/hextech-assistant-releases";
+    internal const string DefaultRepo = "JDangy/Hextech-ARAM-Cheat-Sheet";
+    internal const string DefaultWebBase = "https://github.com";
     internal const string DefaultApiBase = "https://api.github.com";
     internal const string UserAgent = "HextechAssistant-Updater/1";
     internal const string ApiVersion = "2022-11-28";
     internal const int MaxReleaseJsonBytes = 524288;
     internal const int MaxShaSumsBytes = 65536;
     internal const int MaxTransientRetries = 3;
-    internal const string MissingTokenPrompt = "请先在「系统 → 启动与诊断 → 助手自动更新」填入私有更新口令";
+    internal const string MissingTokenPrompt = "公开版免口令即可检查更新；如使用私有仓库，请先在「系统 → 启动与诊断 → 助手自动更新」填入可选口令";
 
     static readonly Regex RepoRegex = new Regex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.CultureInvariant);
     static readonly Regex ShaLineRegex = new Regex(@"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$", RegexOptions.CultureInvariant);
     static readonly Regex ContentRangeRegex = new Regex(@"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     static readonly Regex UpdateFileRegex = new Regex(@"^HextechAssistant-([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})\.exe(\.part)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-    static readonly byte[] TokenEntropy = Encoding.UTF8.GetBytes("LOLHextechAssistant.PrivateUpdater.v1");
+    static readonly byte[] TokenEntropy = Encoding.UTF8.GetBytes("HextechAssistantJD.Updater.v1");
 
     [DataContract]
     internal sealed class UpdaterConfig {
@@ -76,11 +78,13 @@ internal static class AssistantUpdate {
         internal readonly string Name;
         internal readonly string ApiUrl;
         internal readonly long Size;
-        internal ReleaseAssetInfo(string name, string apiUrl, long size, long id = 0) {
+        internal readonly bool IsDirectWebUrl;
+        internal ReleaseAssetInfo(string name, string apiUrl, long size, long id = 0, bool isDirectWebUrl = false) {
             Id = id;
             Name = name;
             ApiUrl = apiUrl;
             Size = size;
+            IsDirectWebUrl = isDirectWebUrl;
         }
     }
 
@@ -91,17 +95,19 @@ internal static class AssistantUpdate {
         internal readonly string TagName;
         internal readonly ReleaseAssetInfo ExeAsset;
         internal readonly ReleaseAssetInfo ShaAsset;
+        internal readonly bool IsPublicWeb;
         internal ReleaseInfo(Version version, string tagName, ReleaseAssetInfo exeAsset, ReleaseAssetInfo shaAsset,
-                             string repo = null, long releaseId = 0) {
+                             string repo = null, long releaseId = 0, bool isPublicWeb = false) {
             Repo = String.IsNullOrWhiteSpace(repo) ? null : repo.Trim();
             ReleaseId = releaseId;
             Version = version;
             TagName = tagName;
             ExeAsset = exeAsset;
             ShaAsset = shaAsset;
+            IsPublicWeb = isPublicWeb;
         }
         internal ReleaseInfo WithRepo(string repo) {
-            return new ReleaseInfo(Version, TagName, ExeAsset, ShaAsset, repo, ReleaseId);
+            return new ReleaseInfo(Version, TagName, ExeAsset, ShaAsset, repo, ReleaseId, IsPublicWeb);
         }
     }
 
@@ -133,9 +139,10 @@ internal static class AssistantUpdate {
         internal readonly string Repo;
         internal readonly long ReleaseId;
         internal readonly long AssetId;
+        internal readonly bool UsedToken;
 
         internal DownloadResult(bool succeeded, string filePath, string sha256, Version version, string message,
-                                string repo = null, long releaseId = 0, long assetId = 0) {
+                                string repo = null, long releaseId = 0, long assetId = 0, bool usedToken = false) {
             Succeeded = succeeded;
             FilePath = filePath;
             Sha256 = sha256;
@@ -144,6 +151,7 @@ internal static class AssistantUpdate {
             Repo = String.IsNullOrWhiteSpace(repo) ? null : repo.Trim();
             ReleaseId = releaseId;
             AssetId = assetId;
+            UsedToken = usedToken;
         }
 
         internal bool MatchesSource(string currentRepo, ReleaseInfo currentRelease = null) {
@@ -169,20 +177,21 @@ internal static class AssistantUpdate {
     }
 
     internal static bool IsStagedUpdateEligible(DownloadResult staged, string currentRepo, bool hasToken, ReleaseInfo currentRelease = null) {
-        if (!hasToken || staged == null || !staged.Succeeded) return false;
+        if (staged == null || !staged.Succeeded) return false;
+        if (staged.UsedToken && !hasToken) return false;
         return staged.MatchesSource(currentRepo, currentRelease);
     }
 
     internal static string DefaultConfigPath() {
         return Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            @"LOLHextechAssistant\updater-config.json");
+            @"HextechAssistantJD\updater-config.json");
     }
 
     internal static string DefaultUpdatesDir() {
         return Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            @"LOLHextechAssistant\updates");
+            @"HextechAssistantJD\updates");
     }
 
     internal static bool IsValidRepo(string repo) {
@@ -392,12 +401,42 @@ internal static class AssistantUpdate {
         request.Method = "GET";
         request.Accept = accept;
         request.UserAgent = UserAgent;
-        request.Headers["Authorization"] = "Bearer " + token;
+        if (!String.IsNullOrWhiteSpace(token)) {
+            request.Headers["Authorization"] = "Bearer " + token;
+        }
         request.Headers["X-GitHub-Api-Version"] = ApiVersion;
         request.AllowAutoRedirect = false;
         request.Timeout = request.ReadWriteTimeout = timeoutMs;
         request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
         return request;
+    }
+
+    static HttpWebResponse OpenPublicDownloadResponse(Uri startUri, long rangeOffset, int timeoutMs,
+                                                      bool allowLoopbackHttp, int maxRedirects = 5, params int[] extraAllowedCodes) {
+        Uri current = startUri;
+        int[] redirectCodes = new int[] { 301, 302, 303, 307, 308 };
+        var allowed = new int[redirectCodes.Length + (extraAllowedCodes == null ? 0 : extraAllowedCodes.Length)];
+        Array.Copy(redirectCodes, 0, allowed, 0, redirectCodes.Length);
+        if (extraAllowedCodes != null && extraAllowedCodes.Length > 0)
+            Array.Copy(extraAllowedCodes, 0, allowed, redirectCodes.Length, extraAllowedCodes.Length);
+        for (int hop = 0; hop <= maxRedirects; hop++) {
+            var request = CreateSignedDownloadRequest(current, rangeOffset, timeoutMs);
+            var response = GetResponseAllowingStatus(request, allowed);
+            int code = (int)response.StatusCode;
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                string location = response.Headers["Location"];
+                response.Dispose();
+                if (String.IsNullOrWhiteSpace(location))
+                    throw new InvalidDataException("Redirect missing Location header");
+                Uri resolved;
+                if (!Uri.TryCreate(current, location.Trim(), out resolved))
+                    throw new InvalidDataException("Invalid redirect Location");
+                current = ValidateEndpointUri(resolved.AbsoluteUri, allowLoopbackHttp);
+                continue;
+            }
+            return response;
+        }
+        throw new InvalidDataException("Too many redirects");
     }
 
     static HttpWebRequest CreateSignedDownloadRequest(Uri uri, long rangeOffset, int timeoutMs) {
@@ -478,6 +517,37 @@ internal static class AssistantUpdate {
             || web.Status == WebExceptionStatus.NameResolutionFailure;
     }
 
+    static byte[] DownloadSmallAsset(ReleaseAssetInfo asset, string token, int maxBytes,
+                                     CancellationToken cancel, bool allowLoopbackHttp, int retryDelayMs) {
+        if (!asset.IsDirectWebUrl) {
+            return DownloadSmallAssetTwoStep(asset.ApiUrl, token, maxBytes, cancel, allowLoopbackHttp, retryDelayMs);
+        }
+        Exception last = null;
+        for (int attempt = 0; attempt <= MaxTransientRetries; attempt++) {
+            cancel.ThrowIfCancellationRequested();
+            try {
+                Uri target = ValidateEndpointUri(asset.ApiUrl, allowLoopbackHttp);
+                using (var response = OpenPublicDownloadResponse(target, 0, 20000, allowLoopbackHttp, 5, 404)) {
+                    int code = (int)response.StatusCode;
+                    if (code == 404)
+                        throw new IncompleteReleaseException("发布包正在上传或缺少校验清单，请稍后再试");
+                    if (code != 200)
+                        throw new InvalidDataException("Unexpected HTTP status " + code);
+                    using (var stream = response.GetResponseStream()) {
+                        if (stream == null) throw new InvalidDataException("Empty response stream");
+                        return ReadStreamBounded(stream, maxBytes);
+                    }
+                }
+            } catch (Exception ex) {
+                if (ex is OperationCanceledException || ex is IncompleteReleaseException || !IsTransientError(ex) || attempt >= MaxTransientRetries)
+                    throw;
+                last = ex;
+                WaitRetryDelay(retryDelayMs * (attempt + 1), cancel);
+            }
+        }
+        throw last ?? new IOException("Download failed");
+    }
+
     static byte[] DownloadSmallAssetTwoStep(string assetApiUrl, string token, int maxBytes,
                                             CancellationToken cancel, bool allowLoopbackHttp, int retryDelayMs) {
         Exception last = null;
@@ -556,9 +626,10 @@ internal static class AssistantUpdate {
                                                      bool allowLoopbackHttp = false, int retryDelayMs = 600) {
         if (release == null || release.ExeAsset == null || release.ShaAsset == null)
             return new DownloadResult(false, null, null, null, "更新信息不完整，请重新检查更新");
-        if (String.IsNullOrWhiteSpace(token))
+        bool usedToken = !String.IsNullOrWhiteSpace(token);
+        if (!release.ExeAsset.IsDirectWebUrl && !release.ShaAsset.IsDirectWebUrl && !usedToken)
             return new DownloadResult(false, null, null, release.Version, MissingTokenPrompt,
-                release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                release.Repo, release.ReleaseId, release.ExeAsset.Id, false);
 
         string dir = String.IsNullOrWhiteSpace(updatesDir) ? DefaultUpdatesDir() : updatesDir;
         string finalPath = null;
@@ -571,15 +642,15 @@ internal static class AssistantUpdate {
             finalPath = Path.Combine(dir, release.ExeAsset.Name);
             partPath = finalPath + ".part";
 
-            // 1. Download and parse SHA256SUMS.txt via two-step redirect (no auth on redirect target).
-            byte[] shaBytes = DownloadSmallAssetTwoStep(
-                release.ShaAsset.ApiUrl, token, MaxShaSumsBytes, cancel, allowLoopbackHttp, retryDelayMs);
+            // 1. Download and parse SHA256SUMS.txt (direct public web redirect OR two-step API redirect without auth on redirect target).
+            byte[] shaBytes = DownloadSmallAsset(
+                release.ShaAsset, token, MaxShaSumsBytes, cancel, allowLoopbackHttp, retryDelayMs);
             string shaText = Encoding.UTF8.GetString(shaBytes);
             string expectedSha = ParseExpectedSha256(shaText, release.ExeAsset.Name);
             if (String.IsNullOrEmpty(expectedSha)) {
                 TryDeleteFile(partPath);
                 return new DownloadResult(false, null, null, release.Version, "未找到安装包校验值，已中止更新",
-                    release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                    release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
             }
 
             // Reuse already-verified installer if present.
@@ -589,18 +660,39 @@ internal static class AssistantUpdate {
                 if (onProgress != null) onProgress(finalSize, finalSize);
                 return new DownloadResult(true, finalPath, existingSha, release.Version,
                     "新版 " + release.Version + " 已校验就绪",
-                    release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                    release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
             }
 
-            // 2. Download installer .part with Range resume and up to 3 transient retries.
-            DownloadInstallerPart(release.ExeAsset, token, partPath, onProgress, cancel, allowLoopbackHttp, retryDelayMs);
+            // Promote an already-complete valid .part file if SHA256 and PE header match.
+            string existingPartSha;
+            if (VerifyFileIntegrity(partPath, release.ExeAsset.Size, expectedSha, out existingPartSha)) {
+                if (File.Exists(finalPath)) {
+                    try { File.Replace(partPath, finalPath, null); }
+                    catch (IOException) {
+                        File.Delete(finalPath);
+                        File.Move(partPath, finalPath);
+                    }
+                } else {
+                    File.Move(partPath, finalPath);
+                }
+                long finalSize = new FileInfo(finalPath).Length;
+                if (onProgress != null) onProgress(finalSize, finalSize);
+                return new DownloadResult(true, finalPath, existingPartSha, release.Version,
+                    "新版 " + release.Version + " 已校验就绪",
+                    release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
+            }
+
+            // 2. Download installer .part with strict 206 Range resume and up to 3 transient retries.
+            long verifiedExpectedSize;
+            DownloadInstallerPart(release.ExeAsset, token, partPath, onProgress, cancel, allowLoopbackHttp, retryDelayMs, out verifiedExpectedSize);
 
             // 3. Mandatory full verification (size + PE MZ header + SHA256). No bypass allowed.
+            long requiredSize = release.ExeAsset.Size > 0 ? release.ExeAsset.Size : verifiedExpectedSize;
             string actualSha;
-            if (!VerifyFileIntegrity(partPath, release.ExeAsset.Size, expectedSha, out actualSha)) {
+            if (!VerifyFileIntegrity(partPath, requiredSize, expectedSha, out actualSha)) {
                 TryDeleteFile(partPath);
                 return new DownloadResult(false, null, null, release.Version, "安装包完整性校验失败，已自动删除损坏文件",
-                    release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                    release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
             }
 
             // 4. Atomic move into final verified path.
@@ -616,13 +708,13 @@ internal static class AssistantUpdate {
 
             return new DownloadResult(true, finalPath, actualSha, release.Version,
                 "新版 " + release.Version + " 已校验就绪",
-                release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
         } catch (OperationCanceledException) {
             return new DownloadResult(false, null, null, release.Version, "已取消下载",
-                release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
         } catch (Exception error) {
             return new DownloadResult(false, null, null, release.Version, Failure(error, true),
-                release.Repo, release.ReleaseId, release.ExeAsset.Id);
+                release.Repo, release.ReleaseId, release.ExeAsset.Id, usedToken);
         }
     }
 
@@ -645,8 +737,9 @@ internal static class AssistantUpdate {
 
     static void DownloadInstallerPart(ReleaseAssetInfo asset, string token, string partPath,
                                       Action<long, long> onProgress, CancellationToken cancel,
-                                      bool allowLoopbackHttp, int retryDelayMs) {
+                                      bool allowLoopbackHttp, int retryDelayMs, out long verifiedExpectedSize) {
         long expectedSize = asset.Size;
+        verifiedExpectedSize = expectedSize;
         if (File.Exists(partPath)) {
             long existingLen = new FileInfo(partPath).Length;
             if (expectedSize > 0 && existingLen == expectedSize) {
@@ -672,9 +765,16 @@ internal static class AssistantUpdate {
                     return;
                 }
 
-                Uri location = ResolveAssetRedirect(asset.ApiUrl, token, allowLoopbackHttp, 15000);
-                var dl = CreateSignedDownloadRequest(location, offset, 30000);
-                using (var response = GetResponseAllowingStatus(dl, 416)) {
+                HttpWebResponse response;
+                if (asset.IsDirectWebUrl) {
+                    Uri directUri = ValidateEndpointUri(asset.ApiUrl, allowLoopbackHttp);
+                    response = OpenPublicDownloadResponse(directUri, offset, 30000, allowLoopbackHttp, 5, 416);
+                } else {
+                    Uri location = ResolveAssetRedirect(asset.ApiUrl, token, allowLoopbackHttp, 15000);
+                    var dl = CreateSignedDownloadRequest(location, offset, 30000);
+                    response = GetResponseAllowingStatus(dl, 416);
+                }
+                using (response) {
                     int status = (int)response.StatusCode;
                     if (status == 416) {
                         TryDeleteFile(partPath);
@@ -735,8 +835,10 @@ internal static class AssistantUpdate {
                         }
                     }
                     if (onProgress != null) onProgress(bytesRead, total > 0 ? total : bytesRead);
-                    if (expectedSize > 0 && bytesRead < expectedSize)
+                    long targetTotal = expectedSize > 0 ? expectedSize : total;
+                    if (targetTotal > 0 && bytesRead != targetTotal)
                         throw new IOException("Download truncated before completion");
+                    verifiedExpectedSize = targetTotal > 0 ? targetTotal : bytesRead;
                     return;
                 }
             } catch (Exception ex) {
@@ -811,6 +913,73 @@ internal static class AssistantUpdate {
         }
     }
 
+    internal static bool TryFetchLatestReleaseViaWeb(string repo, string webBaseUrl, bool allowLoopbackHttp,
+                                                     out ReleaseInfo release, out bool noPublishedRelease) {
+        release = null;
+        noPublishedRelease = false;
+        if (!IsValidRepo(repo)) return false;
+        string trimmedRepo = repo.Trim();
+        string baseUrl = String.IsNullOrWhiteSpace(webBaseUrl) ? DefaultWebBase : webBaseUrl.Trim().TrimEnd('/');
+        try {
+            Uri latestUri = ValidateEndpointUri(baseUrl + "/" + trimmedRepo + "/releases/latest", allowLoopbackHttp);
+            EnsureTls12();
+            var request = (HttpWebRequest)WebRequest.Create(latestUri);
+            request.Method = "GET";
+            request.UserAgent = UserAgent;
+            request.AllowAutoRedirect = false;
+            request.Timeout = request.ReadWriteTimeout = 10000;
+            request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using (var response = GetResponseAllowingStatus(request, 301, 302, 303, 307, 308)) {
+                int code = (int)response.StatusCode;
+                if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)
+                    return false;
+                string location = response.Headers["Location"];
+                if (String.IsNullOrWhiteSpace(location)) return false;
+                Uri resolved;
+                if (!Uri.TryCreate(latestUri, location.Trim(), out resolved)) return false;
+                resolved = ValidateEndpointUri(resolved.AbsoluteUri, allowLoopbackHttp);
+                if (!String.Equals(resolved.Host, latestUri.Host, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string path = resolved.AbsolutePath.TrimEnd('/');
+                string releasesPath = "/" + trimmedRepo + "/releases";
+                if (String.Equals(path, releasesPath, StringComparison.OrdinalIgnoreCase)) {
+                    noPublishedRelease = true;
+                    return true;
+                }
+                string tagPrefix = releasesPath + "/tag/";
+                if (!path.StartsWith(tagPrefix, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string rawTag = path.Substring(tagPrefix.Length);
+                if (String.IsNullOrWhiteSpace(rawTag) || rawTag.IndexOf('/') >= 0)
+                    return false;
+                string tag = Uri.UnescapeDataString(rawTag).Trim();
+                Version version = ParseTagVersion(tag);
+                if (version == null) return false;
+                string exeName = "HextechAssistant-" + version + ".exe";
+                string downloadPrefix = baseUrl + "/" + trimmedRepo + "/releases/download/" + Uri.EscapeDataString(tag) + "/";
+                string shaUrl = downloadPrefix + "SHA256SUMS.txt";
+                string exeUrl = downloadPrefix + Uri.EscapeDataString(exeName);
+                ValidateEndpointUri(shaUrl, allowLoopbackHttp);
+                ValidateEndpointUri(exeUrl, allowLoopbackHttp);
+                release = new ReleaseInfo(
+                    version,
+                    tag,
+                    new ReleaseAssetInfo(exeName, exeUrl, 0, 0, true),
+                    new ReleaseAssetInfo("SHA256SUMS.txt", shaUrl, 0, 0, true),
+                    trimmedRepo,
+                    0,
+                    true);
+                return true;
+            }
+        } catch (WebException) {
+            return false;
+        } catch (InvalidDataException) {
+            return false;
+        } catch (IOException) {
+            return false;
+        }
+    }
+
     internal static ReleaseInfo FetchLatestRelease(string repo, string token, string apiBaseUrl = null, bool allowLoopbackHttp = false) {
         if (!IsValidRepo(repo)) throw new InvalidDataException("Invalid repository");
         string baseUrl = String.IsNullOrWhiteSpace(apiBaseUrl) ? DefaultApiBase : apiBaseUrl.Trim().TrimEnd('/');
@@ -854,7 +1023,7 @@ internal static class AssistantUpdate {
             using (var response = web.Response as HttpWebResponse) {
                 if (response != null) {
                     int code = (int)response.StatusCode;
-                    if (code == 401) return "私有口令无效或已过期（HTTP 401）";
+                    if (code == 401) return "GitHub 口令无效或已过期（HTTP 401）";
                     if (code == 403) {
                         string retryAfter = response.Headers["Retry-After"];
                         string remaining = response.Headers["X-RateLimit-Remaining"];
@@ -865,7 +1034,7 @@ internal static class AssistantUpdate {
                         if (downloading) {
                             return "下载被拒绝，可能是签名链接失效或口令缺少下载权限（HTTP 403）";
                         }
-                        return "私有口令无效或缺少仓库读取权限（HTTP 403）";
+                        return "GitHub 口令无效或缺少仓库读取权限（HTTP 403）";
                     }
                     if (code == 404) return "未找到更新仓库、无权访问或暂无已发布版本";
                     if (code == 429) return "请求受限，请稍后再试";
@@ -902,23 +1071,35 @@ internal static class AssistantUpdate {
     internal static Result Inspect(string label, bool manual = true, string configPath = null,
                                    string apiBaseUrl = null, bool allowLoopbackHttp = false,
                                    Version linkedOverride = null) {
+        return InspectWithBases(label, manual, configPath, null, apiBaseUrl, allowLoopbackHttp, linkedOverride);
+    }
+
+    internal static Result InspectWithBases(string label, bool manual, string configPath,
+                                            string webBaseUrl, string apiBaseUrl,
+                                            bool allowLoopbackHttp, Version linkedOverride) {
         Version current = Program.ParseAppVersion(label);
         if (current == null) return new Result("预览版暂不支持检查更新");
         UpdaterConfig config = LoadConfig(configPath);
         if (!manual && !config.AutoCheck)
             return new Result("已关闭启动自动检查", skippedNoToken: true);
         string token = config.ReadToken();
-        if (String.IsNullOrWhiteSpace(token)) {
-            if (!manual) return new Result("未配置私有更新口令，已跳过自动检查", skippedNoToken: true);
-            return new Result(MissingTokenPrompt, needsToken: true);
-        }
         Version linked = linkedOverride;
-        if (linked == null && String.IsNullOrWhiteSpace(configPath) && String.IsNullOrWhiteSpace(apiBaseUrl)) {
+        if (linked == null && String.IsNullOrWhiteSpace(configPath) && String.IsNullOrWhiteSpace(apiBaseUrl) && String.IsNullOrWhiteSpace(webBaseUrl)) {
             try { linked = LeagueAutoStart.LinkedVersion(); }
             catch (Exception) { /* A missing or inaccessible linkage must not prevent online checks. */ }
         }
         try {
-            ReleaseInfo published = FetchLatestRelease(config.EffectiveRepo, token, apiBaseUrl, allowLoopbackHttp);
+            string repo = config.EffectiveRepo;
+            bool tryWebPrimary = String.IsNullOrWhiteSpace(token)
+                && (!String.IsNullOrWhiteSpace(webBaseUrl) || String.IsNullOrWhiteSpace(apiBaseUrl));
+            if (tryWebPrimary) {
+                ReleaseInfo webRelease;
+                bool noPublished;
+                if (TryFetchLatestReleaseViaWeb(repo, webBaseUrl ?? DefaultWebBase, allowLoopbackHttp, out webRelease, out noPublished)) {
+                    return Compare(current, linked, noPublished ? null : webRelease);
+                }
+            }
+            ReleaseInfo published = FetchLatestRelease(repo, token, apiBaseUrl, allowLoopbackHttp);
             return Compare(current, linked, published);
         } catch (Exception error) {
             if (linked != null && linked > current) return Compare(current, linked, (ReleaseInfo)null);

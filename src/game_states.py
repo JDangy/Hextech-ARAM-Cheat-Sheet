@@ -451,8 +451,8 @@ def _registry_lockfile_paths():
     except ImportError:
         return
     sources = (
-        (r'Software\LOLHextechAssistant\LeagueIntegration', ('LinkClientImage',)),
-        (r'Software\LOLHextechAssistant', ('LinkClientImage', 'InstallPath', 'GameDir')),
+        (r'Software\HextechAssistantJD\LeagueIntegration', ('LinkClientImage',)),
+        (r'Software\HextechAssistantJD', ('LinkClientImage', 'InstallPath', 'GameDir')),
         (r'Software\Tencent\LOL', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
         (r'Software\Tencent\英雄联盟', ('InstallPath', 'InstallDir', 'InstallLocation', 'Path', '')),
         (r'Software\Microsoft\Windows\CurrentVersion\App Paths\LeagueClient.exe', ('', 'Path')),

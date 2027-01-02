@@ -72,7 +72,7 @@ def fetch(relative, expected=None):
 
 def statistics_feed():
     return os.environ.get('LOL_STATISTICS_FEED') or str(
-        Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'LOLHextechAssistant' / 'statistics-feed')
+        Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'HextechAssistantJD' / 'statistics-feed')
 
 
 def player_feed():
@@ -172,7 +172,7 @@ def fetch_bytes(base, relative, expected=None, *, api=False, timeout=15, deadlin
         raise ValueError('Unsafe source path')
     if base.startswith('https://'):
         base = base.rstrip('/') + '/'
-        headers = {'User-Agent': 'HextechRuneAssistant-Data/1'}
+        headers = {'User-Agent': 'HextechAssistantJD-Data/1'}
         url = base + relative
         if api:
             if base != PLAYER_FEED:

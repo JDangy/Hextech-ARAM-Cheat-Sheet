@@ -99,9 +99,9 @@ _dwm_cloaked = ctypes.windll.dwmapi.DwmGetWindowAttribute
 _sig(_dwm_cloaked, wt.LONG, wt.HWND, wt.DWORD, wt.LPVOID, wt.DWORD)
 _sig(u32.FindWindowExW,wt.HWND,wt.HWND,wt.HWND,wt.LPCWSTR,wt.LPCWSTR)
 
-PANEL_TITLE='海斗小抄 · 对局浮层'
-GLOW_TITLE='海斗小抄 · 推荐亮边'
-TAIL_TITLE='海斗小抄 · 推荐余光'
+PANEL_TITLE='海克斯助手 · 对局浮层'
+GLOW_TITLE='海克斯助手 · 推荐亮边'
+TAIL_TITLE='海克斯助手 · 推荐余光'
 
 
 def cursor_local(panel):
@@ -307,10 +307,10 @@ class PlaybookSession:
         self.needs_up = self.last_down = False
         self.last_wake = None
         self.live = False
-        key = os.environ.get('HAIDOU_PLAYBOOK_SESSION', '')
+        key = os.environ.get('HEXTECH_JD_PLAYBOOK_SESSION', '')
         if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
             return
-        name = 'Local\\HaiDou.Playbook.' + key
+        name = 'Local\\HextechAssistantJD.Playbook.' + key
         k = self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         _sig(k.OpenFileMappingW, wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
         _sig(k.MapViewOfFile, ctypes.c_void_p, wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t)
@@ -667,7 +667,7 @@ def passive_draft_target(target, pid):
 
 class TeamRowsAuto:
     """Expose the temporary narrow-client fallback, never a saved preference."""
-    name = r'Local\HaidouTeamRowsAuto'
+    name = r'Local\HextechAssistantJD.TeamRowsAuto'
 
     def __init__(self):
         self.handle = None

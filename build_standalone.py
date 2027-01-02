@@ -175,6 +175,33 @@ def rebuild_payload(image, work, seed_sha256):
     (work / 'payload.id').write_text(sha(payload), encoding='ascii')
 
 
+LEAGUE_LINK_FORBIDDEN_STRINGS = (
+    'LOLHextechAssistant',  # BINARY_AUDIT_DENYLIST
+    'HextechRuneAssistant',  # BINARY_AUDIT_DENYLIST
+    '海克斯符文助手',  # BINARY_AUDIT_DENYLIST
+    '海克斯助手游戏联动',  # BINARY_AUDIT_DENYLIST
+    '海斗小抄',  # BINARY_AUDIT_DENYLIST
+)
+LEAGUE_LINK_REQUIRED_STRINGS = (
+    r'Local\HextechAssistantJD.LeagueLink.v2',
+    r'Local\HextechAssistantJD.LeagueLink.Stop.v2',
+    r'Local\HextechAssistantJD.Desktop.v1',
+    r'Software\HextechAssistantJD\LeagueIntegration',
+    '海克斯助手.exe',
+)
+
+
+def _audit_league_link_binary(helper_path):
+    blob = Path(helper_path).read_bytes()
+    for text in LEAGUE_LINK_FORBIDDEN_STRINGS:
+        for enc in ('utf-8', 'utf-16-le', 'utf-16-be'):
+            if text.encode(enc) in blob:
+                raise ValueError(f'LeagueLink binary contains forbidden legacy string {text!r} ({enc})')
+    for text in LEAGUE_LINK_REQUIRED_STRINGS:
+        if text.encode('utf-16-le') not in blob:
+            raise ValueError(f'LeagueLink binary missing required UTF-16LE string {text!r}')
+
+
 def compile_desktop(work, version):
     zig = os.environ.get('LOL_ZIG') or shutil.which('zig')
     compiler = [zig] if zig else [sys.executable, '-m', 'ziglang']
@@ -184,6 +211,7 @@ def compile_desktop(work, version):
         str(DESKTOP / 'LeagueLink.cpp'), '-o', str(helper), '-ladvapi32', '-lkernel32'], check=True)
     if not 0 < helper.stat().st_size < 1024**2:
         raise ValueError('Unexpected size for LeagueLink.exe')
+    _audit_league_link_binary(helper)
     system = Path(os.environ['SystemRoot'])
     framework = system / 'Microsoft.NET/Framework64/v4.0.30319'
     metadata = system / 'System32/WinMetadata'

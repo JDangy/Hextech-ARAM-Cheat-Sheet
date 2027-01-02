@@ -308,17 +308,24 @@ $updDir = [string](Join-Path $env:HEXTECH_TEST_WORK 'updates')
 $apiBase = [string]$env:HEXTECH_API_BASE
 $tok = [string]$env:HEXTECH_TEST_TOKEN
 
-# Missing token: startup silent skip, manual friendly prompt
-$inspect = $upd.GetMethod('Inspect', $flags)
-$rAuto = $inspect.Invoke($null, [object[]]@('0.1.116', $false, $cfgPath, $apiBase, $true, $null))
-if (-not (F $rAuto 'SkippedNoToken')) { throw 'Expected SkippedNoToken on startup without token' }
-$rMan = $inspect.Invoke($null, [object[]]@('0.1.116', $true, $cfgPath, $apiBase, $true, $null))
-if (-not (F $rMan 'NeedsToken')) { throw 'Expected NeedsToken on manual without token' }
-if ((F $rMan 'Message') -notlike '*助手自动更新*') { throw "Unexpected missing token prompt: $(F $rMan 'Message')" }
-
-# DPAPI SaveConfig / LoadConfig roundtrip; disk file must NEVER contain plaintext token
+# Verify default repo switched to public repo and autoCheckOnStartup=false skips check
+$defaultRepo = $upd.GetField('DefaultRepo', $flags).GetValue($null)
+if ($defaultRepo -ne 'JDangy/Hextech-ARAM-Cheat-Sheet') { throw "Unexpected DefaultRepo: $defaultRepo" }
 $saveCfg = $upd.GetMethod('SaveConfig', $flags)
 $loadCfg = $upd.GetMethod('LoadConfig', $flags)
+$inspect = $upd.GetMethod('Inspect', $flags)
+
+$saveCfg.Invoke($null, [object[]]@('JDangy/hextech-assistant-releases', '', $false, $false, $cfgPath)) | Out-Null
+$rAutoOff = $inspect.Invoke($null, [object[]]@('0.1.116', $false, $cfgPath, $apiBase, $true, $null))
+if (-not (F $rAutoOff 'SkippedNoToken')) { throw 'Expected SkippedNoToken when autoCheckOnStartup=false' }
+
+# Blank token against private API returns HTTP 401 friendly error (no missing-token block on Inspect)
+$saveCfg.Invoke($null, [object[]]@('JDangy/hextech-assistant-releases', '', $false, $true, $cfgPath)) | Out-Null
+$rNoTok = $inspect.Invoke($null, [object[]]@('0.1.116', $true, $cfgPath, $apiBase, $true, $null))
+if (-not (F $rNoTok 'IsError')) { throw 'Expected IsError on unauthorized private API without token' }
+if ((F $rNoTok 'Message') -notlike '*口令*') { throw "Unexpected unauthorized message: $(F $rNoTok 'Message')" }
+
+# DPAPI SaveConfig / LoadConfig roundtrip; disk file must NEVER contain plaintext token
 $saveCfg.Invoke($null, [object[]]@('JDangy/hextech-assistant-releases', $tok, $true, $true, $cfgPath)) | Out-Null
 $diskText = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
 if ($diskText.Contains($tok)) { throw 'Plaintext token leaked to updater-config.json!' }

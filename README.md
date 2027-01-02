@@ -2,9 +2,11 @@
 
 > 加入光荣的进化吧
 
-**简体中文** · [English](README.en.md)　｜　[排位模式](#排位模式) · [日常使用](#日常使用) · [海克斯大乱斗](#海克斯大乱斗) · [原仓库、致谢与许可](#原仓库致谢与许可)
+**简体中文** · [English](README.en.md)　｜　[下载免费测试版](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/releases/latest) · [排位模式](#排位模式) · [日常使用](#日常使用) · [海克斯大乱斗](#海克斯大乱斗) · [原仓库、致谢与许可](#原仓库致谢与许可)
 
-打排位时看克制、战绩、对线和打野习惯，打海克斯大乱斗时自动切回大乱斗选卡和出装。基于 [海斗小抄](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) 扩展开发，个人免费、禁止商用，只公开源码不发修改版安装包。
+打排位时看克制、战绩、对线和打野习惯，打海克斯大乱斗时自动切回大乱斗选卡和出装。本项目是基于 [海斗小抄](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet)（原作者 `yuejianli-z` / B 站 UP 主 [@百香里_](https://space.bilibili.com/147521399)）**独立维护的修改版（免费测试版）**，已获作者回复允许免费分享测试版（见 [原仓库 Issue #4](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues/4)）。个人免费自用、禁止商用，安装目录、运行数据、快捷方式和自动更新都与原版完全隔离，可以和原版海斗小抄同时装在同一台电脑上互不影响。
+
+**[直接下载 Windows 测试版（Releases）](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/releases/latest)**　·　启动后免口令自动检查公开新版，下载校验通过后再由你点击重启升级。
 
 ![海克斯助手桌面控制台，左侧可随时在排位模式和海克斯大乱斗之间切换](docs/images/console-overview.png)
 
@@ -72,7 +74,7 @@
 - **WeGame 启动看不到战绩**：WeGame 启动时如果看不到战绩和段位，在控制台点一下「以管理员重启」就能恢复；平时正常打开就行，不会乱弹管理员窗口。
 - **自动清缓存与更新数据**：版本更新后，排位和大乱斗的统计数据会在平时空闲时自动更新；升级后会自动清掉更早的旧缓存不占 C 盘，也能在「启动与诊断」手动点「清理旧版缓存」，不会动你的设置和对线记录。
 - **只展示信息、不自动操作**：只展示对局信息，不改游戏文件，不帮你选人、点符文或买装备。想先试试排位浮窗，可以在「排位设置」里打开默认关闭的「自定义与训练模式测试」，或直接用控制台里的预览页看效果。
-- **自己从源码编译运行**：按原项目许可，这里只公开源码，不提供修改版公开安装包下载。想在自己电脑上编译运行请参考 [源码构建](BUILD.md)，日常操作和常见问题见 [使用说明](docs/guide.md) 与 [隐私说明](docs/privacy.md)。
+- **下载安装与免口令更新**：直接从本仓库 [Releases](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载 `HextechAssistant-*.exe` 即可运行；软件默认免口令检查公开更新，不需要填 GitHub 口令，也不碰原版「海斗小抄」的快捷方式和数据目录。想自己从源码编译请参考 [源码构建](BUILD.md)，日常操作和常见问题见 [使用说明](docs/guide.md) 与 [隐私说明](docs/privacy.md)。
 
 ---
 
@@ -136,9 +138,11 @@
 
 ### 原仓库
 
-本项目基于 [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet)（原作者：`yuejianli-z`，B 站 UP 主 [@百香里_](https://space.bilibili.com/147521399)）扩展开发。
+本项目是基于 [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet)（原作者：`yuejianli-z`，B 站 UP 主 [@百香里_](https://space.bilibili.com/147521399)）**独立维护的修改版（免费测试版）**，相关授权说明见 [原作者回复（Issue #4）](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues/4)。
 
-[原版下载（Windows）](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) · [数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
+本修改版的安装、运行、快捷方式和更新通道均与原版完全隔离，可安心共存：
+
+[本修改版免费测试版下载](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/releases/latest) · [原版海斗小抄下载](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) · [原版数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [原版同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [原版下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml) · [反馈问题](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/issues)
 
 ### 套路与数据致谢
 
@@ -154,7 +158,7 @@
 
 ### 使用许可与免责声明
 
-**个人免费，禁止商用。** 源码供个人学习、编译和测试。请分享项目链接，勿另行分发安装包。详见[使用许可](LICENSE)和[第三方来源](THIRD_PARTY.md)。
+**免费自用，禁止商用。** 本修改版仅作个人免费测试和学习交流，不收取任何费用，也请不要打包倒卖或用于收费服务。原仓库许可原文见 [LICENSE](LICENSE)，第三方组件与数据来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 本项目由玩家独立制作，与 Riot Games、腾讯游戏无隶属关系，未获官方背书。助手仅显示信息，选人、选卡和购买装备都由你操作。使用第三方工具存在账号风险。
 

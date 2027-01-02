@@ -7,12 +7,12 @@
 
 namespace {
 constexpr DWORD interval = 2000;
-constexpr wchar_t stopName[] = L"Local\\LOLHextechAssistant.LeagueLink.Stop.v2";
-constexpr wchar_t guardName[] = L"Local\\LOLHextechAssistant.LeagueLink.v2";
-constexpr wchar_t desktopName[] = L"Local\\LOLHextechAssistant.Desktop.v1";
-constexpr wchar_t managedName[] = L"Local\\LOLHextechAssistant.LeagueManaged.v1";
-constexpr wchar_t prefKey[] = L"Software\\LOLHextechAssistant\\LeagueIntegration";
-constexpr wchar_t program[] = L"海克斯符文助手.exe";
+constexpr wchar_t stopName[] = L"Local\\HextechAssistantJD.LeagueLink.Stop.v2";
+constexpr wchar_t guardName[] = L"Local\\HextechAssistantJD.LeagueLink.v2";
+constexpr wchar_t desktopName[] = L"Local\\HextechAssistantJD.Desktop.v1";
+constexpr wchar_t managedName[] = L"Local\\HextechAssistantJD.LeagueManaged.v1";
+constexpr wchar_t prefKey[] = L"Software\\HextechAssistantJD\\LeagueIntegration";
+constexpr wchar_t program[] = L"海克斯助手.exe";
 constexpr wchar_t client[] = L"LeagueClient.exe";
 wchar_t self[32768], target[32768], folder[32768], actual[32768], known[32768];
 
@@ -51,7 +51,7 @@ bool prepare() {
 }
 bool launch(DWORD pid) {
     if (present(desktopName) && !present(managedName)) return true;
-    wchar_t args[96]=L"\"海克斯符文助手.exe\" --league-client ";
+    wchar_t args[96]=L"\"海克斯助手.exe\" --league-client ";
     wchar_t digits[12];
     int n=0;
     do { digits[n++]=wchar_t('0'+pid%10); pid/=10; } while(pid);

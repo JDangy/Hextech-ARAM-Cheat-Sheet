@@ -1231,22 +1231,22 @@ SOFTWARE.
          <Grid Margin="0,0,0,8">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="助手自动更新" Style="{StaticResource CardSectionHeader}" Margin="0" VerticalAlignment="Center"/>
-          <Border x:Name="UpdaterTokenBadgeShell" Grid.Column="1" Background="#0E1117" BorderBrush="#262A34" BorderThickness="1" CornerRadius="9" Padding="8,2" VerticalAlignment="Center">
-           <TextBlock x:Name="UpdaterTokenBadge" Text="未配置口令" FontSize="11" LineHeight="14" Foreground="#9E988C"/>
+          <Border x:Name="UpdaterTokenBadgeShell" Grid.Column="1" Background="#14120C" BorderBrush="#3B3223" BorderThickness="1" CornerRadius="9" Padding="8,2" VerticalAlignment="Center">
+           <TextBlock x:Name="UpdaterTokenBadge" Text="公开直连（免口令）" FontSize="11" LineHeight="14" Foreground="#C8AA6E"/>
           </Border>
          </Grid>
          <Grid Margin="0,0,0,7">
           <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="更新仓库" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center"/>
-          <TextBox x:Name="UpdaterRepoBox" Grid.Column="1" Style="{StaticResource ObsidianInput}" Text="JDangy/hextech-assistant-releases" Margin="0,0,10,0" AutomationProperties.Name="更新仓库"/>
+          <TextBox x:Name="UpdaterRepoBox" Grid.Column="1" Style="{StaticResource ObsidianInput}" Text="JDangy/Hextech-ARAM-Cheat-Sheet" Margin="0,0,10,0" AutomationProperties.Name="更新仓库"/>
           <Button x:Name="UpdaterSaveConfigButton" Grid.Column="2" Style="{StaticResource SectionAction}" Height="28" MinHeight="28" MinWidth="82" Content="保存配置" AutomationProperties.Name="保存自动更新配置"/>
          </Grid>
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <TextBlock Text="私有口令" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center"/>
+          <TextBlock Text="可选口令" Style="{StaticResource SettingsCopy}" FontSize="12" VerticalAlignment="Center"/>
           <Grid Grid.Column="1" Margin="0,0,10,0">
-           <PasswordBox x:Name="UpdaterTokenBox" Style="{StaticResource ObsidianPassword}" AutomationProperties.Name="私有访问口令"/>
-           <TextBlock x:Name="UpdaterTokenHint" Text="输入私有访问口令（仅本机加密保存）" FontSize="11.5" Foreground="#6F6A60" Margin="10,0,8,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+           <PasswordBox x:Name="UpdaterTokenBox" Style="{StaticResource ObsidianPassword}" AutomationProperties.Name="可选 GitHub 口令"/>
+           <TextBlock x:Name="UpdaterTokenHint" Text="GitHub 口令（公开版留空即可，仅私有仓库或防限流需填）" FontSize="11.5" Foreground="#6F6A60" Margin="10,0,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsHitTestVisible="False"/>
           </Grid>
           <Button x:Name="UpdaterClearTokenButton" Grid.Column="2" Style="{StaticResource SectionAction}" Height="28" MinHeight="28" MinWidth="82" Content="清除口令" AutomationProperties.Name="清除已保存口令"/>
          </Grid>
@@ -1254,7 +1254,7 @@ SOFTWARE.
          <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,14,0" VerticalAlignment="Center">
-           <TextBlock x:Name="UpdaterStatusText" Text="配置私有口令后可一键检查、下载并校验新版。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" Foreground="#D4CEBF" AutomationProperties.LiveSetting="Polite"/>
+           <TextBlock x:Name="UpdaterStatusText" Text="公开版免口令即可检查、下载并校验新版。" Style="{StaticResource SettingsCopy}" FontSize="12" LineHeight="17" Foreground="#D4CEBF" AutomationProperties.LiveSetting="Polite"/>
            <Grid x:Name="UpdaterProgressRow" Visibility="Collapsed" Margin="0,6,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <ProgressBar x:Name="UpdaterProgressBar" Style="{StaticResource ObsidianProgress}" VerticalAlignment="Center"/>

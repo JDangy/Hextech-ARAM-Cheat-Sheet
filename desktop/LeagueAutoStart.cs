@@ -12,12 +12,12 @@ using Microsoft.Win32;
 internal static partial class LeagueAutoStart {
     internal const string WatchArgument = "--watch-league";
     internal const string StartArgument = "--league-auto-start";
-    internal const string ManagedInstanceMutex = @"Local\LOLHextechAssistant.LeagueManaged.v1";
-    internal const string StopEvent = @"Local\LOLHextechAssistant.LeagueManaged.Stop.v1";
-    internal const string ActiveMatchEvent = @"Local\LOLHextechAssistant.LeagueManaged.ActiveMatch.v1";
-    internal const string RecentMatchEvent = @"Local\LOLHextechAssistant.LeagueManaged.RecentMatch.v2";
-    const string ClosingEvent = @"Local\LOLHextechAssistant.LeagueManaged.Closing.v1";
-    const string PreferenceKey = @"Software\LOLHextechAssistant\LeagueIntegration";
+    internal const string ManagedInstanceMutex = @"Local\HextechAssistantJD.LeagueManaged.v1";
+    internal const string StopEvent = @"Local\HextechAssistantJD.LeagueManaged.Stop.v1";
+    internal const string ActiveMatchEvent = @"Local\HextechAssistantJD.LeagueManaged.ActiveMatch.v1";
+    internal const string RecentMatchEvent = @"Local\HextechAssistantJD.LeagueManaged.RecentMatch.v2";
+    const string ClosingEvent = @"Local\HextechAssistantJD.LeagueManaged.Closing.v1";
+    const string PreferenceKey = @"Software\HextechAssistantJD\LeagueIntegration";
     const string LaunchPreference = "LaunchWithLeague";
     const string ExitPreference = "ExitWithLeague";
     static EventWaitHandle closingSignal;
@@ -25,12 +25,12 @@ internal static partial class LeagueAutoStart {
     enum LaunchChoice { Disabled = 0, Enabled = 1, RetryDefault = 2 }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string RunName = "LOLHextechAssistant.LeagueWatcher";
+    const string RunName = "HextechAssistantJD.LeagueWatcher";
     const string ApprovalKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    const string DesktopMutex = @"Local\LOLHextechAssistant.Desktop.v1";
-    const string WatchMutex = @"Local\LOLHextechAssistant.LeagueWatcher.v1";
-    const string SettingsMutex = @"Local\LOLHextechAssistant.LeagueWatcher.Settings.v1";
-    const string ChangedEvent = @"Local\LOLHextechAssistant.LeagueWatcher.Changed.v1";
+    const string DesktopMutex = @"Local\HextechAssistantJD.Desktop.v1";
+    const string WatchMutex = @"Local\HextechAssistantJD.LeagueWatcher.v1";
+    const string SettingsMutex = @"Local\HextechAssistantJD.LeagueWatcher.Settings.v1";
+    const string ChangedEvent = @"Local\HextechAssistantJD.LeagueWatcher.Changed.v1";
     const int PollMs = 2500;
 
     static string Executable { get { return Path.GetFullPath(Assembly.GetExecutingAssembly().Location); } }

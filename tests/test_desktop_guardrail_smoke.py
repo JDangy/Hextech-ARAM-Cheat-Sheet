@@ -199,7 +199,7 @@ New-Item -ItemType Directory -Force -Path $appRoot, $bundlesRoot | Out-Null
 $v119 = Join-Path $appRoot '0.1.119'
 $v119User = Join-Path $v119 'user-data'
 New-Item -ItemType Directory -Force -Path $v119User | Out-Null
-[System.IO.File]::WriteAllBytes((Join-Path $v119 '海克斯符文助手.exe'), [byte[]](1..64))
+[System.IO.File]::WriteAllBytes((Join-Path $v119 '海克斯助手.exe'), [byte[]](1..64))
 $dbBytes = [byte[]](0x53,0x51,0x4C,0x69,0x74,0x65,0x20,0x66,0x6F,0x72,0x6D,0x61,0x74,0x20,0x33,0x00,0xAA,0xBB,0xCC,0xDD)
 $dbPath = Join-Path $v119User 'ranked_ledger.db'
 [System.IO.File]::WriteAllBytes($dbPath, $dbBytes)
@@ -208,25 +208,25 @@ $dbHashBefore = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::
 # 0.1.118 has an unknown file -> MUST survive!
 $v118 = Join-Path $appRoot '0.1.118'
 New-Item -ItemType Directory -Force -Path $v118 | Out-Null
-[System.IO.File]::WriteAllBytes((Join-Path $v118 '海克斯符文助手.exe'), [byte[]](1..32))
+[System.IO.File]::WriteAllBytes((Join-Path $v118 '海克斯助手.exe'), [byte[]](1..32))
 [System.IO.File]::WriteAllText((Join-Path $v118 'my-notes.txt'), 'do-not-delete')
 
 # 0.1.117 has ONLY whitelisted release EXEs -> MUST be removed!
 $v117 = Join-Path $appRoot '0.1.117'
 New-Item -ItemType Directory -Force -Path $v117 | Out-Null
-[System.IO.File]::WriteAllBytes((Join-Path $v117 '海克斯符文助手.exe'), [byte[]](1..64))
-[System.IO.File]::WriteAllBytes((Join-Path $v117 '海克斯助手游戏联动.exe'), [byte[]](1..64))
+[System.IO.File]::WriteAllBytes((Join-Path $v117 '海克斯助手.exe'), [byte[]](1..64))
+[System.IO.File]::WriteAllBytes((Join-Path $v117 '海克斯助手联动.exe'), [byte[]](1..64))
 
 # 0.1.116 is a linked target -> MUST be exempt!
 $v116 = Join-Path $appRoot '0.1.116'
 New-Item -ItemType Directory -Force -Path $v116 | Out-Null
-[System.IO.File]::WriteAllBytes((Join-Path $v116 '海克斯符文助手.exe'), [byte[]](1..64))
+[System.IO.File]::WriteAllBytes((Join-Path $v116 '海克斯助手.exe'), [byte[]](1..64))
 
 # 0.1.120 (rollback keep) and 0.1.121 (current)
 foreach ($v in @('0.1.120', '0.1.121')) {
     $d = Join-Path $appRoot $v
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $d '海克斯符文助手.exe'), [byte[]](1..64))
+    [System.IO.File]::WriteAllBytes((Join-Path $d '海克斯助手.exe'), [byte[]](1..64))
 }
 
 # Bundles: current (121), paired rollback (120), orphan old bundle -> only orphan removed
@@ -265,7 +265,7 @@ New-Item -ItemType Directory -Force -Path $rbRoot | Out-Null
 foreach ($v in @('0.1.121', '0.1.120', '0.1.119', '0.1.115')) {
     $d = Join-Path $rbRoot $v
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $d '海克斯符文助手.exe'), [byte[]](1..64))
+    [System.IO.File]::WriteAllBytes((Join-Path $d '海克斯助手.exe'), [byte[]](1..64))
 }
 $rbRes = $cleanCtx.Invoke($null, [object[]]@(
     [string]$rbRoot, [string](Join-Path $env:HEXTECH_WORK 'rb-none'),

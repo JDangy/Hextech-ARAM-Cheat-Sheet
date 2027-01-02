@@ -14,12 +14,12 @@ using Microsoft.Win32.SafeHandles;
 internal static partial class LeagueAutoStart {
     internal const string ClientArgument = "--league-client";
     internal const string SetupArgument = "--configure-league-client";
-    const string TaskSource = "LOLHextechAssistant.LeagueClient.v1";
+    const string TaskSource = "HextechAssistantJD.LeagueClient.v1";
     const string ClientArgs = ClientArgument + " $(ClientPid)";
     const string PidField = "Event/EventData/Data[@Name='NewProcessId']";
     const string ClientTarget = "ClientStartExecutable";
     static string UserSid { get { using (var id = WindowsIdentity.GetCurrent()) return id.User.Value; } }
-    static string ClientTaskName { get { return "LOLHextechAssistant.LeagueClient." + UserSid; } }
+    static string ClientTaskName { get { return "HextechAssistantJD.LeagueClient." + UserSid; } }
 
     // Wait on the kernel object, not a PID sampled later. This never opens the
     // game with memory, terminate, debug or write access.

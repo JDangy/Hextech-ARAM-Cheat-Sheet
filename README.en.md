@@ -1,14 +1,14 @@
-# Hextech ARAM Cheat Sheet · 海斗小抄
+# Hextech Assistant · 海克斯助手
 
-[简体中文](README.md) · **English**　|　By [@百香里_ on Bilibili](https://space.bilibili.com/147521399)
+[简体中文](README.md) · **English**　|　Based on [海斗小抄](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) by [@百香里_ on Bilibili](https://space.bilibili.com/147521399)
 
-> Extended from [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) with Summoner's Rift Ranked Mode overlays and a dark dual-mode desktop app, free for personal non-commercial use under the original [license](LICENSE) (source only, no modified installers). See the [Chinese README](README.md) for Ranked Mode details and screenshots.
+> An independently maintained modified edition (free test build) based on [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) (`yuejianli-z` / [@百香里_](https://space.bilibili.com/147521399)), adding Summoner's Rift Ranked Mode overlays and a dark dual-mode desktop app. Shared free for personal non-commercial use per the upstream author's reply in [Issue #4](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues/4). Its installation path, runtime data, shortcuts, and updater are completely isolated from the original 海斗小抄 app so both can coexist without conflict. See the [Chinese README](README.md) for Ranked Mode details and screenshots.
 
-A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. Check champion win rates before the match, see which Augments fit your build and find your next item in the shop.
+A Windows companion for League of Legends ARAM: Mayhem and Ranked queues on the Chinese servers. Check champion win rates and matchups before the match, see which Augments fit your build, and find your next item in the shop.
 
-**[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
+**[Download modified test build (Windows x64)](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [Original 海斗小抄](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) · [User guide](docs/guide.en.md) · [Issues](https://github.com/JDangy/Hextech-ARAM-Cheat-Sheet/issues)
 
-Builds check for a new version on startup. Statistics and game data refresh automatically while idle. The Data Updates page (启动与诊断 → 数据更新) keeps the last 50 local sync results, including checks that found no new data.
+This modified edition checks and downloads updates from public GitHub Releases with no token required, verifying `SHA256SUMS.txt` and file integrity before you click restart to upgrade. Statistics and game data refresh automatically while idle. The Data Updates page (启动与诊断 → 数据更新) keeps the last 50 local sync results, including checks that found no new data.
 
 After a verified sync, recommendations drop unavailable augments and completed items with no current data. They return when data is available again. The app clears expired snapshots and keeps the current, previous and pending batches. Saved personal builds stay intact.
 
@@ -82,7 +82,7 @@ Match statistics come from [czgreat/aramhex-data](https://github.com/czgreat/ara
 
 ## License and credits
 
-**Free for personal use only. Commercial use is prohibited.** You can inspect, build and test the source for personal use. Please share the project link and do not redistribute the executable. See the [license](LICENSE) and [third-party notices](THIRD_PARTY.md).
+**Free for personal use only. Commercial use is prohibited.** This independently maintained modified edition (free test build) is based on [yuejianli-z/Hextech-ARAM-Cheat-Sheet](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet) (`yuejianli-z` / [@百香里_](https://space.bilibili.com/147521399)); see the author's reply in [Issue #4](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues/4). Installation, data, shortcuts, and updates are fully isolated from the original app. Original license text is kept intact in [LICENSE](LICENSE), and third-party sources and credits are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 This independent fan project is unaffiliated with Riot Games and Tencent Games and has no official endorsement. The app displays information. Players make all picks and purchases. Third-party tools carry account risk.
 

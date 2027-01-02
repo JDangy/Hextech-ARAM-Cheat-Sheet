@@ -1403,7 +1403,7 @@ class V119RoleSolverUpgradeAndSyncTests(unittest.TestCase):
 
         # Verify RuneDesktop.cs cross-elevation mutex dialog, async Refresh sync, and asInvoker manifest
         cs_text = (ROOT / 'desktop' / 'RuneDesktop.cs').read_text(encoding='utf-8')
-        mutex_idx = cs_text.index('new Mutex(true, @"Local\\LOLHextechAssistant.Desktop.v1"')
+        mutex_idx = cs_text.index('new Mutex(true, @"Local\\HextechAssistantJD.Desktop.v1"')
         mutex_block = cs_text[mutex_idx:mutex_idx + 1200]
         self.assertIn('catch (UnauthorizedAccessException)', mutex_block)
         self.assertIn('MessageBox.Show', mutex_block)

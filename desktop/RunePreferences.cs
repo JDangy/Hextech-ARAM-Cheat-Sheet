@@ -404,15 +404,15 @@ internal sealed partial class LeagueSkin {
         if (clearInput && UpdaterTokenBox != null)
             UpdaterTokenBox.Clear();
         var badge = Text("UpdaterTokenBadge");
-        badge.Text = hasSavedToken ? "已加密保存" : "未配置口令";
-        badge.View.Foreground = Brush(hasSavedToken ? "#4CD8C8" : "#9E988C");
+        badge.Text = hasSavedToken ? "已保存可选口令" : "公开直连（免口令）";
+        badge.View.Foreground = Brush(hasSavedToken ? "#4CD8C8" : "#C8AA6E");
         var shell = Element("UpdaterTokenBadgeShell") as Border;
         if (shell != null) {
-            shell.Background = Brush(hasSavedToken ? "#0B191A" : "#0E1117");
-            shell.BorderBrush = Brush(hasSavedToken ? "#1C4043" : "#262A34");
+            shell.Background = Brush(hasSavedToken ? "#0B191A" : "#14120C");
+            shell.BorderBrush = Brush(hasSavedToken ? "#1C4043" : "#3B3223");
         }
         var hint = Text("UpdaterTokenHint");
-        hint.Text = hasSavedToken ? "已加密保存（留空保持不变）" : "输入私有访问口令（仅本机加密保存）";
+        hint.Text = hasSavedToken ? "已加密保存可选口令（留空保持不变）" : "GitHub 口令（公开版留空即可，仅私有仓库或防限流需填）";
         UpdaterClearTokenButton.IsEnabled = hasSavedToken;
         UpdateUpdaterTokenHintVisibility();
     }
@@ -420,7 +420,7 @@ internal sealed partial class LeagueSkin {
                                    bool busyCheck = false, bool busyDownload = false,
                                    bool canDownload = false, bool canRestart = false, bool restartBlockedInMatch = false) {
         var label = Text("UpdaterStatusText");
-        label.Text = String.IsNullOrWhiteSpace(message) ? "配置私有口令后可一键检查、下载并校验新版。" : message;
+        label.Text = String.IsNullOrWhiteSpace(message) ? "公开版免口令即可检查、下载并校验新版。" : message;
         label.View.Foreground = Brush(isError ? "#E49D8A" : highlight ? "#4CD8C8" : restartBlockedInMatch ? "#E2B96F" : "#D4CEBF");
         UpdaterCheckButton.IsEnabled = !busyCheck && !busyDownload;
         UpdaterCheckButton.Content = busyCheck ? "检查中…" : "检查更新";

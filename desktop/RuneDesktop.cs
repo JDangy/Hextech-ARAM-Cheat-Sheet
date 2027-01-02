@@ -24,13 +24,16 @@ internal static class Program {
     internal static string Python { get { return Path.Combine(Bundle, @"runtime\python\pythonw.exe"); } }
     internal static EventWaitHandle ShowRequest;
     internal static EventWaitHandle UpgradeExitRequest;
-    const string UpgradeExitEvent = @"Local\LOLHextechAssistant.UpgradeExit.v1";
-    const string InstanceRegistryKey = @"Software\LOLHextechAssistant";
+    const string UpgradeExitEvent = @"Local\HextechAssistantJD.UpgradeExit.v1";
+    const string InstanceRegistryKey = @"Software\HextechAssistantJD";
+    static string DefaultProfileDir() {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"HextechAssistantJD\run");
+    }
     static string ChooseProfile() {
         string requested = Environment.GetEnvironmentVariable("LOL_PROBE");
         string[] candidates = new string[] { requested,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"LOLHextechAssistant\run"),
-            Path.Combine(Path.GetTempPath(), "LOLHextechAssistant"), Path.Combine(Root, "user-data") };
+            DefaultProfileDir(),
+            Path.Combine(Path.GetTempPath(), "HextechAssistantJD"), Path.Combine(Root, "user-data") };
         foreach (string candidate in candidates) {
             if (String.IsNullOrWhiteSpace(candidate)) continue;
             try {
@@ -73,7 +76,7 @@ internal static class Program {
         } catch (Exception) { return false; }
     }
     static void TrySignalExistingWindow() {
-        try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
+        try { using (var request = EventWaitHandle.OpenExisting(@"Local\HextechAssistantJD.Show.v1")) request.Set(); }
         catch (WaitHandleCannotBeOpenedException) { }
         catch (UnauthorizedAccessException) {
             Log("desktop show signal denied (existing instance is likely elevated)");
@@ -87,7 +90,7 @@ internal static class Program {
         bool first;
         Mutex mutex = null;
         try {
-            mutex = new Mutex(true, @"Local\LOLHextechAssistant.Desktop.v1", out first);
+            mutex = new Mutex(true, @"Local\HextechAssistantJD.Desktop.v1", out first);
         } catch (UnauthorizedAccessException) {
             // An elevated administrator instance already holds Desktop.v1 with a stricter DACL.
             // Never exit silently on manual launch: show clear guidance so the user is not misled
@@ -150,11 +153,21 @@ internal static class Program {
             // Expose ownership before extracting the runtime. A second launch
             // during first-run extraction must be able to wait for this one.
             using (var managed = automatic ? new Mutex(false, LeagueAutoStart.ManagedInstanceMutex) : null)
-            using (ShowRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\LOLHextechAssistant.Show.v1"))
+            using (ShowRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\HextechAssistantJD.Show.v1"))
             using (UpgradeExitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, UpgradeExitEvent))
                 {
                     RecordRunningInstance();
                     try {
+                        if (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("LOL_PROBE"))) {
+                            string defaultRunDir = DefaultProfileDir();
+                            if (String.Equals(Path.GetFullPath(Profile).TrimEnd('\\', '/'), Path.GetFullPath(defaultRunDir).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) {
+                                string legacyRunDir = Path.Combine(
+                                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                    LegacyProfileMigration.LegacyRunRelativePath);
+                                string migrationOutcome = LegacyProfileMigration.TryMigrateReadOnly(defaultRunDir, legacyRunDir);
+                                Log("legacy migration: " + migrationOutcome);
+                            }
+                        }
                         Bundle = StandaloneBundle.Ensure();
                         CacheCleaner.RecordRuntimePairing(Root, CurrentAppVersion(), Bundle);
                         if (automatic && client.WaitOne(0)) return 0;
@@ -227,16 +240,14 @@ internal static class Program {
             }
         } catch (Exception) { }
     }
-    static bool IsAssistantExecutable(string file) {
+    internal static bool IsAssistantExecutable(string file) {
         if (String.IsNullOrWhiteSpace(file)) return false;
         try {
             string name = Path.GetFileName(file);
-            if (String.Equals(name, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
-                || name.StartsWith("HextechAssistant", StringComparison.OrdinalIgnoreCase))
+            if (String.Equals(name, "海克斯助手.exe", StringComparison.OrdinalIgnoreCase))
                 return true;
             var info = FileVersionInfo.GetVersionInfo(file);
-            return String.Equals(info.ProductName, "海克斯助手", StringComparison.Ordinal)
-                || String.Equals(info.ProductName, "海斗小抄", StringComparison.Ordinal);
+            return String.Equals(info.ProductName, "海克斯助手", StringComparison.Ordinal);
         } catch (Exception) { return false; }
     }
     static string DetectRunningDesktopVersion() {
@@ -657,6 +668,168 @@ internal static class Program {
     [DataMember] public RankedLedgerLaneStat[] laneBreakdown;
     [DataMember] public RankedLedgerSyncResult syncResult;
 }
+internal static class LegacyProfileMigration {
+    internal const string SentinelFileName = ".migrated_from_legacy";
+    internal const string LegacyRunRelativePath = @"LOLHextechAssistant\run"; // LEGACY_READONLY_MIGRATION_ONLY
+    const string LegacyPrivateRepoMarker = "hextech-assistant-releases"; // LEGACY_READONLY_MIGRATION_ONLY
+
+    static bool IsSafeRegularFile(string path, long maxBytes = long.MaxValue) {
+        try {
+            if (!File.Exists(path)) return false;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+            long len = new FileInfo(path).Length;
+            return len > 0 && len <= maxBytes;
+        } catch (Exception) { return false; }
+    }
+
+    static bool CopyFileReadOnlyAtomic(string sourcePath, string targetPath) {
+        string temp = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            using (var input = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                input.CopyTo(output);
+                output.Flush(true);
+            }
+            File.Move(temp, targetPath);
+            return true;
+        } catch (Exception ex) {
+            Program.Log("legacy migration file copy skipped (" + Path.GetFileName(sourcePath) + "): " + ex.Message);
+            return false;
+        } finally {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+        }
+    }
+
+    static bool ShouldSkipSettingKey(string keyName) {
+        if (String.IsNullOrWhiteSpace(keyName)) return true;
+        string low = keyName.ToLowerInvariant();
+        if (low == "tokenprotected" || low == "autocheckonstartup") return true;
+        return low.Contains("updater")
+            || low.Contains("token")
+            || low.Contains("secret")
+            || low.Contains("credential")
+            || low.Contains("password")
+            || low.Contains("repo");
+    }
+
+    static bool ContainsLegacyRepoMarker(XmlNode node) {
+        if (node == null) return false;
+        if (node.InnerText != null && node.InnerText.IndexOf(LegacyPrivateRepoMarker, StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+        return false;
+    }
+
+    internal static string TryMigrateReadOnly(string targetRunDir, string legacyRunDir) {
+        try {
+            if (String.IsNullOrWhiteSpace(targetRunDir)) return "skipped_invalid";
+            string sentinel = Path.Combine(targetRunDir, SentinelFileName);
+            string targetLedger = Path.Combine(targetRunDir, "ranked_ledger.db");
+            string targetSettings = Path.Combine(targetRunDir, "settings.json");
+            if (File.Exists(sentinel) || File.Exists(targetLedger) || File.Exists(targetSettings))
+                return "skipped_initialized";
+            if (String.IsNullOrWhiteSpace(legacyRunDir) || !Directory.Exists(legacyRunDir))
+                return "skipped_no_legacy";
+            if ((File.GetAttributes(legacyRunDir) & FileAttributes.ReparsePoint) != 0)
+                return "skipped_no_legacy";
+
+            string legacyLedger = Path.Combine(legacyRunDir, "ranked_ledger.db");
+            string legacyLedgerWal = Path.Combine(legacyRunDir, "ranked_ledger.db-wal");
+            string legacySettings = Path.Combine(legacyRunDir, "settings.json");
+            bool hasLegacyLedger = IsSafeRegularFile(legacyLedger);
+            XmlDocument legacyDoc = null;
+            bool hasRankedSettings = false;
+
+            if (IsSafeRegularFile(legacySettings, 1048576)) {
+                try {
+                    string rawSettings;
+                    using (var fs = new FileStream(legacySettings, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                        rawSettings = sr.ReadToEnd();
+                    }
+                    byte[] jsonBytes = Encoding.UTF8.GetBytes(rawSettings.TrimStart('\uFEFF'));
+                    using (var reader = JsonReaderWriterFactory.CreateJsonReader(jsonBytes, XmlDictionaryReaderQuotas.Max)) {
+                        var doc = new XmlDocument();
+                        doc.Load(reader);
+                        if (doc.DocumentElement != null && doc.DocumentElement.GetAttribute("type") == "object") {
+                            legacyDoc = doc;
+                            foreach (XmlNode child in doc.DocumentElement.ChildNodes) {
+                                var el = child as XmlElement;
+                                if (el != null && el.LocalName.StartsWith("ranked_", StringComparison.Ordinal)) {
+                                    hasRankedSettings = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ex) {
+                    Program.Log("legacy migration settings inspect failed: " + ex.Message);
+                }
+            }
+
+            if (!hasLegacyLedger && !hasRankedSettings)
+                return "skipped_no_mod_evidence";
+
+            Directory.CreateDirectory(targetRunDir);
+            bool copiedLedger = false;
+            if (hasLegacyLedger) {
+                copiedLedger = CopyFileReadOnlyAtomic(legacyLedger, targetLedger);
+                if (copiedLedger && IsSafeRegularFile(legacyLedgerWal)) {
+                    CopyFileReadOnlyAtomic(legacyLedgerWal, targetLedger + "-wal");
+                }
+            }
+
+            bool copiedSettings = false;
+            if (legacyDoc != null && legacyDoc.DocumentElement != null) {
+                var outDoc = new XmlDocument();
+                XmlElement outRoot = outDoc.CreateElement("root");
+                outRoot.SetAttribute("type", "object");
+                outDoc.AppendChild(outRoot);
+                int keptCount = 0;
+                foreach (XmlNode child in legacyDoc.DocumentElement.ChildNodes) {
+                    var el = child as XmlElement;
+                    if (el == null) continue;
+                    if (ShouldSkipSettingKey(el.LocalName)) continue;
+                    if (ContainsLegacyRepoMarker(el)) continue;
+                    outRoot.AppendChild(outDoc.ImportNode(el, true));
+                    keptCount++;
+                }
+                if (keptCount > 0) {
+                    string temp = targetSettings + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try {
+                        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        using (var writer = JsonReaderWriterFactory.CreateJsonWriter(output, Encoding.UTF8, true, true, "  ")) {
+                            outDoc.WriteTo(writer);
+                            writer.Flush();
+                            output.Flush(true);
+                        }
+                        File.Move(temp, targetSettings);
+                        copiedSettings = true;
+                    } catch (Exception ex) {
+                        Program.Log("legacy migration settings write skipped: " + ex.Message);
+                    } finally {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+                    }
+                }
+            }
+
+            string markerTemp = sentinel + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                string body = DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture)
+                    + ";ledger=" + (copiedLedger ? "true" : "false")
+                    + ";settings=" + (copiedSettings ? "true" : "false") + "\n";
+                File.WriteAllText(markerTemp, body, new UTF8Encoding(false));
+                if (!File.Exists(sentinel)) File.Move(markerTemp, sentinel);
+            } finally {
+                try { if (File.Exists(markerTemp)) File.Delete(markerTemp); } catch (Exception) { }
+            }
+            return "migrated";
+        } catch (Exception ex) {
+            Program.Log("legacy migration error: " + ex.Message);
+            return "error";
+        }
+    }
+}
+
 internal sealed class CacheCleanSummary {
     public int CandidateDirs;
     public int RemovedDirs;
@@ -675,8 +848,8 @@ internal static class CacheCleaner {
     static readonly System.Text.RegularExpressions.Regex ReleaseInstallerNamePattern =
         new System.Text.RegularExpressions.Regex(@"^HextechAssistant-[0-9]+(\.[0-9]+){1,3}\.exe$", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     static readonly System.Text.RegularExpressions.Regex InstallerTempPattern =
-        new System.Text.RegularExpressions.Regex(@"^(海克斯符文助手\.exe|海克斯助手游戏联动\.exe)\.[0-9a-fA-F]{32}\.tmp$", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    const string RuntimePairingRegistryKey = @"Software\LOLHextechAssistant\BundlePairing";
+        new System.Text.RegularExpressions.Regex(@"^(海克斯助手\.exe|海克斯助手联动\.exe)\.[0-9a-fA-F]{32}\.tmp$", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    const string RuntimePairingRegistryKey = @"Software\HextechAssistantJD\BundlePairing";
 
     internal static void RecordRuntimePairing(string appDir, string appVersion, string bundleDir) {
         try {
@@ -769,8 +942,8 @@ internal static class CacheCleaner {
     }
     static bool IsWhitelistedAppFile(string fileName) {
         if (String.IsNullOrWhiteSpace(fileName)) return false;
-        return String.Equals(fileName, "海克斯符文助手.exe", StringComparison.OrdinalIgnoreCase)
-            || String.Equals(fileName, "海克斯助手游戏联动.exe", StringComparison.OrdinalIgnoreCase)
+        return String.Equals(fileName, "海克斯助手.exe", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(fileName, "海克斯助手联动.exe", StringComparison.OrdinalIgnoreCase)
             || ReleaseInstallerNamePattern.IsMatch(fileName)
             || InstallerTempPattern.IsMatch(fileName);
     }
@@ -1208,8 +1381,8 @@ internal static class CacheCleaner {
         out string appRoot, out string bundlesRoot, out string currentAppDir, out string currentVer, out string currentBundleDir,
         out string[] protectedRoots, out string[] protectedAppDirs, out Dictionary<string, string> pairings) {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        appRoot = Path.Combine(local, @"LOLHextechAssistant\app");
-        bundlesRoot = Path.Combine(local, @"HextechRuneAssistant\bundles");
+        appRoot = Path.Combine(local, @"HextechAssistantJD\app");
+        bundlesRoot = Path.Combine(local, @"HextechAssistantJD\cache");
         currentAppDir = Program.Root;
         currentVer = Program.CurrentAppVersion();
         currentBundleDir = Program.Bundle;
@@ -1563,7 +1736,7 @@ internal sealed class AssistantWindow : Form {
             stagedPrivateUpdate = null;
         }
         bool hasStaged = AssistantUpdate.IsStagedUpdateEligible(stagedPrivateUpdate, cfg.EffectiveRepo, hasToken, latestPrivateRelease);
-        bool hasAvailable = hasToken && latestPrivateRelease != null && latestPrivateRelease.Version != null
+        bool hasAvailable = latestPrivateRelease != null && latestPrivateRelease.Version != null
             && (String.IsNullOrWhiteSpace(latestPrivateRelease.Repo)
                 || String.Equals(latestPrivateRelease.Repo, cfg.EffectiveRepo, StringComparison.OrdinalIgnoreCase));
         string msg = lastUpdaterMessage;
@@ -1577,8 +1750,8 @@ internal sealed class AssistantWindow : Form {
             hi = !inMatch;
         } else if (String.IsNullOrWhiteSpace(msg)) {
             msg = hasToken
-                ? ("当前版本 " + (skin.VersionLabel ?? "预览版") + " · 已配置私有口令，可随时检查更新")
-                : "配置私有口令后可一键检查、下载并校验新版。";
+                ? ("当前版本 " + (skin.VersionLabel ?? "预览版") + " · 已配置可选 GitHub 口令，可随时检查更新")
+                : ("当前版本 " + (skin.VersionLabel ?? "预览版") + " · 公开版免口令即可检查并下载更新");
             isErr = false;
             hi = false;
         }
@@ -1602,7 +1775,7 @@ internal sealed class AssistantWindow : Form {
             pendingRelease = null;
             skin.ShowVersionResult(new AssistantUpdate.Result(""), false, false);
             bool hasToken = saved.HasProtectedToken && !String.IsNullOrWhiteSpace(saved.ReadToken());
-            lastUpdaterMessage = hasToken ? "配置已加密保存，请重新点击「检查更新」验证连接。" : "仓库地址已保存，请填入私有口令后检查更新。";
+            lastUpdaterMessage = hasToken ? "配置已加密保存，请重新点击「检查更新」验证连接。" : "仓库地址已保存，公开仓库免口令即可检查更新。";
             lastUpdaterIsError = false;
             lastUpdaterHighlight = hasToken;
             Program.Log("assistant updater config saved: repo=" + saved.EffectiveRepo + " hasToken=" + hasToken);
@@ -1628,7 +1801,7 @@ internal sealed class AssistantWindow : Form {
             stagedPrivateUpdate = null;
             latestPrivateRelease = null;
             pendingRelease = null;
-            lastUpdaterMessage = "已清除本机保存的私有口令。";
+            lastUpdaterMessage = "已清除本机保存的 GitHub 口令（公开仓库仍可直接检查更新）。";
             lastUpdaterIsError = false;
             lastUpdaterHighlight = false;
             skin.ShowVersionResult(new AssistantUpdate.Result(""), false, false);
@@ -1656,7 +1829,7 @@ internal sealed class AssistantWindow : Form {
         if (manual) {
             manualVersionCheck = true;
             skin.BeginVersionCheck();
-            lastUpdaterMessage = "正在检查私有更新…";
+            lastUpdaterMessage = "正在检查更新…";
             lastUpdaterIsError = false;
             lastUpdaterHighlight = false;
             RefreshUpdaterPanelState();
@@ -1716,13 +1889,6 @@ internal sealed class AssistantWindow : Form {
         }
         var cfg = AssistantUpdate.LoadConfig();
         string token = cfg.ReadToken();
-        if (String.IsNullOrWhiteSpace(token)) {
-            lastUpdaterMessage = AssistantUpdate.MissingTokenPrompt;
-            lastUpdaterIsError = true;
-            lastUpdaterHighlight = false;
-            RefreshUpdaterPanelState();
-            return;
-        }
         int capturedGen = updaterConfigGeneration;
         var release = latestPrivateRelease;
         downloadingUpdate = true;
@@ -3340,7 +3506,7 @@ internal sealed class AssistantWindow : Form {
         if(perfWorker!=null && perfWorker.HasExited) { perfWorker.Dispose(); perfWorker=null; }
         if(!show && perfWorker!=null) return;
         var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            @"LOLHextechAssistant\performance\latest.json");
+            @"HextechAssistantJD\performance\latest.json");
         PerformanceReport report=null;
         try { report=Program.ReadJson<PerformanceReport>(path); }
         catch(IOException) { }

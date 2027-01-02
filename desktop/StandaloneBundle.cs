@@ -18,10 +18,10 @@ internal static class StandaloneBundle {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string temp = Path.GetTempPath();
         return Prepare(Assembly.GetExecutingAssembly(), new[] {
-            Path.Combine(local, @"HextechRuneAssistant\bundles"),
-            Path.Combine(temp, @"HextechRuneAssistant\bundles"),
-            Path.Combine(local, "Hextech"),
-            Path.Combine(temp, "Hextech")
+            Path.Combine(local, @"HextechAssistantJD\cache"),
+            Path.Combine(temp, @"HextechAssistantJD\cache"),
+            Path.Combine(local, "HextechJD"),
+            Path.Combine(temp, "HextechJD")
         });
     }
 

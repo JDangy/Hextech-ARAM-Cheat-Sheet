@@ -10,7 +10,7 @@ configure_threads()
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent.parent
-os.environ.setdefault('LOL_PROBE',str(Path(os.environ['LOCALAPPDATA'])/'LOLHextechAssistant/run'))
+os.environ.setdefault('LOL_PROBE',str(Path(os.environ['LOCALAPPDATA'])/'HextechAssistantJD/run'))
 os.environ.setdefault('LOL_NODE',str(ROOT/'runtime/node/node.exe'))
 sys.path.insert(0,str(HERE))
 
@@ -56,13 +56,13 @@ def main():
         OUT.mkdir(parents=True,exist_ok=True);(OUT/'STOP').touch()
         return 0
     if '--self-check' in sys.argv or '--check-report' in sys.argv:
-        path=Path(os.environ['LOCALAPPDATA'])/'LOLHextechAssistant/environment-check.json'
+        path=Path(os.environ['LOCALAPPDATA'])/'HextechAssistantJD/environment-check.json'
         if '--check-report' in sys.argv:path=Path(sys.argv[sys.argv.index('--check-report')+1])
         try:result=self_check()
         except Exception as error:result={'ready':False,'error':str(error)}
         path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         if '--check-report' not in sys.argv:
-            ctypes.windll.user32.MessageBoxW(None,'环境检查通过，可以启动助手。' if result.get('ready') else '环境尚未就绪。请启动助手，按窗口提示完成中文识别组件检查。','海斗小抄环境检查',0x40 if result.get('ready') else 0x30)
+            ctypes.windll.user32.MessageBoxW(None,'环境检查通过，可以启动助手。' if result.get('ready') else '环境尚未就绪。请启动助手，按窗口提示完成中文识别组件检查。','海克斯助手环境检查',0x40 if result.get('ready') else 0x30)
         return 0 if result.get('ready') else 2
     import launch
     return launch.main()

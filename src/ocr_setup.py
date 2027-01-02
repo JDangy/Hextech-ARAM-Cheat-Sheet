@@ -150,7 +150,7 @@ def prepare_once():
     kernel.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
     kernel.CreateMutexW.restype = wt.HANDLE
     kernel.CloseHandle.argtypes = [wt.HANDLE]
-    handle = kernel.CreateMutexW(None, False, 'Local\\LOLHextechAssistant.OcrSetup.v1')
+    handle = kernel.CreateMutexW(None, False, 'Local\\HextechAssistantJD.OcrSetup.v1')
     if not handle:
         return False
     existing = ctypes.get_last_error() == 183

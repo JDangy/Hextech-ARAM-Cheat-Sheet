@@ -401,13 +401,15 @@ if ($gotPatch -ne '16.24') { throw "Expected top-level patch 16.24, got '$gotPat
 $linkType = $asm.GetType('LeagueAutoStart', $true)
 $ownedHelper = $linkType.GetMethod('IsOwnedHelperPath', $flags, $null, @([string],[string]), $null)
 if ($null -eq $ownedHelper) { throw 'LeagueAutoStart.IsOwnedHelperPath not found' }
-$curH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.95\海克斯助手游戏联动.exe'
-$oldH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.94\海克斯助手游戏联动.exe'
-$newH = 'C:\Users\u\AppData\Local\LOLHextechAssistant\app\0.1.99\海克斯助手游戏联动.exe'
-$badH = 'C:\Evil\0.1.94\海克斯助手游戏联动.exe'
+$curH = 'C:\Users\u\AppData\Local\HextechAssistantJD\app\0.1.95\海克斯助手联动.exe'
+$oldH = 'C:\Users\u\AppData\Local\HextechAssistantJD\app\0.1.94\海克斯助手联动.exe'
+$newH = 'C:\Users\u\AppData\Local\HextechAssistantJD\app\0.1.99\海克斯助手联动.exe'
+$badH = 'C:\Evil\0.1.94\海克斯助手联动.exe'
+$upstreamH = 'C:\Users\u\AppData\Local\HextechAssistantJD\app\0.1.94\海克斯助手游戏联动.exe'
 if (-not $ownedHelper.Invoke($null, @($oldH, $curH))) { throw 'Older helper should be owned' }
 if ($ownedHelper.Invoke($null, @($newH, $curH))) { throw 'Newer helper should not be owned' }
 if ($ownedHelper.Invoke($null, @($badH, $curH))) { throw 'Foreign helper should not be owned' }
+if ($ownedHelper.Invoke($null, @($upstreamH, $curH))) { throw 'Upstream helper name should not be owned' }
 $prog = $asm.GetType('Program', $true)
 $isNewer = $prog.GetMethod('IsNewerVersion', $flags, $null, @([string],[string]), $null)
 if ($null -eq $isNewer) { throw 'Program.IsNewerVersion not found' }
